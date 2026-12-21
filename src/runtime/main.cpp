@@ -17,10 +17,12 @@
 #include <fstream>
 #include <memory>
 #include <sstream>
+#include <optional>
 #include <string>
 #include <system_error>
 
 #include "ps2_runtime.h"
+#include "ps2_runtime_macros.h"
 #include "ps2_recompiled_functions.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_native_iop.h"
@@ -80,7 +82,8 @@ namespace
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
                                                  , bool savestatesEnabled, uint32_t entryPoint,
                                                  const std::filesystem::path &savestatePath,
-                                                 std::shared_ptr<dq8::gfx::GsTraceBackend *> traceSlot
+                                                 std::shared_ptr<dq8::gfx::GsTraceBackend *> traceSlot,
+                                                 bool *restartRequested
 #endif
                                                  )
     {
@@ -114,6 +117,15 @@ namespace
             host.captureTrace = [traceSlot]() {
                 if (*traceSlot)
                     (*traceSlot)->requestCapture();
+            };
+        }
+        if (restartRequested)
+        {
+            host.requestRestart = [restartRequested]() {
+                *restartRequested = true;
+                SDL_Event quit{};
+                quit.type = SDL_EVENT_QUIT;
+                SDL_PushEvent(&quit);
             };
         }
 #endif
@@ -157,6 +169,23 @@ namespace
     // This matches the PCSX2 trace patch and preserves guest formatting.
     constexpr uint32_t kDebugPrintfWrapper = 0x00146E20u;
     constexpr uint32_t kBattleLogWrapper = 0x00321620u;
+
+    constexpr uint32_t kSunFanVertexSubmitAddr = 0x00140600u;
+    constexpr uint32_t kSunFanCloseReturnAddr = 0x001E1854u;
+    PS2Runtime::RecompiledFunction g_origSunFanVertexSubmit = nullptr;
+
+    // SLUS_212.07 FUN_001e13b0 closes the 32-slice sun glow TRIFAN at 0x001E184C with
+    // subu $a2, $s6, $v0 (centerY - r) and z = 0 instead of closing back on v[0]
+    // (centerY + r, z = $s5), which cuts a vertical seam through the sun disc.
+    void sunFanClosingVertexFix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (GPR_U32(ctx, 31) == kSunFanCloseReturnAddr)
+        {
+            SET_GPR_S32(ctx, 6, static_cast<int32_t>(ADD32(GPR_U32(ctx, 22), GPR_U32(ctx, 2))));
+            SET_GPR_U64(ctx, 7, GPR_U64(ctx, 21));
+        }
+        g_origSunFanVertexSubmit(rdram, ctx, runtime);
+    }
 
     // The ELF header points at a scratchpad-address table at 0x00100008.
     // Start at the first executable instruction, crt0_start, instead.
@@ -582,11 +611,13 @@ int main(int argc, char **argv)
     std::string configFileArg;
     bool hasConfigArg = false;
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
-    bool savestatesEnabled = true;
+    bool savestatesEnabled = false;
+    std::optional<bool> savestatesCliOverride;
     bool loadStateOnStart = false;
     bool hasCustomStatePath = false;
     std::filesystem::path savestatePath;
     auto traceSlot = std::make_shared<dq8::gfx::GsTraceBackend *>(nullptr);
+    bool restartRequested = false;
 #endif
 
     for (int i = 1; i < argc; ++i)
@@ -635,10 +666,12 @@ int main(int argc, char **argv)
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
         else if (arg == "--enable-savestates")
         {
+            savestatesCliOverride = true;
             savestatesEnabled = true;
         }
         else if (arg == "--disable-savestates")
         {
+            savestatesCliOverride = false;
             savestatesEnabled = false;
         }
         else if (arg.rfind("--state-path=", 0) == 0)
@@ -648,6 +681,7 @@ int main(int argc, char **argv)
         }
         else if (arg.rfind("--load-state=", 0) == 0)
         {
+            savestatesCliOverride = true;
             savestatesEnabled = true;
             loadStateOnStart = true;
             if (!hasCustomStatePath)
@@ -808,6 +842,12 @@ int main(int argc, char **argv)
             {
                 std::fprintf(stderr, "[dq8] could not read %s; using default settings\n", settingsPath.c_str());
             }
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+            if (!savestatesCliOverride.has_value())
+            {
+                savestatesEnabled = settings.debugHotkeys;
+            }
+#endif
             // --scale is for this run; the saved setting stays as it was.
             sdlBackend->setResolutionScale(resolutionScale != 0u ? resolutionScale : settings.resolutionScale);
             const auto [width, height] = initialWindowSize(settings);
@@ -830,7 +870,7 @@ int main(int argc, char **argv)
                 runtime.setExternalPresenter(&pumpSdlGpuPresenter, sdlBackend.get());
                 menu = createMenu(runtime, *sdlBackend, std::move(settings), settingsPath, sound
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
-                                  , savestatesEnabled, entryPoint, savestatePath, traceSlot
+                                  , savestatesEnabled, entryPoint, savestatePath, traceSlot, &restartRequested
 #endif
                                   );
             }
@@ -978,6 +1018,13 @@ int main(int argc, char **argv)
     if (!std::getenv("DQ8_DISABLE_FAST_SOFTFLOAT") && !dq8::installFastSoftFloat(runtime))
         std::fprintf(stderr, "[dq8] fast soft-float acceleration could not be installed\n");
 
+    if (auto origVertexSubmit = runtime.lookupFunctionOrNull(kSunFanVertexSubmitAddr))
+    {
+        g_origSunFanVertexSubmit = origVertexSubmit;
+        if (!runtime.replaceFunction(kSunFanVertexSubmitAddr, &sunFanClosingVertexFix))
+            std::fprintf(stderr, "[dq8] sun fan closing vertex fix failed to install\n");
+    }
+
     if (tracePrintf)
     {
         // Must come after loadELF(): it is what populates the function table
@@ -1052,6 +1099,28 @@ int main(int argc, char **argv)
     menu.reset();
 #endif
     std::printf("[dq8] PS2Runtime::run() returned\n");
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    if (restartRequested)
+    {
+        std::printf("[dq8] restarting process...\n");
+#ifdef _WIN32
+        wchar_t exePath[MAX_PATH]{};
+        const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        if (len > 0 && len < MAX_PATH)
+        {
+            std::wstring cmdLine = GetCommandLineW();
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(exePath, cmdLine.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+            {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+#endif
+    }
+#endif
     return 0;
 }
 

@@ -403,8 +403,17 @@ void Overlay::drawInterfacePage() {
         sectionHeader("Debug");
         if (beginSettings("debug")) {
             settingRow("Debug hotkeys", "Enable F5/F9 savestates and F8 GS trace capture.");
-            if (toggle("debughotkeys", &m_settings.debugHotkeys))
+            if (toggle("debughotkeys", &m_settings.debugHotkeys)) {
                 markDirty();
+                m_restartPromptOpen = (m_settings.debugHotkeys != m_initialDebugHotkeys);
+            }
+            if (m_settings.debugHotkeys != m_initialDebugHotkeys) {
+                settingRow("Restart required", "Changes take effect after restarting the game.");
+                if (m_host.requestRestart && ImGui::Button("Restart")) {
+                    saveIfDirty(true);
+                    m_host.requestRestart();
+                }
+            }
             endSettings();
         }
     }

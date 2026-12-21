@@ -49,6 +49,7 @@ struct HostServices {
     std::function<bool(std::string &)> saveState;
     std::function<bool(std::string &)> loadState;
     std::function<void()> captureTrace;
+    std::function<void()> requestRestart;
 #endif
 };
 
@@ -152,6 +153,7 @@ private:
     // Settings side.
     void markDirty();
     void saveIfDirty(bool force);
+    void drawRestartPrompt();
     void applyVolume();
     void applyPause();
     void setFullscreen(bool fullscreen);
@@ -220,6 +222,10 @@ private:
     double m_dirtyAt = 0.0;
 
     bool m_closePopups = false;
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    bool m_initialDebugHotkeys = false;
+    bool m_restartPromptOpen = false;
+#endif
     std::vector<ScriptStep> m_script;
     double m_scriptStart = 0.0;
 

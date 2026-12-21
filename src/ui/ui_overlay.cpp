@@ -45,7 +45,11 @@ float easeOut(float t) { return 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t); }
 
 Overlay::Overlay(gfx::SdlGpuBackend &backend, Settings settings, std::string settingsPath, HostServices host)
     : m_backend(backend), m_settings(std::move(settings)), m_settingsPath(std::move(settingsPath)),
-      m_host(std::move(host)) {}
+      m_host(std::move(host))
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+      , m_initialDebugHotkeys(m_settings.debugHotkeys)
+#endif
+{}
 
 Overlay::~Overlay() {
     for (auto &saver : m_savers)
@@ -520,6 +524,7 @@ void Overlay::drawFrame() {
     if (m_statsOpen)
         drawStats();
     drawCapturePrompt();
+    drawRestartPrompt();
     drawFps();
     drawSpeedBadge();
     drawPauseBanner();
@@ -758,6 +763,44 @@ void Overlay::drawCapturePrompt() {
         ImGui::EndPopup();
     }
     ImGui::PopStyleVar();
+}
+
+void Overlay::drawRestartPrompt() {
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    constexpr const char *kName = "##restart_debug";
+    if (m_restartPromptOpen && !ImGui::IsPopupOpen(kName))
+        ImGui::OpenPopup(kName);
+    const ImGuiViewport *viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x * 0.5f, viewport->Pos.y + viewport->Size.y * 0.5f),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em(1.6f), em(1.2f)));
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove;
+    if (ImGui::BeginPopupModal(kName, nullptr, flags)) {
+        if (!m_restartPromptOpen) {
+            ImGui::CloseCurrentPopup();
+        } else {
+            decorateWindow();
+            ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.15f);
+            ImGui::TextColored(ImColor(palette::kGold), "Restart required");
+            ImGui::PopFont();
+            ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
+            ImGui::TextUnformatted("A restart is required for these changes to take effect.\nDo you want to proceed?");
+            ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
+            if (ImGui::Button("Restart")) {
+                saveIfDirty(true);
+                m_restartPromptOpen = false;
+                if (m_host.requestRestart)
+                    m_host.requestRestart();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Not now") || ImGui::IsKeyPressed(ImGuiKey_Escape))
+                m_restartPromptOpen = false;
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar();
+#endif
 }
 
 void Overlay::sampleFrameRate() {
