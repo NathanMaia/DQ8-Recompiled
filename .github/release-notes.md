@@ -1,5 +1,17 @@
 Built from @COMMIT@ on `main`.
 
+## What's New
+
+- **Much sharper videos with a quality slider:** Cutscenes and opening videos now look significantly clearer and cleaner, with less blockiness and better colors. You can pick how strong the enhancement is (from **Off** up to **Ultra**) using the new **Video quality** slider in both the launcher and the in-game menu (**F1 → Display → Picture**).
+- **Optional HD video replacements:** If you have upscaled versions of the game's movies, you can drop them into `mods/movies/` and turn on **HD replacement videos** to play them automatically. If a video is missing or the option is off, the game seamlessly falls back to the original disc movie.
+- **No more audio static during drops or pauses:** Fixed an issue that could cause loud static noise in videos or menus when the game paused, loaded, or briefly slowed down.
+- **Sky and sun visual fix:** Fixed a visual seam/line artifact around the sun glow in the sky.
+- **Smoother effects and menus:** Improved performance during heavy battle effects and when 3D character previews appear on top of 2D menus (such as equipping items in the inventory).
+- **Safer debug tools:** Debug shortcuts (quick savestates and capture tools) are now hidden behind the **Debug mode** checkbox in the settings menu and ask before restarting the game so they don't interfere with normal play.
+- **Faster builds & reliability fixes:** Fixed a build step that could hang when preparing video shaders, and fixed graphics test checks so the full test suite passes cleanly.
+
+---
+
 These downloads build Dragon Quest VIII from your own disc: the launcher translates and compiles the game on your computer, and nothing from the game is in them. You need a disc image of the North American release (SLUS-21207).
 
 | Your computer | Download |

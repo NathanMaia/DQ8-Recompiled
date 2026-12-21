@@ -290,9 +290,34 @@ void Overlay::drawDisplayPage() {
             markDirty();
         }
 
-        settingRow("Enhanced videos", "Deblocks and sharpens the videos when the internal resolution is 2x or more.");
-        if (toggle("videoenhance", &m_settings.display.enhanceVideo)) {
+        static constexpr const char *kVideoQualityLabels[] = {
+            "0 - Off",
+            "1 - Low (FSR1 2x)",
+            "2 - Medium (Restore + FSR1)",
+            "3 - High (Neural 2x)",
+            "4 - Ultra (Neural 4x)",
+        };
+        static constexpr const char *kVideoQualityHelp[] = {
+            "Raw decoded video frames (with improved YUV chroma decoding).",
+            "Smooth deblock and FSR1 2x upscaling with denoised sharpening.",
+            "Anime4K Restore CNN (deblock/deringing) + FSR1 2x upscaling.",
+            "Anime4K Restore CNN + Anime4K Upscale CNN 2x (recommended).",
+            "Anime4K Restore CNN + chained 4x Neural CNN (highest real-time quality).",
+        };
+        int vq = std::clamp(static_cast<int>(m_settings.display.videoQuality), 0, 4);
+        settingRow("Video quality", kVideoQualityHelp[vq]);
+        if (ImGui::SliderInt("##videoquality", &vq, 0, 4, kVideoQualityLabels[vq])) {
+            m_settings.display.videoQuality = static_cast<gfx::SdlGpuVideoQuality>(vq);
             m_backend.setDisplayOptions(m_settings.display);
+            markDirty();
+        }
+
+        settingRow("HD replacement videos",
+                   "Plays 1080p/4K videos placed in mods/movies/ when present; falls back to the real-time filter otherwise.");
+        if (toggle("hdmovies", &m_settings.display.hdMovies)) {
+            m_backend.setDisplayOptions(m_settings.display);
+            if (m_host.setHdMoviesEnabled)
+                m_host.setHdMoviesEnabled(m_settings.display.hdMovies);
             markDirty();
         }
         endSettings();

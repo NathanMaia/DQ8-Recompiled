@@ -58,6 +58,7 @@ const uint FLAG_ATE = 1u << 4u;
 const uint FLAG_LINEAR = 1u << 5u;
 const uint FLAG_NATIVE_GRID = 1u << 6u;
 const uint FLAG_SMOOTH_2D = 1u << 7u;
+const uint FLAG_HD_VIDEO = 1u << 10u;
 
 const uint WRAP_REPEAT = 0u;
 const uint WRAP_CLAMP = 1u;
@@ -532,6 +533,25 @@ vec4 sampleTexture() {
         return sampleSmooth2d(texel, 1.0);
     }
 #endif
+
+    if ((params.control.x & FLAG_HD_VIDEO) != 0u) {
+        // External HD replacement video: params.region.xy holds the native
+        // source frame size (e.g. 512x448) while gsTexture holds the HD frame
+        // (e.g. 1920x1080 or 3840x2160). Sample bilinearly with edge clamping.
+        const ivec2 hdDim = max(textureSize(gsTexture, 0), ivec2(1));
+        const vec2 uv = clamp(texel / max(params.region.xy, vec2(1.0)), vec2(0.0), vec2(1.0));
+        const vec2 coord = uv * vec2(hdDim) - 0.5;
+        const ivec2 base = ivec2(floor(coord));
+        const vec2 f = coord - vec2(base);
+        const ivec2 hi = hdDim - 1;
+        const ivec2 p0 = clamp(base, ivec2(0), hi);
+        const ivec2 p1 = clamp(base + ivec2(1), ivec2(0), hi);
+        const vec4 c00 = texelFetch(gsTexture, ivec2(p0.x, p0.y), 0);
+        const vec4 c10 = texelFetch(gsTexture, ivec2(p1.x, p0.y), 0);
+        const vec4 c01 = texelFetch(gsTexture, ivec2(p0.x, p1.y), 0);
+        const vec4 c11 = texelFetch(gsTexture, ivec2(p1.x, p1.y), 0);
+        return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+    }
 
     const ivec2 texDim = textureSize(gsTexture, 0);
 

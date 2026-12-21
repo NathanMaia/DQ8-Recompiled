@@ -44,7 +44,9 @@ void settingsRoundTrip() {
     settings.display.removeLineBlend = false; // the game's default is on
     settings.display.areaDownscale = false;   // the game's default is on
     settings.display.smooth2d = gfx::SdlGpuSmooth2d::Bicubic; // the game's default is sharp
-    settings.display.enhanceVideo = false;    // the game's default is on
+    settings.display.videoQuality = gfx::SdlGpuVideoQuality::Off; // the game's default is High
+    settings.display.hdMovies = false;                            // the game's default is true
+    settings.hdMoviesDir = "C:/custom/movies";
     settings.resolutionScale = 3u;
     settings.volume = 42;
     settings.muted = true;
@@ -105,6 +107,27 @@ void smooth2dModes() {
     require(legacy.display.smooth2d == gfx::SdlGpuSmooth2d::BicubicSharp, "smooth_2d = 1 reads as sharp");
     ui::parseSettings("[display]\nsmooth_2d = mmpx\n", legacy);
     require(legacy.display.smooth2d == gfx::SdlGpuSmooth2d::Mmpx, "smooth_2d = mmpx reads as mmpx");
+
+    const gfx::SdlGpuVideoQuality qualities[] = {
+        gfx::SdlGpuVideoQuality::Off, gfx::SdlGpuVideoQuality::Low,
+        gfx::SdlGpuVideoQuality::Medium, gfx::SdlGpuVideoQuality::High,
+        gfx::SdlGpuVideoQuality::Ultra};
+    for (const auto q : qualities) {
+        ui::Settings s;
+        s.display.videoQuality = q;
+        const std::string t = ui::serializeSettings(s);
+        ui::Settings p;
+        ui::parseSettings(t, p);
+        require(p.display.videoQuality == q, "video_quality survives a round trip: " + t);
+    }
+    ui::parseSettings("[display]\nenhance_video = 0\n", legacy);
+    require(legacy.display.videoQuality == gfx::SdlGpuVideoQuality::Off, "legacy enhance_video=0 reads as off");
+    ui::parseSettings("[display]\nenhance_video = 1\n", legacy);
+    require(legacy.display.videoQuality == gfx::SdlGpuVideoQuality::Low, "legacy enhance_video=1 reads as low");
+    ui::parseSettings("[display]\nvideo_quality = 4\n", legacy);
+    require(legacy.display.videoQuality == gfx::SdlGpuVideoQuality::Ultra, "numeric video_quality=4 reads as ultra");
+    ui::parseSettings("[display]\nhd_movies = 0\n", legacy);
+    require(!legacy.display.hdMovies, "hd_movies=0 disables HD replacement movies");
 }
 
 void malformedSettings() {

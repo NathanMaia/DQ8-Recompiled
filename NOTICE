@@ -22,6 +22,10 @@ Dear ImGui: https://github.com/ocornut/imgui (MIT)
 AMD FidelityFX Super Resolution 1 (FSR 1), ffx_a.h and ffx_fsr1.h:
   https://github.com/GPUOpen-Effects/FidelityFX-FSR (MIT)
   License: thirdparty/fsr1/LICENSE.txt
+Anime4K v4.0 Restore CNN (L) and v3.2 Upscale CNN x2 (L), adapted to Vulkan GLSL
+  in src/gfx/backends/sdlgpu/shaders/gs_video_restore.frag and
+  gs_video_upscale.frag: by bloc97, Copyright (c) 2019 bloc97 (MIT)
+  https://github.com/bloc97/Anime4K (MIT notice kept in each shader header)
 MMPX pixel-art scaler, ported to GLSL in src/gfx/backends/sdlgpu/shaders/gs_draw.frag
   (sampleMmpx): by Morgan McGuire and Mara Gagiu, adapted for GLSL by hunterk
   https://casual-effects.com/research/McGuire2021PixelArt/ (MIT)

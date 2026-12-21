@@ -41,6 +41,7 @@
 #include "ui/ui_overlay.h"
 #include "../../tools/runtime/gs_fan_probe.h"
 #include "runtime/ps2_pad_host.h"
+#include "Stubs/MPEG.h"
 #include <SDL3/SDL_filesystem.h>
 
 #include <utility>
@@ -102,6 +103,7 @@ namespace
             return dq8::diagnostics::RenderCadenceProbe::instance().publishedCompletedRoutines();
         };
         host.guestFrame = [] { return ps2PadCurrentGuestFrame(); };
+        host.setHdMoviesEnabled = [](bool enabled) { ps2_stubs::setMpegHdMoviesEnabled(enabled); };
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
         if (savestatesEnabled)
         {
@@ -848,6 +850,8 @@ int main(int argc, char **argv)
                 savestatesEnabled = settings.debugHotkeys;
             }
 #endif
+            ps2_stubs::setMpegHdMoviesEnabled(settings.display.hdMovies);
+            ps2_stubs::setMpegHdMoviesDir(settings.hdMoviesDir);
             // --scale is for this run; the saved setting stays as it was.
             sdlBackend->setResolutionScale(resolutionScale != 0u ? resolutionScale : settings.resolutionScale);
             const auto [width, height] = initialWindowSize(settings);
@@ -1090,10 +1094,25 @@ int main(int argc, char **argv)
         sdlWindowBackend->setCompletedRenderCounter([] {
             return dq8::diagnostics::RenderCadenceProbe::instance().publishedCompletedRoutines();
         });
+    if (sdlWindowBackend)
+    {
+        ps2_stubs::setMpegHdFrameCallback(
+            [](const ps2_stubs::MpegHdFrameView *frame, void *userData) {
+                auto *backend = static_cast<dq8::gfx::SdlGpuBackend *>(userData);
+                if (!backend)
+                    return;
+                if (frame && frame->rgba && frame->width > 0u && frame->height > 0u)
+                    backend->submitHdVideoFrame(frame->rgba, frame->width, frame->height, frame->generation);
+                else
+                    backend->clearHdVideoFrame();
+            },
+            sdlWindowBackend);
+    }
 #endif
     runtime.run();
 
 #if defined(DQ8_HAS_SDLGPU)
+    ps2_stubs::setMpegHdFrameCallback(nullptr, nullptr);
     if (sdlWindowBackend)
         sdlWindowBackend->setOverlay(nullptr);
     menu.reset();

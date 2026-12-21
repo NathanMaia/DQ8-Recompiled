@@ -95,7 +95,7 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
                                                           gfx::SdlGpuFilter::Nearest};
     SettingsPage page{};
     // Settings the script changes are saved as the menu's own changes are.
-    static constexpr const char *kSaved[] = {"aspect", "filter", "integer", "supersample", "smooth2d", "videoenhance", "scale", "fps", "speed"};
+    static constexpr const char *kSaved[] = {"aspect", "filter", "integer", "supersample", "smooth2d", "videoenhance", "videoquality", "hdmovies", "scale", "fps", "speed"};
     if (std::find(std::begin(kSaved), std::end(kSaved), command) != std::end(kSaved))
         markDirty();
     if (command == "menu") {
@@ -136,9 +136,25 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
         if (!pick(first, kSmooth2dModes, kSmooth2dValues, m_settings.display.smooth2d))
             m_settings.display.smooth2d = gfx::SdlGpuSmooth2d::BicubicSharp;
         m_backend.setDisplayOptions(m_settings.display);
-    } else if (command == "videoenhance") {
-        m_settings.display.enhanceVideo = on;
+    } else if (command == "videoenhance" || command == "videoquality") {
+        static constexpr const char *kQualNames[] = {"off", "low", "medium", "high", "ultra"};
+        static constexpr gfx::SdlGpuVideoQuality kQualVals[] = {
+            gfx::SdlGpuVideoQuality::Off, gfx::SdlGpuVideoQuality::Low,
+            gfx::SdlGpuVideoQuality::Medium, gfx::SdlGpuVideoQuality::High,
+            gfx::SdlGpuVideoQuality::Ultra};
+        if (first == "0") m_settings.display.videoQuality = gfx::SdlGpuVideoQuality::Off;
+        else if (first == "1") m_settings.display.videoQuality = gfx::SdlGpuVideoQuality::Low;
+        else if (first == "2") m_settings.display.videoQuality = gfx::SdlGpuVideoQuality::Medium;
+        else if (first == "3") m_settings.display.videoQuality = gfx::SdlGpuVideoQuality::High;
+        else if (first == "4") m_settings.display.videoQuality = gfx::SdlGpuVideoQuality::Ultra;
+        else if (!pick(first, kQualNames, kQualVals, m_settings.display.videoQuality))
+            m_settings.display.videoQuality = on ? gfx::SdlGpuVideoQuality::High : gfx::SdlGpuVideoQuality::Off;
         m_backend.setDisplayOptions(m_settings.display);
+    } else if (command == "hdmovies") {
+        m_settings.display.hdMovies = on;
+        m_backend.setDisplayOptions(m_settings.display);
+        if (m_host.setHdMoviesEnabled)
+            m_host.setHdMoviesEnabled(on);
     } else if (command == "scale") {
         requestScale(static_cast<uint32_t>(std::clamp(std::atoi(first.c_str()), 1, 8)));
     } else if (command == "fps") {

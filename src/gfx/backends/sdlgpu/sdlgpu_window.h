@@ -33,6 +33,15 @@ enum class SdlGpuSmooth2d : uint8_t {
     ScaleFx,      // ScaleFX edge scaler
 };
 
+// Real-time video enhancement level (0 = off, 4 = Anime4K Restore + 4x CNN).
+enum class SdlGpuVideoQuality : uint8_t {
+    Off = 0,
+    Low = 1,    // Smooth deblock + FSR1 EASU (2x) + RCAS denoise
+    Medium = 2, // Anime4K Restore CNN L (1x) + FSR1 EASU (2x) + RCAS denoise
+    High = 3,   // Anime4K Restore CNN L (1x) + Anime4K Upscale CNN x2 L (2x) + light RCAS
+    Ultra = 4,  // Anime4K Restore CNN L (1x) + Upscale CNN x2 L twice (4x) + light RCAS
+};
+
 struct SdlGpuDisplayOptions {
     SdlGpuAspect aspect = SdlGpuAspect::Auto;
     SdlGpuFilter filter = SdlGpuFilter::Sharp;
@@ -46,7 +55,9 @@ struct SdlGpuDisplayOptions {
     bool areaDownscale = false;
     // Smooths 2D text and portraits (sprites read point-sampled), and enhances the videos.
     SdlGpuSmooth2d smooth2d = SdlGpuSmooth2d::Off;
-    bool enhanceVideo = false;
+    SdlGpuVideoQuality videoQuality = SdlGpuVideoQuality::Off;
+    // Plays external HD replacement videos from mods/movies/ when available.
+    bool hdMovies = true;
     bool operator==(const SdlGpuDisplayOptions &) const = default;
 };
 

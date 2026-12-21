@@ -16,6 +16,7 @@ using gfx::PadInput;
 using gfx::SdlGpuAspect;
 using gfx::SdlGpuFilter;
 using gfx::SdlGpuSmooth2d;
+using gfx::SdlGpuVideoQuality;
 
 template <typename T>
 struct Named {
@@ -30,6 +31,10 @@ constexpr Named<SdlGpuFilter> kFilters[] = {
 constexpr Named<SdlGpuSmooth2d> kSmooth2dModes[] = {
     {SdlGpuSmooth2d::Off, "off"}, {SdlGpuSmooth2d::Bicubic, "bicubic"}, {SdlGpuSmooth2d::BicubicSharp, "sharp"},
     {SdlGpuSmooth2d::Mmpx, "mmpx"}, {SdlGpuSmooth2d::ScaleFx, "scalefx"}};
+constexpr Named<SdlGpuVideoQuality> kVideoQualities[] = {
+    {SdlGpuVideoQuality::Off, "off"}, {SdlGpuVideoQuality::Low, "low"},
+    {SdlGpuVideoQuality::Medium, "medium"}, {SdlGpuVideoQuality::High, "high"},
+    {SdlGpuVideoQuality::Ultra, "ultra"}};
 constexpr Named<SDL_GPUPresentMode> kPresentModes[] = {
     {SDL_GPU_PRESENTMODE_VSYNC, "vsync"}, {SDL_GPU_PRESENTMODE_MAILBOX, "mailbox"},
     {SDL_GPU_PRESENTMODE_IMMEDIATE, "immediate"}};
@@ -78,6 +83,16 @@ void parseSmooth2d(const std::string &text, SdlGpuSmooth2d &out) {
         parseNamed(kSmooth2dModes, text, out);
 }
 
+// Accepts names (off/low/medium/high/ultra) or numeric levels (0..4).
+void parseVideoQuality(const std::string &text, SdlGpuVideoQuality &out) {
+    if (text == "0") out = SdlGpuVideoQuality::Off;
+    else if (text == "1") out = SdlGpuVideoQuality::Low;
+    else if (text == "2") out = SdlGpuVideoQuality::Medium;
+    else if (text == "3") out = SdlGpuVideoQuality::High;
+    else if (text == "4") out = SdlGpuVideoQuality::Ultra;
+    else parseNamed(kVideoQualities, text, out);
+}
+
 template <typename T>
 void parseNumber(const std::string &text, T &out, T low, T high) {
     char *end = nullptr;
@@ -114,7 +129,15 @@ void apply(Settings &s, const std::string &section, const std::string &key, cons
         else if (key == "remove_line_blend") parseBool(value, s.display.removeLineBlend);
         else if (key == "area_downscale") parseBool(value, s.display.areaDownscale);
         else if (key == "smooth_2d") parseSmooth2d(value, s.display.smooth2d);
-        else if (key == "enhance_video") parseBool(value, s.display.enhanceVideo);
+        else if (key == "video_quality") parseVideoQuality(value, s.display.videoQuality);
+        else if (key == "enhance_video") {
+            if (value == "1" || value == "true" || value == "yes")
+                s.display.videoQuality = SdlGpuVideoQuality::Low;
+            else if (value == "0" || value == "false" || value == "no")
+                s.display.videoQuality = SdlGpuVideoQuality::Off;
+        }
+        else if (key == "hd_movies") parseBool(value, s.display.hdMovies);
+        else if (key == "hd_movies_dir") s.hdMoviesDir = value;
         else if (key == "present") parseNamed(kPresentModes, value, s.display.presentMode);
     } else if (section == "sound") {
         if (key == "volume") parseNumber(value, s.volume, 0, 100);
@@ -167,8 +190,11 @@ std::string serializeSettings(const Settings &s) {
         << "\nremove_line_blend = " << flag(s.display.removeLineBlend)
         << "\narea_downscale = " << flag(s.display.areaDownscale)
         << "\nsmooth_2d = " << nameOf(kSmooth2dModes, s.display.smooth2d)
-        << "\nenhance_video = " << flag(s.display.enhanceVideo)
-        << "\npresent = " << nameOf(kPresentModes, s.display.presentMode) << "\n\n"
+        << "\nvideo_quality = " << nameOf(kVideoQualities, s.display.videoQuality)
+        << "\nhd_movies = " << flag(s.display.hdMovies);
+    if (!s.hdMoviesDir.empty())
+        out << "\nhd_movies_dir = " << s.hdMoviesDir;
+    out << "\npresent = " << nameOf(kPresentModes, s.display.presentMode) << "\n\n"
         << "[sound]\nvolume = " << s.volume << "\nmuted = " << flag(s.muted)
         << "\nmute_in_background = " << flag(s.muteInBackground) << "\n\n"
         << "[controls]\nkeyboard = " << flag(s.pad.keyboardEnabled)

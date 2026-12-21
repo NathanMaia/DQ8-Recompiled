@@ -103,6 +103,8 @@ bool Overlay::initialize(SDL_Window *window, SDL_GPUTextureFormat format, std::s
 
 void Overlay::applySettings() {
     m_backend.setDisplayOptions(m_settings.display);
+    if (m_host.setHdMoviesEnabled)
+        m_host.setHdMoviesEnabled(m_settings.display.hdMovies);
     m_backend.padInput().setConfig(m_settings.pad);
     if (m_window && m_window == m_backend.window() && m_settings.fullscreen)
         SDL_SetWindowFullscreen(m_window, true);

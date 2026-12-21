@@ -174,6 +174,10 @@ public:
     void setOverlay(SdlGpuOverlay *overlay);
     void setDisplayOptions(const SdlGpuDisplayOptions &options);
     const SdlGpuDisplayOptions &displayOptions() const;
+    // Submits or clears an external HD replacement video frame (RGBA8, alpha=0x80).
+    // Safe to call from the EE/MPEG thread.
+    void submitHdVideoFrame(const uint8_t *rgba, uint32_t width, uint32_t height, uint64_t generation);
+    void clearHdVideoFrame();
     // False when the window cannot present in that mode; VSync is used instead.
     bool supportsPresentMode(SDL_GPUPresentMode mode) const;
     SDL_Window *window() const;

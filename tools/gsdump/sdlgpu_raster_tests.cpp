@@ -1095,8 +1095,11 @@ bool opaqueSpriteRefreshCase(Harness &harness) {
         harness.submit(spriteBatch(state, x0, 0, kSurfaceWidth, kSurfaceHeight,
                                    rgba(96, 64, 48, 128)));
         harness.finish();
+        // Mode 0 overwrites the entire target opaquely; mode 3 (Alpha NEVER with
+        // AFAIL=KEEP) is culled before touching the target, so neither refreshes.
+        const uint32_t expectedRefreshes = (mode == 0u || mode == 3u) ? 0u : 1u;
         if (reportBackendError(harness, "opaque sprite refresh") ||
-            harness.gpu->stats().colorRefreshes != (mode == 0u ? 0u : 1u)) {
+            harness.gpu->stats().colorRefreshes != expectedRefreshes) {
             std::fprintf(stderr, "FAIL: opaque sprite refresh mode=%u upload count\n", mode);
             return false;
         }
@@ -2564,7 +2567,9 @@ bool scaleFxSerialCase(Harness &harness) {
     const uint32_t alphaAfter = cornerAlpha();
 
     // (d) An identical partial rewrite does not start a new ScaleFX result; a real
-    // change does.
+    // change does. Present first so the per-frame ScaleFX render budget resets
+    // between (a) and (d), matching separate gameplay frames.
+    (void)presentFrame(harness, GS_PSM_CT32);
     const uint64_t rendersBefore = harness.gpu->stats().scaleFxRenders;
     transferTexels(harness, kBlocksWide, 2u, 2u, alphaCorner);
     const uint32_t alphaIdentical = cornerAlpha();
@@ -3002,7 +3007,7 @@ void uploadVideo(Harness &harness, bool blocks, VideoPixelFn pixelAt = videoStep
 PresentationFrame renderVideo(Harness &harness, bool enhance, bool blocks,
                               VideoPixelFn pixelAt = videoStep, bool linear = false) {
     dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
-    options.enhanceVideo = enhance;
+    options.videoQuality = enhance ? dq8::gfx::SdlGpuVideoQuality::Low : dq8::gfx::SdlGpuVideoQuality::Off;
     harness.gpu->setDisplayOptions(options);
     harness.gpu->setResolutionScale(kSmoothScale);
     harness.begin();
@@ -3036,7 +3041,7 @@ struct VideoOffOnExit {
     explicit VideoOffOnExit(Harness &h) : harness(h) {}
     ~VideoOffOnExit() {
         dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
-        options.enhanceVideo = false;
+        options.videoQuality = dq8::gfx::SdlGpuVideoQuality::Off;
         harness.gpu->setDisplayOptions(options);
     }
     Harness &harness;
@@ -3080,7 +3085,7 @@ uint32_t countDiffering(const PresentationFrame &a, const PresentationFrame &b) 
 // longer a video frame, so the option must not change what they show.
 PresentationFrame renderOverVideo(Harness &harness, bool enhance) {
     dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
-    options.enhanceVideo = enhance;
+    options.videoQuality = enhance ? dq8::gfx::SdlGpuVideoQuality::Low : dq8::gfx::SdlGpuVideoQuality::Off;
     harness.gpu->setDisplayOptions(options);
     harness.gpu->setResolutionScale(kSmoothScale);
     harness.begin();
@@ -3112,7 +3117,7 @@ PresentationFrame renderOverVideo(Harness &harness, bool enhance) {
 // Each sprite must read the frame that was uploaded when it was submitted.
 PresentationFrame renderTwoFrames(Harness &harness, bool enhance) {
     dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
-    options.enhanceVideo = enhance;
+    options.videoQuality = enhance ? dq8::gfx::SdlGpuVideoQuality::Low : dq8::gfx::SdlGpuVideoQuality::Off;
     harness.gpu->setDisplayOptions(options);
     harness.gpu->setResolutionScale(kSmoothScale);
     harness.begin();
@@ -3237,6 +3242,66 @@ bool videoEnhanceCase(Harness &harness) {
 
 } // namespace
 
+bool hdVideoReplacementCase(Harness &harness) {
+    dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+    options.hdMovies = true;
+    options.videoQuality = dq8::gfx::SdlGpuVideoQuality::Off;
+    harness.gpu->setDisplayOptions(options);
+    harness.gpu->setResolutionScale(kSmoothScale);
+
+    // 192x108 HD texture: left half green, right half blue, alpha = 0x80.
+    constexpr uint32_t kHdW = 192u;
+    constexpr uint32_t kHdH = 108u;
+    std::vector<uint8_t> hdPixels(size_t(kHdW) * kHdH * 4u);
+    for (uint32_t y = 0u; y < kHdH; ++y) {
+        for (uint32_t x = 0u; x < kHdW; ++x) {
+            uint8_t *p = hdPixels.data() + (size_t(y) * kHdW + x) * 4u;
+            p[0] = 0u;
+            p[1] = x < kHdW / 2u ? 220u : 10u;
+            p[2] = x < kHdW / 2u ? 10u : 220u;
+            p[3] = 0x80u;
+        }
+    }
+    harness.gpu->submitHdVideoFrame(hdPixels.data(), kHdW, kHdH, 42u);
+
+    harness.begin();
+    uploadVideo(harness, true, videoFlatA);
+    harness.gpu->Submit(texelSprite(videoState(), 0.0f, 0.0f, 256.0f, 256.0f, 256.0f, 256.0f));
+    GSPresentationRequest request{};
+    request.pmode = 1u;
+    request.dispfb1 = uint64_t(kVideoTargetPage) | (uint64_t(kVideoPages) << 9u) |
+                      (uint64_t(GS_PSM_CT32) << 15u);
+    request.display1 = (uint64_t(kVideoSize - 1u) << 32u) | (uint64_t(kVideoSize - 1u) << 44u);
+    PresentationFrame hdFrame = harness.gpu->Present(request);
+
+    const uint32_t left = texelCentre(hdFrame, 48u, 128u);
+    const uint32_t right = texelCentre(hdFrame, 208u, 128u);
+    const bool hdOk = channel(left, 8u) > 180u && channel(left, 16u) < 40u &&
+                      channel(right, 16u) > 180u && channel(right, 8u) < 40u;
+
+    harness.gpu->clearHdVideoFrame();
+    harness.begin();
+    uploadVideo(harness, true, videoFlatA);
+    harness.gpu->Submit(texelSprite(videoState(), 0.0f, 0.0f, 256.0f, 256.0f, 256.0f, 256.0f));
+    PresentationFrame rawFrame = harness.gpu->Present(request);
+    harness.gpu->setResolutionScale(1u);
+
+    const uint32_t rawCenter = texelCentre(rawFrame, 48u, 128u);
+    const bool rawOk = std::abs(int(channel(rawCenter, 0u)) - 40) < 4 &&
+                       std::abs(int(channel(rawCenter, 8u)) - 40) < 4;
+    if (!hdOk) {
+        std::fprintf(stderr, "FAIL: HD video replacement did not override frame (left=0x%08x right=0x%08x)\n",
+                     left, right);
+        return false;
+    }
+    if (!rawOk) {
+        std::fprintf(stderr, "FAIL: clearing HD video did not revert to source frame (center=0x%08x)\n",
+                     rawCenter);
+        return false;
+    }
+    return true;
+}
+
 int main() {
     std::string error;
     std::unique_ptr<dq8::gfx::SdlGpuBackend> backend = dq8::gfx::createSdlGpuBackend(error);
@@ -3262,7 +3327,7 @@ int main() {
         !smoothPointGridCase(harness) ||
         !smoothUnchangedCase(harness) ||
         !smoothSpanCase(harness) || !smoothSameWithFilterCases(harness) ||
-        !videoEnhanceCase(harness) ||
+        !videoEnhanceCase(harness) || !hdVideoReplacementCase(harness) ||
         !preparedPresentationSlotsCase(harness) ||
         !preparedPresentationCancellationCase() ||
         !drawThenTransferPresentCase(harness) || !aliasedColorTargetsCase(harness) ||

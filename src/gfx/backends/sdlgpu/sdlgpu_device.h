@@ -100,6 +100,7 @@ inline constexpr uint32_t kFragFlagLinear = 1u << 5u;
 inline constexpr uint32_t kFragFlagNativeGrid = 1u << 6u;
 // Smooth 2D draw: Catmull-Rom over the texel rectangle carried by the vertex.
 inline constexpr uint32_t kFragFlagSmooth2d = 1u << 7u;
+inline constexpr uint32_t kFragFlagHdVideo = 1u << 10u;
 inline constexpr uint32_t kFragTargetScaleShift = 24u;
 
 struct GsPipelineKey {
@@ -218,6 +219,7 @@ public:
     // the fragment shader, which needs raw texel fetches, so the sampler's own
     // parameters never vary.
     SDL_GPUSampler *sampler() const { return m_sampler; }
+    SDL_GPUSampler *linearSampler() const { return m_linearSampler; }
 
     size_t pipelineCount() const { return m_pipelines.size() + (m_reinterpretPipeline ? 1u : 0u) + (m_displayPipeline ? 1u : 0u) + (m_resamplePipeline ? 1u : 0u); }
     bool framebufferFetch() const { return m_framebufferFetch; }

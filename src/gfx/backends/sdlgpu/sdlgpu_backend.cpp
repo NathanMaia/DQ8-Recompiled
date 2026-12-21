@@ -721,7 +721,132 @@ struct SdlGpuBackend::Impl {
     // output is about to be rewritten, so queued draws must be recorded first.
     SDL_GPUTexture *videoSource = nullptr;
     uint64_t videoGeneration = 0u;
+    SdlGpuVideoQuality videoLastQuality = SdlGpuVideoQuality::Off;
     bool videoFailureReported = false;
+
+    // External HD replacement movie frame (from MPEG.cpp).
+    std::mutex hdVideoMutex;
+    bool hdVideoActive = false;
+    uint32_t hdVideoWidth = 0u;
+    uint32_t hdVideoHeight = 0u;
+    uint64_t hdVideoGeneration = 0u;
+    std::vector<uint8_t> hdVideoPixels;
+    SDL_GPUTexture *hdVideoTexture = nullptr;
+    SDL_GPUTransferBuffer *hdVideoTransfer = nullptr;
+    uint32_t hdVideoTexW = 0u;
+    uint32_t hdVideoTexH = 0u;
+    uint32_t hdVideoTransferSize = 0u;
+    uint64_t hdVideoUploadedGen = 0u;
+
+    void releaseHdVideoGpu() {
+        SDL_GPUDevice *handle = device.handle();
+        if (handle) {
+            if (hdVideoTexture)
+                SDL_ReleaseGPUTexture(handle, hdVideoTexture);
+            if (hdVideoTransfer)
+                SDL_ReleaseGPUTransferBuffer(handle, hdVideoTransfer);
+        }
+        hdVideoTexture = nullptr;
+        hdVideoTransfer = nullptr;
+        hdVideoTexW = 0u;
+        hdVideoTexH = 0u;
+        hdVideoTransferSize = 0u;
+        hdVideoUploadedGen = 0u;
+    }
+
+    bool ensureHdVideoTexture(SDL_GPUTexture *&outTex) {
+        outTex = nullptr;
+        uint32_t w = 0u;
+        uint32_t h = 0u;
+        uint64_t gen = 0u;
+        std::vector<uint8_t> uploadPixels;
+        {
+            std::lock_guard<std::mutex> lock(hdVideoMutex);
+            if (!hdVideoActive || hdVideoWidth == 0u || hdVideoHeight == 0u || hdVideoPixels.empty())
+                return true;
+            w = hdVideoWidth;
+            h = hdVideoHeight;
+            gen = hdVideoGeneration;
+            if (hdVideoTexture && hdVideoTexW == w && hdVideoTexH == h && hdVideoUploadedGen == gen) {
+                outTex = hdVideoTexture;
+                return true;
+            }
+            uploadPixels = hdVideoPixels;
+        }
+
+        if (!batches.empty() && !flushDraws())
+            return false;
+
+        SDL_GPUDevice *handle = device.handle();
+        if (!handle)
+            return true;
+
+        const uint64_t neededBytes64 = uint64_t(w) * uint64_t(h) * 4ull;
+        if (neededBytes64 == 0ull || neededBytes64 > std::numeric_limits<uint32_t>::max())
+            return setError("hd video: frame exceeds transfer buffer size limit");
+        const uint32_t neededBytes = static_cast<uint32_t>(neededBytes64);
+        if (!hdVideoTexture || hdVideoTexW != w || hdVideoTexH != h) {
+            if (hdVideoTexture)
+                SDL_ReleaseGPUTexture(handle, hdVideoTexture);
+            SDL_GPUTextureCreateInfo info{};
+            info.type = SDL_GPU_TEXTURETYPE_2D;
+            info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+            info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+            info.width = w;
+            info.height = h;
+            info.layer_count_or_depth = 1u;
+            info.num_levels = 1u;
+            hdVideoTexture = SDL_CreateGPUTexture(handle, &info);
+            if (!hdVideoTexture) {
+                hdVideoTexW = hdVideoTexH = 0u;
+                return setError(std::string("SDL_CreateGPUTexture(hd video): ") + SDL_GetError());
+            }
+            hdVideoTexW = w;
+            hdVideoTexH = h;
+        }
+        if (!hdVideoTransfer || hdVideoTransferSize < neededBytes) {
+            if (hdVideoTransfer)
+                SDL_ReleaseGPUTransferBuffer(handle, hdVideoTransfer);
+            SDL_GPUTransferBufferCreateInfo tbInfo{};
+            tbInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+            tbInfo.size = neededBytes;
+            hdVideoTransfer = SDL_CreateGPUTransferBuffer(handle, &tbInfo);
+            if (!hdVideoTransfer) {
+                hdVideoTransferSize = 0u;
+                return setError(std::string("SDL_CreateGPUTransferBuffer(hd video): ") + SDL_GetError());
+            }
+            hdVideoTransferSize = neededBytes;
+        }
+
+        void *mapped = SDL_MapGPUTransferBuffer(handle, hdVideoTransfer, true);
+        if (!mapped)
+            return setError(std::string("SDL_MapGPUTransferBuffer(hd video): ") + SDL_GetError());
+        std::memcpy(mapped, uploadPixels.data(), neededBytes);
+        SDL_UnmapGPUTransferBuffer(handle, hdVideoTransfer);
+
+        std::string error;
+        SDL_GPUCommandBuffer *commands = ensureStagedCommands(error);
+        if (!commands)
+            return setError(std::move(error));
+        SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
+        if (!copy)
+            return setError(std::string("SDL_BeginGPUCopyPass(hd video): ") + SDL_GetError());
+        SDL_GPUTextureTransferInfo from{};
+        from.transfer_buffer = hdVideoTransfer;
+        from.pixels_per_row = w;
+        from.rows_per_layer = h;
+        SDL_GPUTextureRegion to{};
+        to.texture = hdVideoTexture;
+        to.w = w;
+        to.h = h;
+        to.d = 1u;
+        SDL_UploadToGPUTexture(copy, &from, &to, false);
+        SDL_EndGPUCopyPass(copy);
+
+        hdVideoUploadedGen = gen;
+        outTex = hdVideoTexture;
+        return true;
+    }
 
     // ScaleFX results for the smooth 2D palette textures. Created on first use,
     // after the device; released on Reset, Initialize, cancel and destruction.
@@ -734,15 +859,19 @@ struct SdlGpuBackend::Impl {
     // (lastError is set). On success `out` is the enhanced texture, or nullptr
     // to draw the source unfiltered.
     bool enhanceVideoFrame(SDL_GPUTexture *source, uint32_t texW, uint32_t texH, uint32_t frameW,
-                           uint32_t frameH, uint64_t generation, SDL_GPUTexture *&out) {
+                           uint32_t frameH, uint64_t generation, SdlGpuVideoQuality quality,
+                           SDL_GPUTexture *&out, uint32_t &outScale) {
         out = nullptr;
+        outScale = 2u;
         if (!videoEnhancer)
             videoEnhancer = std::make_unique<SdlGpuVideoEnhancer>(device);
-        const bool changed = source != videoSource || generation != videoGeneration ||
-                             videoEnhancer->wouldRecreate(texW, texH, frameW, frameH);
+        const bool changed =
+            source != videoSource || generation != videoGeneration || quality != videoLastQuality ||
+            videoEnhancer->wouldRecreate(texW, texH, frameW, frameH, quality);
         if (changed) {
             videoSource = source;
             videoGeneration = generation;
+            videoLastQuality = quality;
             if (!batches.empty() && !flushDraws())
                 return false;
         }
@@ -752,7 +881,8 @@ struct SdlGpuBackend::Impl {
             return setError(std::move(error));
         if (!textures->flushUploads(error))
             return setError(std::move(error));
-        out = videoEnhancer->enhance(commands, source, texW, texH, frameW, frameH, generation, error);
+        out = videoEnhancer->enhance(commands, source, texW, texH, frameW, frameH, generation,
+                                     quality, outScale, error);
         if (!out && !videoFailureReported) {
             videoFailureReported = true;
             std::fprintf(stderr, "[gfx] video enhancement unavailable: %s\n", error.c_str());
@@ -917,10 +1047,17 @@ struct SdlGpuBackend::Impl {
     uint32_t feedbackUploadCursor = 0u;
 
     void resetStagedState() {
-        // Cancelling staged commands can drop ScaleFX passes the cache counts as
-        // done, so its results are released with them.
-        if (stagedCommands && scaleFx)
-            scaleFx->release();
+        // Cancelling staged commands can drop ScaleFX or video-enhancer passes
+        // the caches count as done, so their results are released with them.
+        if (stagedCommands) {
+            if (scaleFx)
+                scaleFx->release();
+            if (videoEnhancer)
+                videoEnhancer->release();
+            videoSource = nullptr;
+            videoGeneration = 0u;
+            videoLastQuality = SdlGpuVideoQuality::Off;
+        }
         stagedCommands.reset();
         stagedHasTargetUpload = false;
         stagedHasLocalCopy = false;
@@ -1145,7 +1282,8 @@ struct SdlGpuBackend::Impl {
     std::atomic<bool> removeLineBlend{std::getenv("DQ8_GFX_REMOVE_LINE_BLEND") != nullptr};
     // Menu options for the 2D filter and the video enhancer.
     std::atomic<SdlGpuSmooth2d> smooth2d{SdlGpuSmooth2d::Off};
-    std::atomic<bool> enhanceVideo{false};
+    std::atomic<SdlGpuVideoQuality> videoQuality{SdlGpuVideoQuality::Off};
+    std::atomic<bool> hdMovies{true};
     uint64_t previousPresentDraws = 0u;
     uint64_t previousPresentTransfers = 0u;
     uint64_t titlePresents = 0u;
@@ -2881,23 +3019,40 @@ struct SdlGpuBackend::Impl {
                 }
             }
 
-            // Video: the detection above. It is enhanced when the option is on,
-            // and never gets the 2D filter.
+            // Video: HD replacement takes priority when available and enabled;
+            // otherwise the multi-level real-time enhancer runs when scale >= 2x.
+            SDL_GPUTexture *hdVideoTex = nullptr;
+            bool useHdVideo = false;
             SDL_GPUTexture *videoTexture = nullptr;
-            if (texture && fromCache && isVideo && color->scale >= 2u &&
-                enhanceVideo.load(std::memory_order_relaxed)) {
-                // A video sprite that is not point sampled (linear) is enhanced
-                // too, but without the texel mapping: there is none to undo. Only
-                // a point-sampled sprite takes the mapping, for its draw.
-                const uint32_t texW = std::max<uint32_t>(state.textureWidth, 1u);
-                const uint32_t texH = std::max<uint32_t>(state.textureHeight, 1u);
-                const GsSpriteMap videoMap = gsSpriteMap(batch, color->scale);
-                if (state.linearFilter || videoMap.valid) {
-                    if (!enhanceVideoFrame(texture, texW, texH, frameWidth, frameHeight,
-                                           frameGeneration, videoTexture))
+            uint32_t videoScale = 2u;
+            if (texture && fromCache && isVideo) {
+                if (hdMovies.load(std::memory_order_relaxed)) {
+                    if (!ensureHdVideoTexture(hdVideoTex))
                         return;
-                    if (videoTexture && !state.linearFilter && videoMap.valid)
-                        spriteMap = videoMap;
+                    if (hdVideoTex) {
+                        useHdVideo = true;
+                        if (!state.linearFilter) {
+                            const GsSpriteMap videoMap = gsSpriteMap(batch, color->scale);
+                            if (videoMap.valid)
+                                spriteMap = videoMap;
+                        }
+                    }
+                }
+                const SdlGpuVideoQuality quality = videoQuality.load(std::memory_order_relaxed);
+                if (!useHdVideo && color->scale >= 2u && quality != SdlGpuVideoQuality::Off) {
+                    // A video sprite that is not point sampled (linear) is enhanced
+                    // too, but without the texel mapping: there is none to undo. Only
+                    // a point-sampled sprite takes the mapping, for its draw.
+                    const uint32_t texW = std::max<uint32_t>(state.textureWidth, 1u);
+                    const uint32_t texH = std::max<uint32_t>(state.textureHeight, 1u);
+                    const GsSpriteMap videoMap = gsSpriteMap(batch, color->scale);
+                    if (state.linearFilter || videoMap.valid) {
+                        if (!enhanceVideoFrame(texture, texW, texH, frameWidth, frameHeight,
+                                               frameGeneration, quality, videoTexture, videoScale))
+                            return;
+                        if (videoTexture && !state.linearFilter && videoMap.valid)
+                            spriteMap = videoMap;
+                    }
                 }
             }
 
@@ -2941,11 +3096,14 @@ struct SdlGpuBackend::Impl {
                     color->scale >= 2u;
                 if (smoothCandidate)
                     spriteMap = gsSpriteMap(batch, color->scale);
-                if (videoTexture) {
-                    // Bilinear across the 2x texels of the enhanced frame. The
+                if (useHdVideo) {
+                    texture = hdVideoTex;
+                    control |= kFragFlagHdVideo | kFragFlagLinear;
+                } else if (videoTexture) {
+                    // Bilinear across the 2x/4x texels of the enhanced frame. The
                     // native grid and the scale bits stay off: they would undo it.
                     texture = videoTexture;
-                    textureScale = 2.0f;
+                    textureScale = static_cast<float>(videoScale);
                     control |= kFragFlagLinear;
                 } else if (spriteMap.valid) {
                     uint32_t kernel = smooth2dKernel(smooth2dMode);
@@ -2999,6 +3157,10 @@ struct SdlGpuBackend::Impl {
         draw.fragmentUniforms.region[1] = static_cast<float>(clampState.maxU);
         draw.fragmentUniforms.region[2] = static_cast<float>(clampState.minV);
         draw.fragmentUniforms.region[3] = static_cast<float>(clampState.maxV);
+        if ((control & kFragFlagHdVideo) != 0u) {
+            draw.fragmentUniforms.region[0] = static_cast<float>(std::max<uint32_t>(frameWidth, 1u));
+            draw.fragmentUniforms.region[1] = static_cast<float>(std::max<uint32_t>(frameHeight, 1u));
+        }
         draw.fragmentUniforms.misc[0] = scaleAlpha ? (255.0f / 128.0f) : 1.0f;
         draw.fragmentUniforms.misc[1] = textureScale;
 
@@ -5198,6 +5360,7 @@ SdlGpuBackend::~SdlGpuBackend() {
         m_impl->resetStagedState();
         m_impl->retireAllSubmitFences();
         // Frees the enhancer's GPU objects while the device still exists.
+        m_impl->releaseHdVideoGpu();
         if (m_impl->videoEnhancer)
             m_impl->videoEnhancer->release();
         if (m_impl->scaleFx)
@@ -5251,6 +5414,11 @@ void SdlGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize) {
         m_impl->retireAllSubmitFences();
     if (m_impl->scaleFx)
         m_impl->scaleFx->release();
+    if (m_impl->videoEnhancer)
+        m_impl->videoEnhancer->release();
+    m_impl->videoSource = nullptr;
+    m_impl->videoGeneration = 0u;
+    m_impl->videoLastQuality = SdlGpuVideoQuality::Off;
     m_impl->scaleFxRendersThisFrame = 0u;
     m_impl->vram.attach(vram, vramSize);
     m_impl->transferCommand = {};
@@ -5260,6 +5428,7 @@ void SdlGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize) {
     m_impl->indexedPatchCompletedBands = 0u;
     m_impl->transfer = std::make_unique<GsTransferEngine>(m_impl->vram);
     m_impl->videoDetector.reset();
+    m_impl->releaseHdVideoGpu();
     m_impl->transfer->setResolveHook([impl = m_impl.get()](const GsPageSet &pages) {
         impl->settleFor(pages);
     });
@@ -5315,10 +5484,16 @@ void SdlGpuBackend::Reset() {
     m_impl->indexedPatchCompletedBands = 0u;
     // The staged passes of the enhancer may have just been cancelled.
     m_impl->videoDetector.reset();
+    m_impl->releaseHdVideoGpu();
     if (m_impl->videoEnhancer)
         m_impl->videoEnhancer->release();
     if (m_impl->scaleFx)
         m_impl->scaleFx->release();
+    if (m_impl->videoEnhancer)
+        m_impl->videoEnhancer->release();
+    m_impl->videoSource = nullptr;
+    m_impl->videoGeneration = 0u;
+    m_impl->videoLastQuality = SdlGpuVideoQuality::Off;
     m_impl->scaleFxRendersThisFrame = 0u;
     if (m_impl->transfer)
         m_impl->transfer->reset();
@@ -5701,7 +5876,31 @@ void SdlGpuBackend::setDisplayOptions(const SdlGpuDisplayOptions &options) {
     m_impl->displayOptions = options;
     m_impl->removeLineBlend.store(options.removeLineBlend, std::memory_order_relaxed);
     m_impl->smooth2d.store(options.smooth2d, std::memory_order_relaxed);
-    m_impl->enhanceVideo.store(options.enhanceVideo, std::memory_order_relaxed);
+    m_impl->videoQuality.store(options.videoQuality, std::memory_order_relaxed);
+    m_impl->hdMovies.store(options.hdMovies, std::memory_order_relaxed);
+}
+
+void SdlGpuBackend::submitHdVideoFrame(const uint8_t *rgba, uint32_t width, uint32_t height,
+                                       uint64_t generation) {
+    if (!rgba || width == 0u || height == 0u) {
+        clearHdVideoFrame();
+        return;
+    }
+    const size_t bytes = size_t(width) * size_t(height) * 4u;
+    std::lock_guard<std::mutex> lock(m_impl->hdVideoMutex);
+    m_impl->hdVideoPixels.assign(rgba, rgba + bytes);
+    m_impl->hdVideoWidth = width;
+    m_impl->hdVideoHeight = height;
+    m_impl->hdVideoGeneration = generation;
+    m_impl->hdVideoActive = true;
+}
+
+void SdlGpuBackend::clearHdVideoFrame() {
+    std::lock_guard<std::mutex> lock(m_impl->hdVideoMutex);
+    m_impl->hdVideoActive = false;
+    m_impl->hdVideoWidth = 0u;
+    m_impl->hdVideoHeight = 0u;
+    m_impl->hdVideoPixels.clear();
 }
 
 const SdlGpuDisplayOptions &SdlGpuBackend::displayOptions() const {

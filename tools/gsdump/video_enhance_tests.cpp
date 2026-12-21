@@ -125,7 +125,8 @@ bool uploadSource(SDL_GPUDevice *gpu, SDL_GPUCommandBuffer *commands, const Imag
 // Uploads `source`, runs the enhancer once on it with the frame at the
 // top-left frameW x frameH, and downloads the 2x result.
 bool enhanceOnce(SdlGpuDevice &device, const char *name, const Image &source, uint32_t frameW,
-                 uint32_t frameH, Image &result) {
+                 uint32_t frameH, Image &result,
+                 SdlGpuVideoQuality quality = SdlGpuVideoQuality::Low) {
     SDL_GPUDevice *gpu = device.handle();
     GpuResources resources;
     SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(gpu);
@@ -140,8 +141,9 @@ bool enhanceOnce(SdlGpuDevice &device, const char *name, const Image &source, ui
     // Declared after `resources`, so it is destroyed before the source texture.
     SdlGpuVideoEnhancer enhancer(device);
     std::string error;
+    uint32_t outScale = 2u;
     SDL_GPUTexture *output = enhancer.enhance(commands, resources.source, source.width, source.height,
-                                              frameW, frameH, 1u, error);
+                                              frameW, frameH, 1u, quality, outScale, error);
     if (!output) {
         std::fprintf(stderr, "FAIL %s: enhance: %s\n", name, error.c_str());
         SDL_CancelGPUCommandBuffer(commands);
@@ -151,8 +153,8 @@ bool enhanceOnce(SdlGpuDevice &device, const char *name, const Image &source, ui
         std::fprintf(stderr, "FAIL %s: SDL_SubmitGPUCommandBuffer: %s\n", name, SDL_GetError());
         return false;
     }
-    result.width = 2u * source.width;
-    result.height = 2u * source.height;
+    result.width = outScale * source.width;
+    result.height = outScale * source.height;
     // downloadTexture submits its own command buffer after ours and waits on it.
     if (!device.downloadTexture(output, result.width, result.height, result.pixels, error)) {
         std::fprintf(stderr, "FAIL %s: downloadTexture: %s\n", name, error.c_str());
@@ -274,7 +276,9 @@ bool checkCache(SdlGpuDevice &device) {
         return false;
     }
     std::string error;
-    SDL_GPUTexture *out1 = enhancer.enhance(first, resources.source, 16, 8, 16, 8, 1u, error);
+    uint32_t outScale = 2u;
+    SDL_GPUTexture *out1 = enhancer.enhance(first, resources.source, 16, 8, 16, 8, 1u,
+                                            SdlGpuVideoQuality::Low, outScale, error);
     if (!out1) {
         std::fprintf(stderr, "FAIL %s: enhance: %s\n", name, error.c_str());
         SDL_CancelGPUCommandBuffer(first);
@@ -285,20 +289,22 @@ bool checkCache(SdlGpuDevice &device) {
     const uint64_t afterFirst = enhancer.passesRecorded();
     if (afterFirst != 3u)
         return fail(name, "the first enhance did not record three passes");
-    if (enhancer.wouldRecreate(16, 8, 16, 8))
+    if (enhancer.wouldRecreate(16, 8, 16, 8, SdlGpuVideoQuality::Low))
         return fail(name, "wouldRecreate is true for the same sizes");
 
     SDL_GPUCommandBuffer *same = SDL_AcquireGPUCommandBuffer(gpu);
     if (!same)
         return fail(name, "SDL_AcquireGPUCommandBuffer failed");
-    SDL_GPUTexture *out2 = enhancer.enhance(same, resources.source, 16, 8, 16, 8, 1u, error);
+    SDL_GPUTexture *out2 = enhancer.enhance(same, resources.source, 16, 8, 16, 8, 1u,
+                                            SdlGpuVideoQuality::Low, outScale, error);
     if (!SDL_SubmitGPUCommandBuffer(same) || out2 != out1 || enhancer.passesRecorded() != afterFirst)
         return fail(name, "same generation recorded passes or returned another texture");
 
     SDL_GPUCommandBuffer *next = SDL_AcquireGPUCommandBuffer(gpu);
     if (!next)
         return fail(name, "SDL_AcquireGPUCommandBuffer failed");
-    SDL_GPUTexture *out3 = enhancer.enhance(next, resources.source, 16, 8, 16, 8, 2u, error);
+    SDL_GPUTexture *out3 = enhancer.enhance(next, resources.source, 16, 8, 16, 8, 2u,
+                                            SdlGpuVideoQuality::Low, outScale, error);
     if (!out3 || !SDL_SubmitGPUCommandBuffer(next) || enhancer.passesRecorded() != afterFirst + 3u)
         return fail(name, "new generation did not record the passes again");
 
@@ -323,8 +329,10 @@ bool enhanceKept(SdlGpuDevice &device, SdlGpuVideoEnhancer &enhancer, GpuResourc
         return false;
     }
     std::string error;
+    uint32_t outScale = 2u;
     SDL_GPUTexture *output = enhancer.enhance(commands, resources.source, source.width, source.height,
-                                              frameW, frameH, generation, error);
+                                              frameW, frameH, generation,
+                                              SdlGpuVideoQuality::Low, outScale, error);
     if (!output) {
         std::fprintf(stderr, "FAIL %s: enhance: %s\n", name, error.c_str());
         SDL_CancelGPUCommandBuffer(commands);
@@ -334,8 +342,8 @@ bool enhanceKept(SdlGpuDevice &device, SdlGpuVideoEnhancer &enhancer, GpuResourc
         std::fprintf(stderr, "FAIL %s: SDL_SubmitGPUCommandBuffer: %s\n", name, SDL_GetError());
         return false;
     }
-    result.width = 2u * source.width;
-    result.height = 2u * source.height;
+    result.width = outScale * source.width;
+    result.height = outScale * source.height;
     if (!device.downloadTexture(output, result.width, result.height, result.pixels, error)) {
         std::fprintf(stderr, "FAIL %s: downloadTexture: %s\n", name, error.c_str());
         return false;
@@ -483,12 +491,100 @@ bool checkResize(SdlGpuDevice &device) {
     return true;
 }
 
+bool checkNeuralTier(SdlGpuDevice &device, SdlGpuVideoQuality quality, uint32_t expectedScale,
+                     const char *name) {
+    constexpr uint32_t kTexW = 64;
+    constexpr uint32_t kTexH = 64;
+    constexpr uint32_t kFrameW = 40;
+    constexpr uint32_t kFrameH = 24;
+    // Left half saturated red (220, 40, 20), right half saturated blue (20, 50, 220),
+    // outside filler white (255, 255, 255), alpha = 128 inside / 255 outside.
+    Image source{kTexW, kTexH, std::vector<uint8_t>(size_t(kTexW) * kTexH * 4u, 255u)};
+    for (uint32_t y = 0; y < kFrameH; ++y) {
+        for (uint32_t x = 0; x < kFrameW; ++x) {
+            uint8_t *p = &source.pixels[(size_t(y) * kTexW + x) * 4u];
+            if (x < kFrameW / 2u) {
+                p[0] = 220u; p[1] = 40u; p[2] = 20u; p[3] = 128u;
+            } else {
+                p[0] = 20u; p[1] = 50u; p[2] = 220u; p[3] = 128u;
+            }
+        }
+    }
+    Image out;
+    if (!enhanceOnce(device, name, source, kFrameW, kFrameH, out, quality))
+        return false;
+    if (out.width != expectedScale * kTexW || out.height != expectedScale * kTexH) {
+        std::fprintf(stderr, "FAIL %s: got %ux%u, expected %ux%u\n", name,
+                     out.width, out.height, expectedScale * kTexW, expectedScale * kTexH);
+        return false;
+    }
+    const uint32_t frameWOut = expectedScale * kFrameW;
+    const uint32_t frameHOut = expectedScale * kFrameH;
+    // Verify R/G/B channel order and fidelity inside both halves.
+    const uint32_t lx = frameWOut / 4u, ly = frameHOut / 2u;
+    const uint32_t rx = (frameWOut * 3u) / 4u, ry = frameHOut / 2u;
+    if (out.at(lx, ly, 0u) < 175u || out.at(lx, ly, 1u) > 85u || out.at(lx, ly, 2u) > 65u)
+        return fail(name, "left red half shifted color or swapped channels");
+    if (out.at(rx, ry, 2u) < 175u || out.at(rx, ry, 0u) > 65u || out.at(rx, ry, 1u) > 95u)
+        return fail(name, "right blue half shifted color or swapped channels");
+    if (std::abs(int(out.at(frameWOut / 2u, frameHOut / 2u, 3u)) - 128) > 1)
+        return fail(name, "frame alpha 128 was not preserved");
+    if (std::abs(int(out.at(out.width - 1u, out.height - 1u, 3u)) - 128) > 1)
+        return fail(name, "outside-frame alpha did not repeat 128");
+    // Outside-frame right edge repeats the blue frame edge (not white filler).
+    if (out.at(frameWOut + 2u, ry, 2u) < 175u || out.at(frameWOut + 2u, ry, 0u) > 65u)
+        return fail(name, "outside-frame area did not repeat blue right edge");
+    std::printf("ok %s (%ux%u)\n", name, out.width, out.height);
+    return true;
+}
+
+bool checkQualitySwitchInvalidatesCache(SdlGpuDevice &device) {
+    const char *name = "quality switch invalidates cache";
+    SDL_GPUDevice *gpu = device.handle();
+    const Image source = grey(16, 16, [](uint32_t x, uint32_t) { return uint8_t(x < 8 ? 50 : 200); });
+    GpuResources resources;
+    SdlGpuVideoEnhancer enhancer(device);
+    std::string error;
+    uint32_t outScale = 0u;
+    SDL_GPUCommandBuffer *c1 = SDL_AcquireGPUCommandBuffer(gpu);
+    if (!c1 || !uploadSource(gpu, c1, source, resources, name)) {
+        if (c1) SDL_CancelGPUCommandBuffer(c1);
+        return false;
+    }
+    SDL_GPUTexture *t1 = enhancer.enhance(c1, resources.source, 16, 16, 16, 16, 1u,
+                                          SdlGpuVideoQuality::Low, outScale, error);
+    if (!t1 || !SDL_SubmitGPUCommandBuffer(c1) || outScale != 2u)
+        return fail(name, "Low pass failed");
+    const uint64_t passesLow = enhancer.passesRecorded();
+
+    SDL_GPUCommandBuffer *c2 = SDL_AcquireGPUCommandBuffer(gpu);
+    if (!c2) return fail(name, "acquire c2 failed");
+    SDL_GPUTexture *t2 = enhancer.enhance(c2, resources.source, 16, 16, 16, 16, 1u,
+                                          SdlGpuVideoQuality::High, outScale, error);
+    if (!t2 || !SDL_SubmitGPUCommandBuffer(c2) || enhancer.passesRecorded() <= passesLow || outScale != 2u)
+        return fail(name, "High pass did not re-record after quality switch");
+
+    SDL_GPUCommandBuffer *c3 = SDL_AcquireGPUCommandBuffer(gpu);
+    if (!c3) return fail(name, "acquire c3 failed");
+    SDL_GPUTexture *t3 = enhancer.enhance(c3, resources.source, 16, 16, 16, 16, 1u,
+                                          SdlGpuVideoQuality::Ultra, outScale, error);
+    if (!t3 || !SDL_SubmitGPUCommandBuffer(c3) || outScale != 4u)
+        return fail(name, "Ultra pass did not produce 4x output");
+
+    std::printf("ok %s\n", name);
+    return true;
+}
+
 bool run(SdlGpuDevice &device) {
     return checkSolid(device) && checkStepSmoothed(device) && checkRowStepSmoothed(device) &&
            checkEdgePreserved(device) && checkOutsideFrameRepeatsEdge(device) &&
            checkEasuInterpolates(device) && checkRcasOvershoot(device) &&
            checkAlphaPreserved(device) && checkCache(device) && checkCacheSourceChange(device) &&
-           checkResize(device);
+           checkResize(device) &&
+           checkNeuralTier(device, SdlGpuVideoQuality::Medium, 2u, "Medium (Restore CNN + FSR1 2x)") &&
+           checkNeuralTier(device, SdlGpuVideoQuality::High, 2u, "High (Restore CNN + Upscale CNN 2x)") &&
+           checkNeuralTier(device, SdlGpuVideoQuality::Ultra, 4u, "Ultra (Restore CNN + Upscale CNN 4x)") &&
+           checkQualitySwitchInvalidatesCache(device);
 }
 
 } // namespace
