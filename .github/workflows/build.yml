@@ -77,7 +77,7 @@ jobs:
             aot-shards: 32
             aot-jobs: 1
           - name: macOS ARM64
-            os: macos-26
+            os: macos-15
             aot-shards: 8
             aot-jobs: 2
     runs-on: ${{ matrix.os }}
@@ -172,7 +172,7 @@ jobs:
           - name: Linux ARM64
             os: ubuntu-24.04-arm
           - name: macOS ARM64
-            os: macos-26
+            os: macos-15
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
