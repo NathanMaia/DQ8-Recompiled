@@ -1,14 +1,26 @@
 // dq8-launcher [--repo DIR] [--disc ISO] [--workspace DIR] [--jobs N]
-//              [--build | --snapshot DIR | --preview DIR | --smoke]
+//              [--build | --prepare | --snapshot DIR | --preview DIR | --smoke]
+//              [--play [-- GAME ARGUMENTS]]
 //
 // The DQ8Recomp launcher: a window that takes the player's disc image, checks
 // the tools, builds the game and starts it. --build runs the same build with
-// no window, printing progress. --snapshot draws the live pages into PNGs
-// without saving anything; --preview draws every page with fixed states for
-// the documentation, and --smoke draws them once.
+// no window, printing progress. --prepare does that build for a front end: it
+// prints the progress lines of launcher_cli.h and exits 0 when the game is
+// ready, 1 when it is not, 2 on bad arguments. --play starts a finished build
+// with no window, passes the arguments after "--" to the game and exits with
+// the game's status (40 when the disc is not built yet). --prepare and --play
+// keep no settings; their workspace is --workspace, else RECOMPLAUNCHER_DATA's
+// folder, else the default. --snapshot draws the live pages into PNGs without
+// saving anything; --preview draws every page with fixed states for the
+// documentation, and --smoke draws them once.
 #include "gfx/backends/sdlgpu/sdlgpu_window.h"
 #include "launcher_app.h"
+#include "launcher_cli.h"
 #include "launcher_iso.h"
+#include "launcher_payload.h"
+#include "launcher_pipeline.h"
+#include "launcher_process.h"
+#include "launcher_tools.h"
 #include "ui/ui_style.h"
 #include "ui/ui_widgets.h"
 
@@ -18,10 +30,13 @@
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_sdlgpu3.h>
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <csignal>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -98,15 +113,26 @@ std::vector<uint8_t> download(SDL_GPUDevice *device, SDL_GPUTexture *source, uin
     return pixels;
 }
 
-volatile std::sig_atomic_t g_interrupted = 0;
-void onInterrupt(int) { g_interrupted = 1; }
+// Set by Ctrl+C or SIGTERM. The handler only stores to it, so it must be lock-free.
+std::atomic<bool> g_interrupted{false};
+static_assert(std::atomic<bool>::is_always_lock_free, "the interrupt flag must be lock-free");
+void onInterrupt(int) { g_interrupted = true; }
+void watchInterrupts() {
+    std::signal(SIGINT, onInterrupt);
+    std::signal(SIGTERM, onInterrupt);
+}
+
+// One line of stdout, flushed: a front end reads the lines as they come.
+void printLine(const std::string &line) {
+    std::printf("%s\n", line.c_str());
+    std::fflush(stdout);
+}
 
 // The window's build, without the window: progress goes to stdout. Ctrl+C or
 // SIGTERM cancel it like the window's button, so ninja does not outlive it.
 int headlessBuild(const std::optional<std::filesystem::path> &checkout, const std::optional<Payload> &payload,
                   const LauncherConfig &config) {
-    std::signal(SIGINT, onInterrupt);
-    std::signal(SIGTERM, onInterrupt);
+    watchInterrupts();
     if (config.disc.empty()) {
         std::fprintf(stderr, "--build needs --disc\n");
         return 2;
@@ -128,8 +154,7 @@ int headlessBuild(const std::optional<std::filesystem::path> &checkout, const st
     Uint64 lastProgress = 0;
     do {
         SDL_Delay(500);
-        if (g_interrupted) {
-            g_interrupted = 0;
+        if (g_interrupted.exchange(false)) {
             std::printf("[launcher] stopping\n");
             pipeline.cancel();
         }
@@ -166,6 +191,147 @@ int headlessBuild(const std::optional<std::filesystem::path> &checkout, const st
     return 0;
 }
 
+// The workspace --prepare and --play use: the command line's, else the
+// RECOMPLAUNCHER_DATA folder, else the default one.
+std::filesystem::path workspaceOf(const LauncherConfig &config, const std::optional<Payload> &payload,
+                                  const std::optional<std::filesystem::path> &checkout) {
+    return utf8Path(workspaceFor(config.workspace, recompLauncherData(SDL_getenv("RECOMPLAUNCHER_DATA")), "",
+                                 payload ? defaultGamesFolder() : pathUtf8(checkout->parent_path())));
+}
+
+// The mod and movie folders the game reads; false, with the reason, when they cannot be made.
+bool makeModFolders(const std::filesystem::path &workspace) {
+    const std::filesystem::path folder = workspace / "mods" / "movies";
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    if (!ec)
+        return true;
+    std::fprintf(stderr, "could not create %s: %s\n", pathUtf8(folder).c_str(), ec.message().c_str());
+    return false;
+}
+
+// --prepare: the build with no window, for a front end. Its stdout is the
+// progress lines of launcher_cli.h; a failure ends with the line that says why.
+int prepareGame(const std::optional<std::filesystem::path> &checkout, const std::optional<Payload> &payload,
+                const LauncherConfig &config) {
+    watchInterrupts();
+    if (config.disc.empty()) {
+        std::fprintf(stderr, "--prepare needs --disc\n");
+        return 2;
+    }
+    const std::filesystem::path workspace = workspaceOf(config, payload, checkout);
+    const std::filesystem::path repo = payload ? unpackedSource(workspace) : *checkout;
+    const BuiltFrom from{workspace, payload ? payload->version : std::string(), utf8Path(config.disc)};
+    if (launcherBuilt(repo, from)) {
+        printLine(progressLine(1.0, "Already built"));
+        return 0;
+    }
+    printLine(progressLine(0.0, "Checking the disc"));
+
+    const DiscInfo info = inspectDisc(payload ? payload->source : *checkout, utf8Path(config.disc));
+    if (info.installProblem) {
+        printLine(info.error);
+        return 1;
+    }
+    if (!info.readable || !info.supported) {
+        printLine(wrongInputLine("game", info.error.empty() ? "This is not the North American disc (SLUS-21207)."
+                                                          : info.error));
+        return 1;
+    }
+
+    const ChildEnvironment environment =
+        payload ? payloadEnvironment(*payload, repo) : ChildEnvironment{extraToolDirs(), {}};
+    const ToolReport tools = checkTools(environment, payload ? &*payload : nullptr);
+    if (!tools.ready()) {
+        for (const std::string &line : toolProblemLines(tools))
+            printLine(line);
+        return 1;
+    }
+
+    PipelineOptions options;
+    options.repo = repo;
+    options.disc = utf8Path(config.disc);
+    options.workspace = workspace;
+    options.jobs = config.jobs > 0 ? config.jobs : defaultJobs();
+    options.payload = payload;
+    Pipeline pipeline;
+    pipeline.start(options, environment);
+
+    // A line when the text or the progress has moved, at most once a second;
+    // the last line again every 30 s, so a long silent step still shows.
+    std::string shownText = "Checking the disc";
+    std::string shownLine = progressLine(0.0, shownText);
+    double shownFraction = 0.0;
+    Uint64 shownAt = SDL_GetTicks();
+    bool cancelled = false;
+    do {
+        SDL_Delay(500);
+        if (g_interrupted && !cancelled) {
+            cancelled = true;
+            pipeline.cancel();
+        }
+        const std::array<StageState, kStageCount> stages = pipeline.stages();
+        // Short of 1 until the build has succeeded.
+        const double fraction = std::min(overallProgress(stages), 0.99);
+        const std::string text = prepareStatus(stages);
+        const Uint64 now = SDL_GetTicks();
+        const bool moved = text != shownText || fraction - shownFraction >= 0.01;
+        if (moved && now - shownAt >= 1000) {
+            shownText = text;
+            shownFraction = fraction;
+            shownLine = progressLine(fraction, text);
+            shownAt = now;
+            printLine(shownLine);
+        } else if (now - shownAt >= 30000) {
+            shownAt = now;
+            printLine(shownLine);
+        }
+    } while (pipeline.running());
+
+    if (!pipeline.succeeded()) {
+        const std::array<StageState, kStageCount> stages = pipeline.stages();
+        if (stages[static_cast<size_t>(Stage::CheckDisc)].status == StageState::Status::Failed && !cancelled) {
+            printLine(wrongInputLine("game", pipeline.error()));
+        } else {
+            for (const std::string &line : pipeline.log(6))
+                printLine(line);
+            printLine(pipeline.error());
+        }
+        return 1;
+    }
+    if (!makeModFolders(workspace))
+        return 1;
+    printLine(progressLine(1.0, "Ready"));
+    return 0;
+}
+
+// --play: starts a finished build with no window, and returns the game's exit status.
+int playGame(const std::optional<std::filesystem::path> &checkout, const std::optional<Payload> &payload,
+             const LauncherConfig &config, const std::vector<std::string> &gameArgs) {
+    watchInterrupts();
+    if (config.disc.empty()) {
+        std::fprintf(stderr, "--play needs --disc\n");
+        return 2;
+    }
+    const std::filesystem::path workspace = workspaceOf(config, payload, checkout);
+    const std::filesystem::path repo = payload ? unpackedSource(workspace) : *checkout;
+    const BuiltFrom from{workspace, payload ? payload->version : std::string(), utf8Path(config.disc)};
+    if (!launcherBuilt(repo, from)) {
+        printLine("The game is not built for this disc yet. Run Set Up again.");
+        return kExitNotBuilt;
+    }
+    if (!makeModFolders(workspace))
+        return 1;
+    const std::vector<std::string> args = gameCommand(gamePath(repo), workspace, config.disc, gameArgs);
+    std::string error;
+    const int code = runProcessLogged(args, ChildEnvironment{}, workspace / "dq8.log", g_interrupted, error);
+    if (!error.empty()) {
+        std::fprintf(stderr, "%s\n", error.c_str());
+        return 1;
+    }
+    return guestExitStatus(code);
+}
+
 // Shown when the launcher is not inside a DQ8Recomp source tree.
 void drawNoRepo() {
     const ImVec2 display = ImGui::GetIO().DisplaySize;
@@ -187,49 +353,39 @@ void drawNoRepo() {
 } // namespace
 
 int main(int argc, char **argv) {
-    std::string repoArg, previewDir, snapshotDir;
-    LauncherConfig overrides;
-    bool smoke = false, build = false;
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        if (arg == "--repo" && i + 1 < argc)
-            repoArg = argv[++i];
-        else if (arg == "--disc" && i + 1 < argc)
-            overrides.disc = argv[++i];
-        else if (arg == "--workspace" && i + 1 < argc)
-            overrides.workspace = argv[++i];
-        else if (arg == "--jobs" && i + 1 < argc)
-            overrides.jobs = std::atoi(argv[++i]);
-        else if (arg == "--build")
-            build = true;
-        else if (arg == "--snapshot" && i + 1 < argc)
-            snapshotDir = argv[++i];
-        else if (arg == "--preview" && i + 1 < argc)
-            previewDir = argv[++i];
-        else if (arg == "--smoke")
-            smoke = true;
-        else {
-            std::fprintf(stderr, "usage: dq8-launcher [--repo DIR] [--disc ISO] [--workspace DIR] [--jobs N]\n"
-                                 "                    [--build | --snapshot DIR | --preview DIR | --smoke]\n");
-            return arg == "--help" ? 0 : 2;
-        }
+    const CommandLine cli = parseCommandLine(std::vector<std::string>(argv + 1, argv + argc));
+    if (!cli.error.empty()) {
+        std::fprintf(stderr, "%s\n", cli.error.c_str());
+        return cli.help ? 0 : 2;
     }
+    const std::string repoArg = cli.repo, previewDir = cli.previewDir, snapshotDir = cli.snapshotDir;
+    LauncherConfig overrides;
+    overrides.disc = cli.disc;
+    overrides.workspace = cli.workspace;
+    overrides.jobs = cli.jobs;
+    const bool smoke = cli.smoke, build = cli.build;
     const bool snapshot = !snapshotDir.empty();
     const bool previewing = smoke || !previewDir.empty() || snapshot;
 
     SDL_SetAppMetadata("DQ8Recomp Launcher", "1.0", "org.dq8recomp.launcher");
     // A release builds from its payload; --repo picks a checkout over it.
     const std::optional<Payload> payload = repoArg.empty() ? findPayload() : std::nullopt;
-    if (build) {
+    if (build || cli.prepare || cli.play) {
         SDL_Init(0);
         const std::optional<std::filesystem::path> repo = payload ? std::nullopt : findRepo(repoArg);
         if (!repo && !payload) {
             std::fprintf(stderr, "not inside a DQ8Recomp source tree; pass --repo\n");
             return 2;
         }
-        const int status = headlessBuild(repo, payload, overrides);
+        int code = 0;
+        if (build)
+            code = headlessBuild(repo, payload, overrides);
+        else if (cli.prepare)
+            code = prepareGame(repo, payload, overrides);
+        else
+            code = playGame(repo, payload, overrides, cli.gameArgs);
         SDL_Quit();
-        return status;
+        return code;
     }
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());

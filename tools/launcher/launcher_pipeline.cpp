@@ -107,7 +107,7 @@ bool diagnostic(const std::string &text) {
 // compile every one of them again.
 std::string translationInputs(const std::filesystem::path &repo, const std::filesystem::path &recompiler,
                               const std::filesystem::path &extracted, const JsonValue &hashes) {
-    std::vector<std::filesystem::path> files = {recompiler, repo / "setup.py",
+    std::vector<std::filesystem::path> files = {repo / "setup.py",
                                                 repo / "thirdparty" / "PS2Recomp" / "tools" /
                                                     "vu_program_manifest.py"};
     for (const auto &[dir, pythonOnly] : {std::pair{repo / "config" / kVersion, false},
@@ -121,7 +121,8 @@ std::string translationInputs(const std::filesystem::path &repo, const std::file
     for (const auto &[name, entry] : hashes["files"].object)
         files.push_back(extracted / utf8Path(name));
     std::sort(files.begin(), files.end());
-    std::string text;
+    // The recompiler by its bytes: an AppImage mounts it at another path on every run.
+    std::string text = "ps2_recomp " + hashFile(recompiler, {}) + "\n";
     for (const std::filesystem::path &file : files) {
         std::error_code ec;
         const auto size = std::filesystem::file_size(file, ec);
@@ -202,6 +203,18 @@ const char *statusName(StageState::Status status) {
     return "";
 }
 
+double overallProgress(const std::array<StageState, kStageCount> &stages) {
+    double overall = 0.0;
+    for (size_t i = 0; i < kStageCount; ++i) {
+        const StageState &stage = stages[i];
+        if (stage.status == StageState::Status::Done || stage.status == StageState::Status::Skipped)
+            overall += kBuildStageWeight[i];
+        else if (stage.status == StageState::Status::Running && stage.progress > 0.0)
+            overall += kBuildStageWeight[i] * stage.progress;
+    }
+    return std::clamp(overall, 0.0, 1.0);
+}
+
 std::filesystem::path recompilerPath(const std::filesystem::path &repo) {
     return repo / "build" / "ps2recomp-standalone" / "ps2xRecomp" / (std::string("ps2_recomp") + kExe);
 }
@@ -213,26 +226,56 @@ std::filesystem::path gamePath(const std::filesystem::path &repo) {
 std::filesystem::path extractedDisc(const std::filesystem::path &workspace) { return workspace / "Extracted_Usa"; }
 
 namespace {
-std::filesystem::path builtMarker(const std::filesystem::path &repo) {
-    return repo / "build" / "game" / "launcher-built.txt";
-}
-
-std::string builtText(const BuiltFrom &from) {
-    return pathUtf8(from.workspace) + "\n" + from.version + "\n" + pathUtf8(from.disc) + "\n";
+// A game folder moved whole keeps its build, so paths that move with it are
+// written relative: the workspace to the source tree, the disc when inside it.
+// Both start absolute, so a relative path does not depend on where the launcher
+// stands when it reads the marker.
+std::string builtText(const std::filesystem::path &repo, const BuiltFrom &from) {
+    const auto absoluteOf = [](const std::filesystem::path &path) {
+        std::error_code absoluteError;
+        std::filesystem::path full = std::filesystem::absolute(path, absoluteError);
+        return (absoluteError || full.empty()) ? path : full;
+    };
+    const std::filesystem::path workspaceAbs = absoluteOf(from.workspace), discAbs = absoluteOf(from.disc);
+    std::error_code ec;
+    std::filesystem::path workspace = std::filesystem::proximate(workspaceAbs, repo, ec);
+    if (ec || workspace.empty())
+        workspace = workspaceAbs;
+    std::filesystem::path disc = std::filesystem::proximate(discAbs, workspaceAbs, ec);
+    if (ec || disc.empty() || *disc.begin() == "..")
+        disc = discAbs;
+    return pathUtf8(workspace) + "\n" + from.version + "\n" + pathUtf8(disc) + "\n";
 }
 } // namespace
 
+std::filesystem::path builtMarkerPath(const std::filesystem::path &repo) {
+    return repo / "build" / "game" / "launcher-built.txt";
+}
+
 void markBuilt(const std::filesystem::path &repo, const BuiltFrom &from) {
-    std::ofstream(builtMarker(repo), std::ios::binary | std::ios::trunc) << builtText(from);
+    std::ofstream(builtMarkerPath(repo), std::ios::binary | std::ios::trunc) << builtText(repo, from);
 }
 
 bool launcherBuilt(const std::filesystem::path &repo, const BuiltFrom &from) {
-    std::string marker = readText(builtMarker(repo));
+    std::string marker = readText(builtMarkerPath(repo));
     // A marker written in text mode on Windows has \r\n line ends.
     std::erase(marker, '\r');
     std::error_code ec;
-    return marker == builtText(from) && std::filesystem::is_regular_file(gamePath(repo), ec) &&
+    return marker == builtText(repo, from) && std::filesystem::is_regular_file(gamePath(repo), ec) &&
            std::filesystem::is_regular_file(extractedDisc(from.workspace) / kVersion, ec);
+}
+
+void clearBuilt(const std::filesystem::path &repo) {
+    std::error_code ec;
+    std::filesystem::remove(builtMarkerPath(repo), ec);
+}
+
+std::vector<std::string> gameCommand(const std::filesystem::path &game, const std::filesystem::path &workspace,
+                                     const std::string &disc, const std::vector<std::string> &extra) {
+    std::vector<std::string> args = {pathUtf8(game), pathUtf8(extractedDisc(workspace) / kVersion), "--iso=" + disc,
+                                     "--gs=sdlgpu"};
+    args.insert(args.end(), extra.begin(), extra.end());
+    return args;
 }
 
 bool configuredWith(const std::filesystem::path &build, const std::string &compiler) {
@@ -249,6 +292,36 @@ bool configuredWith(const std::filesystem::path &build, const std::string &compi
         ++named;
     }
     return named == 2;
+}
+
+bool cmakeCacheMoved(const std::filesystem::path &build) {
+    constexpr std::string_view kKey = "CMAKE_CACHEFILE_DIR:INTERNAL=";
+    std::ifstream cache(build / "CMakeCache.txt");
+    for (std::string line; std::getline(cache, line);) {
+        if (!line.starts_with(kKey))
+            continue;
+        std::string made = line.substr(kKey.size());
+        if (!made.empty() && made.back() == '\r')
+            made.pop_back();
+        // The same folder, written another way.
+        std::error_code ec;
+        if (std::filesystem::equivalent(utf8Path(made), build, ec))
+            return false;
+        // Slashes, and a slash at the end, do not make another folder.
+        const auto normalized = [](std::string path) {
+            std::replace(path.begin(), path.end(), '\\', '/');
+            while (path.size() > 1u && path.back() == '/')
+                path.pop_back();
+            return path;
+        };
+        const std::string here = normalized(pathUtf8(build)), there = normalized(made);
+#if defined(_WIN32)
+        return SDL_strcasecmp(there.c_str(), here.c_str()) != 0;
+#else
+        return there != here;
+#endif
+    }
+    return false;
 }
 
 double compileCost(const std::string &file, uint64_t bytes) {
@@ -369,6 +442,7 @@ DiscInfo inspectDisc(const std::filesystem::path &repo, const std::filesystem::p
     JsonValue hashes;
     if (!loadHashes(repo, hashes, error)) {
         info.error = error;
+        info.installProblem = true;
         return info;
     }
     const auto expected = static_cast<uint64_t>(hashes["iso"]["size"].number);
@@ -607,13 +681,14 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
     // code page instead, and the translation's scripts stopped at the first
     // path outside it.
     m_environment.set.emplace_back("PYTHONUTF8", "1");
+    // A release's Python would write __pycache__ into the installed folder.
+    if (options.payload)
+        m_environment.set.emplace_back("PYTHONDONTWRITEBYTECODE", "1");
     std::error_code ec;
     std::filesystem::create_directories(options.workspace, ec);
     m_logFile = options.workspace / "launcher.log";
     std::filesystem::remove(m_logFile, ec);
     const std::filesystem::path repo = options.repo;
-    // Play waits for this build; a failed one leaves nothing to start.
-    std::filesystem::remove(builtMarker(repo), ec);
     const std::filesystem::path extracted = extractedDisc(options.workspace);
     const std::string jobs = std::to_string(std::max(1, options.jobs));
     const std::optional<Payload> &payload = options.payload;
@@ -621,8 +696,7 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
         payload && !payload->recompiler.empty() ? payload->recompiler : recompilerPath(repo);
     // Both CMake configures use the payload's libraries and fetched sources.
     const std::vector<std::string> payloadArgs = payload ? payloadCMakeArgs(*payload, repo) : std::vector<std::string>{};
-    const auto withConfigureArgs = [&]([[maybe_unused]] const std::filesystem::path &build,
-                                       std::vector<std::string> args) {
+    const auto withConfigureArgs = [&](const std::filesystem::path &build, std::vector<std::string> args) {
 #if defined(_WIN32)
         // Visual Studio's compiler, which Tools checks for. Otherwise the game's
         // CMake prefers any clang on PATH, and CMake a MinGW g++: an older clang
@@ -633,6 +707,9 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
         if (!configuredWith(build, "cl"))
             args.insert(args.end(), {"--fresh", "-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl"});
 #endif
+        // A build folder moved since it was configured: CMake refuses its cache.
+        if (cmakeCacheMoved(build) && std::find(args.begin(), args.end(), "--fresh") == args.end())
+            args.push_back("--fresh");
         args.insert(args.end(), payloadArgs.begin(), payloadArgs.end());
         return args;
     };
@@ -675,8 +752,13 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
                 checked = total;
                 return !m_cancel.load();
             });
-            if (sha.empty())
+            if (sha.empty()) {
+                if (!m_cancel.load()) {
+                    std::lock_guard lock(m_mutex);
+                    m_error = "The disc image could not be read. Check that the file is still there and not in use.";
+                }
                 return false;
+            }
             if (sha != hashes["iso"]["sha256"].string) {
                 std::lock_guard lock(m_mutex);
                 m_error = "The disc image does not match the known-good dump. It may be damaged: dump the "
@@ -687,6 +769,9 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
             return true;
         }) &&
         runStage(Stage::ExtractDisc, [&] {
+            // The disc passed: from here the build changes what Play starts, so until it finishes there is
+            // nothing to play.
+            clearBuilt(repo);
             // Already there from an earlier run when every listed file has its size.
             bool present = true;
             for (const auto &[name, entry] : hashes["files"].object) {

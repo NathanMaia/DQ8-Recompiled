@@ -243,9 +243,22 @@ void parseSettings(const std::string &text, Settings &settings) {
     }
 }
 
+std::string settingsPathFromEnvironment(const char *settingsFile, const char *recompData) {
+    if (settingsFile && *settingsFile)
+        return settingsFile;
+    if (!recompData || !*recompData)
+        return {};
+    std::string path = recompData;
+    if (path.back() != '/' && path.back() != '\\')
+        path += '/';
+    return path + "settings.ini";
+}
+
 std::string defaultSettingsPath() {
-    if (const char *path = std::getenv("DQ8_SETTINGS_FILE"); path && *path)
-        return path;
+    const std::string fromEnvironment =
+        settingsPathFromEnvironment(std::getenv("DQ8_SETTINGS_FILE"), std::getenv("RECOMPLAUNCHER_DATA"));
+    if (!fromEnvironment.empty())
+        return fromEnvironment;
     char *folder = SDL_GetPrefPath("DQ8Recomp", "DQ8Recomp");
     if (!folder)
         return "dq8recomp-settings.ini";

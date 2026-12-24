@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=DQ8Recomp
+Exec=dq8-launcher
+Icon=dq8recomp
+Categories=Game;
+Terminal=false

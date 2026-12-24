@@ -1,6 +1,7 @@
 // The launcher's parts that need no window: hashing, the ISO reader, the hash
 // database's JSON, build progress and version parsing, child processes, and
 // paths under a user folder whose name is not ASCII.
+#include "launcher_cli.h"
 #include "launcher_iso.h"
 #include "launcher_json.h"
 #include "launcher_payload.h"
@@ -11,6 +12,7 @@
 #include "ui/ui_settings.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -137,6 +139,19 @@ void isoReader() {
     std::ifstream copied(out / "BIN" / "TEST.BIN", std::ios::binary);
     std::string back((std::istreambuf_iterator<char>(copied)), std::istreambuf_iterator<char>());
     require(back == bin, "an extracted file matches byte for byte");
+
+    const DiscInfo noHashes = inspectDisc(folder / "no-repo", path);
+    require(noHashes.readable && noHashes.installProblem && !noHashes.error.empty(),
+            "a source tree without its hashes is the install's fault");
+    std::filesystem::create_directories(folder / "config" / "SLUS_212.07", ec);
+    const auto hashes = [&](const std::string &text) {
+        std::ofstream(folder / "config" / "SLUS_212.07" / "hashes.json", std::ios::trunc) << text;
+        return inspectDisc(folder, path);
+    };
+    require(hashes("{").installProblem, "so is a broken hash list");
+    const DiscInfo wrongSize = hashes(R"({"iso": {"size": 1}})");
+    require(!wrongSize.installProblem && !wrongSize.supported, "another size is the disc's fault");
+    require(hashes(R"({"iso": {"size": 49152}})").supported, "the expected boot file and size");
 
     // A crafted name that would climb out of the extraction folder.
     std::fill(image.begin() + 18 * 2048, image.begin() + 19 * 2048, uint8_t(0));
@@ -468,6 +483,119 @@ void builtMarker() {
     require(!launcherBuilt(repo, {root / "elsewhere", from.version, from.disc}), "but not for another workspace");
     require(!launcherBuilt(repo, {workspace, "e4f5a6b", from.disc}), "nor for another release");
     require(!launcherBuilt(repo, {workspace, from.version, root / "other.iso"}), "nor for another disc");
+    // A game folder moved whole keeps its build.
+    const std::filesystem::path moved = std::filesystem::temp_directory_path() / "dq8-launcher-built-moved";
+    std::filesystem::remove_all(moved, ec);
+    std::filesystem::rename(root, moved, ec);
+    require(launcherBuilt(moved / "repo", {moved / "games", from.version, from.disc}),
+            "a game folder moved whole keeps its build");
+    std::filesystem::remove_all(moved, ec);
+
+    // A disc kept inside the game files' folder moves with it: the build
+    // still plays, from the disc's new path.
+    const std::filesystem::path inside = std::filesystem::temp_directory_path() / "dq8-launcher-built-inside";
+    const std::filesystem::path insideMoved = std::filesystem::temp_directory_path() / "dq8-launcher-built-inside-moved";
+    std::filesystem::remove_all(inside, ec);
+    std::filesystem::remove_all(insideMoved, ec);
+    const std::filesystem::path insideRepo = inside / "repo", insideGames = inside / "games";
+    std::filesystem::create_directories(gamePath(insideRepo).parent_path(), ec);
+    std::filesystem::create_directories(extractedDisc(insideGames), ec);
+    std::ofstream(gamePath(insideRepo)) << "game";
+    std::ofstream(extractedDisc(insideGames) / "SLUS_212.07") << "elf";
+    std::ofstream(insideGames / "DQ8.iso") << "disc";
+    const BuiltFrom insideFrom{insideGames, from.version, insideGames / "DQ8.iso"};
+    markBuilt(insideRepo, insideFrom);
+    require(launcherBuilt(insideRepo, insideFrom), "a build whose disc is inside the game files' folder plays");
+    std::filesystem::rename(inside, insideMoved, ec);
+    require(!ec, "the folder with the disc inside is moved: " + ec.message());
+    const BuiltFrom movedFrom{insideMoved / "games", from.version, insideMoved / "games" / "DQ8.iso"};
+    require(launcherBuilt(insideMoved / "repo", movedFrom), "moved whole, the build keeps its disc's new path");
+    std::filesystem::remove_all(insideMoved, ec);
+}
+
+// Play waits for a finished build: clearing its marker, as a new build starts,
+// leaves nothing to play until that build finishes.
+void clearBuiltMarker() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-built-clear";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path repo = root / "repo", workspace = root / "games";
+    std::filesystem::create_directories(gamePath(repo).parent_path(), ec);
+    std::filesystem::create_directories(extractedDisc(workspace), ec);
+    std::ofstream(gamePath(repo)) << "game";
+    std::ofstream(extractedDisc(workspace) / "SLUS_212.07") << "elf";
+    const BuiltFrom from{workspace, "a1b2c3d", root / "DQ8.iso"};
+    markBuilt(repo, from);
+    require(launcherBuilt(repo, from), "a finished build plays");
+    require(builtMarkerPath(repo) == repo / "build" / "game" / "launcher-built.txt", "its marker sits in build/game");
+    clearBuilt(repo);
+    require(!launcherBuilt(repo, from), "a cleared build does not");
+    clearBuilt(repo);
+    require(!launcherBuilt(repo, from), "clearing again is harmless");
+    std::filesystem::remove_all(root, ec);
+}
+
+// The pipeline forgets the build once the disc passes its check, since the
+// extraction after it changes the game's files. A disc that fails the check
+// leaves the build as it was.
+void pipelineClearsMarker() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-pipeline-marker";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path repo = root / "repo", workspace = root / "games", disc = root / "DQ8.iso";
+    std::filesystem::create_directories(repo / "config" / "SLUS_212.07", ec);
+    std::filesystem::create_directories(gamePath(repo).parent_path(), ec);
+    std::filesystem::create_directories(extractedDisc(workspace), ec);
+    std::ofstream(gamePath(repo)) << "game";
+    std::ofstream(extractedDisc(workspace) / "SLUS_212.07") << "elf";
+    // Not a disc image: it passes the check on its hash, then extraction refuses it.
+    const std::string fake = "not a disc image\n";
+    std::ofstream(disc, std::ios::binary) << fake;
+    const std::string discSha = sha(fake);
+    const BuiltFrom from{workspace, "a1b2c3d", disc};
+    markBuilt(repo, from);
+    require(launcherBuilt(repo, from), "a build to start from");
+
+    const auto writeHashes = [&](const std::string &isoSha) {
+        std::ofstream(repo / "config" / "SLUS_212.07" / "hashes.json", std::ios::trunc)
+            << R"({"iso": {"sha256": ")" << isoSha << R"(", "size": )" << fake.size()
+            << R"(}, "files": {"BIN/A.BIN": {"size": 2, "sha256": "00"}}})";
+    };
+    const auto run = [&](Pipeline &pipeline) {
+        PipelineOptions options;
+        options.repo = repo;
+        options.disc = disc;
+        options.workspace = workspace;
+        pipeline.start(options, ChildEnvironment{});
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (pipeline.running() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        require(!pipeline.running(), "the pipeline finishes");
+    };
+    const auto statusOf = [](const Pipeline &pipeline, Stage stage) {
+        return pipeline.stages()[static_cast<size_t>(stage)].status;
+    };
+
+    writeHashes(std::string(64u, '0'));
+    {
+        Pipeline pipeline;
+        run(pipeline);
+        require(statusOf(pipeline, Stage::CheckDisc) == StageState::Status::Failed && !pipeline.succeeded(),
+                "a disc whose hash is wrong fails its check: " + pipeline.error());
+        require(launcherBuilt(repo, from) && std::filesystem::exists(builtMarkerPath(repo), ec),
+                "and the build stays");
+    }
+
+    writeHashes(discSha);
+    {
+        Pipeline pipeline;
+        run(pipeline);
+        require(statusOf(pipeline, Stage::CheckDisc) == StageState::Status::Done &&
+                    statusOf(pipeline, Stage::ExtractDisc) == StageState::Status::Failed,
+                "a disc whose hash is right passes its check, and extraction refuses it: " + pipeline.error());
+        require(!std::filesystem::exists(builtMarkerPath(repo), ec) && !launcherBuilt(repo, from),
+                "once the check passes, the build is forgotten");
+    }
     std::filesystem::remove_all(root, ec);
 }
 
@@ -496,6 +624,101 @@ void configuredCompiler() {
     cache(root / "MSVC" / "14.38" / "cl.exe", root / "MSVC" / "14.38" / "cl.exe");
     require(!configuredWith(build, "cl"), "and so is a cl an update removed");
     std::filesystem::remove_all(root, ec);
+}
+
+// CMake's cache names the folder it was made in: a build moved since then must
+// configure fresh. Slashes do not make another folder, and where the file system
+// ignores case, neither does case.
+void cmakeCacheMoves() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-cache-moved";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path build = root / "build", elsewhere = root / "moved" / "build";
+    std::filesystem::create_directories(build, ec);
+    require(!cmakeCacheMoved(root / "never-configured"), "no build folder, nothing moved");
+    require(!cmakeCacheMoved(build), "no cache file, nothing moved");
+    std::ofstream(build / "CMakeCache.txt", std::ios::trunc) << "CMAKE_GENERATOR:INTERNAL=Ninja\n";
+    require(!cmakeCacheMoved(build), "a cache without the folder's line");
+    const auto cache = [&](const std::string &made) {
+        std::ofstream(build / "CMakeCache.txt", std::ios::trunc)
+            << "CMAKE_GENERATOR:INTERNAL=Ninja\nCMAKE_CACHEFILE_DIR:INTERNAL=" << made << "\n";
+    };
+    cache(pathUtf8(build));
+    require(!cmakeCacheMoved(build), "a cache made in this folder");
+    cache(build.generic_string());
+    require(!cmakeCacheMoved(build), "the same folder with forward slashes");
+    cache(build.generic_string() + "/");
+    require(!cmakeCacheMoved(build), "and with a slash at the end");
+    cache(pathUtf8(build));
+    const std::filesystem::path before = std::filesystem::current_path();
+    std::filesystem::current_path(root);
+    require(!cmakeCacheMoved("build"), "a relative build folder is the same folder");
+    require(!cmakeCacheMoved(std::filesystem::path(".") / "build"), "and so is ./build");
+    std::filesystem::current_path(before);
+    cache(pathUtf8(elsewhere));
+    require(cmakeCacheMoved(build), "a cache made in another folder");
+    std::string upper = pathUtf8(build);
+    for (char &letter : upper)
+        letter = letter >= 'a' && letter <= 'z' ? static_cast<char>(letter - 'a' + 'A') : letter;
+    cache(upper);
+    // Where the file system ignores case (Windows, and macOS's APFS by default)
+    // the upper-case name is the same folder; where it does not, it is another.
+    ec.clear();
+    require(cmakeCacheMoved(build) == !std::filesystem::equivalent(utf8Path(upper), build, ec),
+            "the case of a folder counts only where the file system does not ignore it");
+    std::filesystem::remove_all(root, ec);
+}
+
+// The overall bar: a finished or skipped step counts whole, a running one by
+// its progress, and one whose progress is unknown not at all.
+void overallWeights() {
+    double sum = 0.0;
+    for (const double weight : kBuildStageWeight)
+        sum += weight;
+    require(sum > 1.0 - 1e-9 && sum < 1.0 + 1e-9, "the step weights add up to 1");
+
+    std::array<StageState, kStageCount> stages{};
+    require(overallProgress(stages) == 0.0, "nothing started, nothing done");
+    stages[0].status = StageState::Status::Done;
+    stages[1].status = StageState::Status::Skipped;
+    stages[2].status = StageState::Status::Running;
+    stages[2].progress = 0.5;
+    stages[3].status = StageState::Status::Running; // progress unknown
+    stages[4].status = StageState::Status::Failed;
+    const double partial = overallProgress(stages);
+    require(partial > 0.09 - 1e-9 && partial < 0.09 + 1e-9,
+            "done and skipped whole, a running step by its progress: " + std::to_string(partial));
+    for (StageState &stage : stages)
+        stage.status = StageState::Status::Done;
+    require(overallProgress(stages) > 0.999999 && overallProgress(stages) <= 1.0, "every step done is the whole");
+    stages[6].status = StageState::Status::Running;
+    stages[6].progress = 2.0;
+    require(overallProgress(stages) == 1.0, "and never more than the whole");
+}
+
+// What Play runs: the game, the disc's boot file, the disc image and the
+// renderer, then any extra arguments.
+void gameCommandLine() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-command";
+    const std::filesystem::path game = gamePath(root / "repo"), workspace = root / "games";
+    const std::string disc = pathUtf8(root / "DQ8.iso");
+    const std::vector<std::string> plain = gameCommand(game, workspace, disc);
+    const std::vector<std::string> expected = {pathUtf8(game), pathUtf8(extractedDisc(workspace) / "SLUS_212.07"),
+                                               "--iso=" + disc, "--gs=sdlgpu"};
+    require(plain == expected, "the game, its boot file, the disc and the renderer");
+    const std::vector<std::string> extra = gameCommand(game, workspace, disc, {"--probe"});
+    require(extra.size() == expected.size() + 1u && std::equal(expected.begin(), expected.end(), extra.begin()) &&
+                extra.back() == "--probe",
+            "extra arguments come after those");
+}
+
+// A disc image that is not there is unreadable, and the source tree is not to
+// blame for it.
+void discWithoutFile() {
+    const DiscInfo info = inspectDisc(std::filesystem::temp_directory_path() / "dq8-launcher-no-repo",
+                                      std::filesystem::temp_directory_path() / "dq8-launcher-missing.iso");
+    require(!info.readable && !info.installProblem && !info.error.empty(),
+            "an image that is not there is unreadable, and not the source tree's fault: " + info.error);
 }
 
 // Linux: Tools looks for every header the game's window builds against, and
@@ -743,6 +966,19 @@ void settingsUnderUnicodeFolder() {
     std::filesystem::remove_all(folder, ec);
 }
 
+// The settings file named by the environment: DQ8_SETTINGS_FILE wins, then RECOMPLAUNCHER_DATA.
+void settingsPathChoice() {
+    using dq8::ui::settingsPathFromEnvironment;
+    require(settingsPathFromEnvironment(nullptr, nullptr).empty(), "with no variables set, no path");
+    require(settingsPathFromEnvironment("", "").empty(), "empty variables count as unset");
+    require(settingsPathFromEnvironment("a.ini", "/d") == "a.ini", "the settings file wins over the data folder");
+    require(settingsPathFromEnvironment(nullptr, "/d") == "/d/settings.ini", "the data folder gets settings.ini");
+    require(settingsPathFromEnvironment(nullptr, "C:\\x\\") == "C:\\x\\settings.ini",
+            "a data folder ending in a backslash gets no second separator");
+    require(settingsPathFromEnvironment(nullptr, "C:\\x") == "C:\\x/settings.ini",
+            "a data folder without a trailing separator gets a /");
+}
+
 // The build's commands run from a batch file that sets up Visual Studio first,
 // and a path under a user folder that is not ASCII reaches CMake whole.
 void compilerEnvironment() {
@@ -766,27 +1002,256 @@ void compilerEnvironment() {
     std::filesystem::remove_all(folder, ec);
 #endif
 }
+// What the command line asks for: both forms of a value, what --play takes,
+// and what is an error.
+void commandLineArgs() {
+    const auto parse = [](const std::vector<std::string> &args) { return parseCommandLine(args); };
+    const CommandLine values = parse({"--repo", "C:/games", "--jobs", "4", "--disc=X.iso", "--workspace=W"});
+    require(values.repo == "C:/games" && values.jobs == 4 && values.disc == "X.iso" && values.workspace == "W" &&
+                values.error.empty(),
+            "a value after its option, or after = in the same word");
+    require(parse({"--jobs=8"}).jobs == 8 && !parse({"--jobs", "many"}).error.empty(), "jobs is a number");
+
+    const CommandLine play = parse({"--play", "--mute"});
+    require(play.play && play.gameArgs == std::vector<std::string>{"--mute"} && play.error.empty(),
+            "under --play, an unknown option is a game argument");
+    const CommandLine dashes = parse({"--play", "--", "--x"});
+    require(dashes.gameArgs == std::vector<std::string>{"--x"} && dashes.error.empty(),
+            "after -- everything is for the game");
+    require(!parse({"--bogus"}).error.empty() && !parse({"--", "--x"}).error.empty(),
+            "without --play, an unknown argument and -- are errors");
+    require(!parse({"--repo"}).error.empty(), "an option with no value is an unknown one");
+    const CommandLine help = parse({"--help"});
+    require(help.help && !help.error.empty(), "--help asks for the usage");
+    const CommandLine build = parse({"--build", "--disc", "X"});
+    require(build.build && build.disc == "X" && build.error.empty(), "a build from the command line");
+    const CommandLine snapshot = parse({"--snapshot", "D"});
+    require(snapshot.snapshotDir == "D" && snapshot.error.empty(), "a snapshot folder");
+    const CommandLine modes = parse({"--preview", "P", "--smoke", "--prepare"});
+    require(modes.previewDir == "P" && modes.smoke && modes.prepare && modes.error.empty(), "the other modes");
+}
+
+void progressLines() {
+    require(progressLine(1.0, "Already built") == "progress 1 Already built", "a finished step is 1");
+    require(progressLine(0.12345, "Translating") == "progress 0.123 Translating", "three decimals");
+    require(progressLine(0.05, "x") == "progress 0.050 x", "the zeros stay");
+    require(progressLine(-1.0, "t") == "progress 0 t" && progressLine(2.0, "t") == "progress 1 t",
+            "the fraction is held to 0 to 1");
+    require(progressLine(0.5, "a\nb\r") == "progress 0.500 ab", "line breaks leave the text");
+    require(wrongInputLine("DQ8_USA", "its hash is wrong") == "wrong-input DQ8_USA its hash is wrong",
+            "a wrong input, on one line");
+    require(wrongInputLine("a\n", "b\r\nc") == "wrong-input a bc", "and no line breaks in it");
+}
+
+void prepareLines() {
+    std::array<StageState, kStageCount> stages{};
+    require(prepareStatus(stages) == "Starting", "nothing started yet");
+    stages[0].status = StageState::Status::Done;
+    stages[1].status = StageState::Status::Skipped;
+    require(prepareStatus(stages) == "Copy the disc's files", "the last finished step's title");
+    stages[3].status = StageState::Status::Running;
+    stages[3].detail = "4,812 of 12,530 files";
+    stages[3].remaining = 185.0;
+    require(prepareStatus(stages) == "Build the recompiler: 4,812 of 12,530 files, about 3 min left",
+            "the running step, with its detail and time left");
+    stages[3].detail.clear();
+    stages[3].remaining = -1.0;
+    require(prepareStatus(stages) == "Build the recompiler", "a running step with neither");
+    for (StageState &stage : stages)
+        stage.status = StageState::Status::Done;
+    require(prepareStatus(stages) == "Compile the game", "all finished: the last step's title");
+}
+
+ToolCheck makeTool(const char *name, bool found, const char *problem = "", bool optional = false) {
+    ToolCheck check;
+    check.name = name;
+    check.found = found;
+    check.problem = problem;
+    check.optional = optional;
+    return check;
+}
+
+void toolProblems() {
+    ToolReport report;
+    report.tools = {makeTool("CMake", true), makeTool("Ninja", false),
+                    makeTool("Python", true, "3.9.18 is older than 3.10"), makeTool("Doxygen", false, "", true)};
+    report.instructions = "Install the tools first.\r\n\nThen come back.";
+    report.installCommand = "winget install Kitware.CMake";
+    const std::vector<std::string> expected = {"Install the tools first.", "Then come back.",
+                                               "winget install Kitware.CMake",
+                                               "Missing: Ninja, Python (3.9.18 is older than 3.10). Install them, then "
+                                               "try again."};
+    require(toolProblemLines(report) == expected, "instructions, the command, then what is missing, optional left out");
+    ToolReport ready;
+    ready.tools = {makeTool("CMake", true)};
+    require(toolProblemLines(ready).empty(), "a ready report has nothing to say");
+}
+
+void exitStatuses() {
+    require(guestExitStatus(0) == 0 && guestExitStatus(3) == 3, "a game's exit code comes back");
+#if defined(_WIN32)
+    require(guestExitStatus(-11) == -11, "Windows gives the code as it is");
+#else
+    require(guestExitStatus(-11) == 139, "a signal, 11, reads as 139, as a shell reports it");
+#endif
+}
+
+void launcherPaths() {
+    require(recompLauncherData(nullptr).empty() && recompLauncherData("").empty() && recompLauncherData(" \t ").empty(),
+            "no value, or only spaces, is no data folder");
+    require(recompLauncherData("dq8-data") == std::filesystem::path("dq8-data"), "a value is the data folder");
+    const std::filesystem::path data = "dq8-data", prefs = "prefs";
+    require(launcherIniPath(data, prefs) == data / "launcher.ini", "launcher.ini sits in the data folder");
+    require(launcherIniPath(std::filesystem::path(), prefs) == prefs / "launcher.ini",
+            "or in the preferences folder without one");
+    require(workspaceFor("cli", data, "saved", "fallback") == "cli", "the command line's workspace wins");
+    require(workspaceFor("", data, "saved", "fallback") == "dq8-data", "then the data folder's");
+    require(workspaceFor("", std::filesystem::path(), "saved", "fallback") == "saved", "then the saved one");
+    require(workspaceFor("", std::filesystem::path(), "", "fallback") == "fallback", "and last the fallback");
+}
+
+// A child's output goes to a file, and a cancel stops the child while the
+// launcher waits for it.
+void loggedProcess() {
+    const std::filesystem::path folder = std::filesystem::temp_directory_path() / "dq8-launcher-logged";
+    const std::filesystem::path log = folder / "out" / "run.log";
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+#if defined(_WIN32)
+    const std::vector<std::string> command = {"cmd", "/c", "echo hi& exit /b 3"};
+    const std::vector<std::string> slow = {"cmd", "/c", "ping -n 30 127.0.0.1 >nul"};
+#else
+    const std::vector<std::string> command = {"sh", "-c", "echo hi; exit 3"};
+    const std::vector<std::string> slow = {"sleep", "30"};
+#endif
+    std::string error;
+    const std::atomic<bool> never{false};
+    require(runProcessLogged(command, ChildEnvironment{}, log, never, error) == 3,
+            "the exit code comes back: " + error);
+    // Read and closed here: Windows keeps the next run from writing an open file.
+    const auto logText = [&] {
+        std::ifstream file(log, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    };
+    require(logText().find("hi") != std::string::npos, "the output is in the log");
+    require(runProcessLogged({"dq8-no-such-command"}, ChildEnvironment{}, log, never, error) != 0 && !error.empty(),
+            "a missing command fails, and says why");
+
+    std::atomic<bool> cancel{true};
+    const auto started = std::chrono::steady_clock::now();
+    static_cast<void>(runProcessLogged(slow, ChildEnvironment{}, log, cancel, error));
+    require(error == "Cancelled.", "a cancelled run says so: " + error);
+    require(std::chrono::steady_clock::now() - started < std::chrono::seconds(10),
+            "and does not wait out the child");
+    std::filesystem::remove_all(folder, ec);
+}
+// The front end's calls: --play needs a finished build for its disc, and --prepare
+// reports a build that is already there as done, whatever the disc's path.
+void frontEndRuns(const std::string &launcherExe) {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-front-end";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path repo = root / "repo", workspace = root / "workspace";
+    const std::filesystem::path disc = root / "DQ8.iso", other = root / "other.iso";
+    std::filesystem::create_directories(repo / "config" / "SLUS_212.07", ec);
+    std::ofstream(repo / "setup.py") << "";
+    std::ofstream(repo / "config" / "SLUS_212.07" / "hashes.json") << "{}";
+    std::filesystem::create_directories(gamePath(repo).parent_path(), ec);
+    std::ofstream(gamePath(repo)) << "game";
+    std::filesystem::create_directories(extractedDisc(workspace), ec);
+    std::ofstream(extractedDisc(workspace) / "SLUS_212.07") << "elf";
+    std::string out;
+    const auto run = [&](std::vector<std::string> args) {
+        std::vector<std::string> command = {launcherExe, "--repo", pathUtf8(repo), "--workspace", pathUtf8(workspace)};
+        command.insert(command.end(), args.begin(), args.end());
+        std::string error;
+        const std::atomic<bool> never{false};
+        out.clear();
+        const int code = runProcess(command, ChildEnvironment{}, [&](const std::string &line) { out += line + "\n"; },
+                                    never, error);
+        require(code >= 0, "the launcher runs: " + error);
+        return code;
+    };
+    int code = run({"--play"});
+    require(code == 2, "--play needs a disc: " + out);
+    code = run({"--prepare"});
+    require(code == 2, "--prepare needs a disc: " + out);
+    code = run({"--play", "--disc", pathUtf8(disc)});
+    require(code == 40, "a game not built for this disc is exit 40: " + out);
+    code = run({"--prepare", "--disc", pathUtf8(disc)});
+    require(code == 1 && out.find("wrong-input game ") != std::string::npos,
+            "a disc that is missing is wrong input, said in a line: " + out);
+    markBuilt(repo, {workspace, "", disc});
+    code = run({"--prepare", "--disc", pathUtf8(disc)});
+    require(code == 0 && out.find("progress 1 Already built") != std::string::npos,
+            "a finished build is ready at once: " + out);
+    code = run({"--prepare", "--disc", pathUtf8(other)});
+    require(code == 1 && launcherBuilt(repo, {workspace, "", disc}),
+            "another disc is refused, and this disc's build stays: " + out);
+    std::filesystem::remove_all(root, ec);
+}
+
+// The manifest's defaults are the game's own: each one, read as the settings
+// file reads it, leaves the built-in settings as they are.
+void manifestDefaults(const std::filesystem::path &repoRoot) {
+    std::ifstream file(repoRoot / "recomplauncher.json", std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    JsonValue manifest;
+    std::string error;
+    require(parseJson(text, manifest, error), "recomplauncher.json is JSON: " + error);
+    require(!manifest["settings"].array.empty(), "the manifest lists settings");
+    const std::string builtIn = dq8::ui::serializeSettings(dq8::ui::Settings{});
+    for (const JsonValue &setting : manifest["settings"].array) {
+        for (const auto &[key, value] : setting["defaults"].object) {
+            const size_t slash = key.find('/');
+            require(slash != std::string::npos, "a default is named section/key: " + key);
+            dq8::ui::Settings parsed;
+            dq8::ui::parseSettings("[" + key.substr(0, slash) + "]\n" + key.substr(slash + 1) + " = " + value.string + "\n",
+                                   parsed);
+            require(dq8::ui::serializeSettings(parsed) == builtIn,
+                    "the manifest's default for " + key + " is the built-in one");
+        }
+    }
+}
 } // namespace
 
-int main() try {
+int main(int argc, char **argv) try {
     sha256Vectors();
     isoReader();
     bootLines();
     jsonReader();
     progressAndVersions();
+    overallWeights();
+    commandLineArgs();
+    progressLines();
+    prepareLines();
+    toolProblems();
+    exitStatuses();
+    launcherPaths();
+    gameCommandLine();
+    discWithoutFile();
     compileCosts();
     payloadUnpacking();
     pathLimits();
     futureFiles();
     builtMarker();
+    clearBuiltMarker();
+    pipelineClearsMarker();
     configuredCompiler();
+    cmakeCacheMoves();
     linuxTools();
     windowsTools();
     childProcess();
     childProcessToFile();
+    loggedProcess();
     childEnvironment();
+    settingsPathChoice();
     settingsUnderUnicodeFolder();
     compilerEnvironment();
+    if (argc > 2) {
+        manifestDefaults(utf8Path(argv[1]));
+        frontEndRuns(argv[2]);
+    }
     std::puts("PASS: launcher hashing, ISO reader, JSON, progress, compile costs, versions, child processes and "
               "their environment, paths under a non-ASCII folder");
     return 0;

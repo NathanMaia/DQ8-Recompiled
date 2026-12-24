@@ -35,6 +35,10 @@ EXTRACTED_DIRS = {"SLUS_212.07": "Extracted_Usa", "SLES_539.74": "Extracted_Eur"
 
 CHUNK_SIZE = 4 * 1024 * 1024
 
+# The longest translated file name whose object path still fits Windows' limit
+# under a launcher's folder.
+MAX_SOURCE_NAME = 60
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -212,6 +216,13 @@ def cmd_extract(args: argparse.Namespace) -> None:
 # recompile
 # ---------------------------------------------------------------------------
 
+def remove_overlong_sources(output: Path) -> None:
+    """Drops what an earlier function map left: the build compiles every file here."""
+    for source in output.glob("*.cpp"):
+        if len(source.name) > MAX_SOURCE_NAME:
+            source.unlink()
+
+
 def cmd_recompile(args: argparse.Namespace) -> None:
     if args.version != "SLUS_212.07":
         sys.exit("recompile: the complete runtime function maps currently target SLUS_212.07")
@@ -250,6 +261,7 @@ def cmd_recompile(args: argparse.Namespace) -> None:
                 sys.exit(f"recompile: expected one {key} in {template}")
         config = local_configs / f"{name}.toml"
         config.write_text(text, encoding="utf-8")
+        remove_overlong_sources(output)
         subprocess.run([str(recompiler), from_repo(config)], cwd=REPO_ROOT, check=True)
 
     translate(config_dir / "dq8.toml", "main", extracted / args.version,

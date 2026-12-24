@@ -9,13 +9,16 @@ on:
     branches: [main]
   # What a payload is built from: the launcher, the UI code it shares with the
   # game, the CMake files the payload's configure runs, and the submodules.
+  # The AppImage and the RecompLauncher manifest are packaged with it.
   pull_request:
     paths:
       - 'tools/launcher/**'
+      - 'tools/appimage/**'
       - 'src/ui/**'
       - '**/CMakeLists.txt'
       - 'cmake/**'
       - 'thirdparty/**'
+      - 'recomplauncher.json'
       - '.github/workflows/release.yml'
       - '.github/release-notes.md'
   workflow_dispatch:
@@ -47,10 +50,14 @@ jobs:
           - name: Linux x86-64
             os: ubuntu-22.04
             suffix: Linux-x86_64.tar.gz
+            appimage_suffix: Linux-x86_64.AppImage
+            appimage_arch: x86_64
             sources: true
           - name: Linux ARM64
             os: ubuntu-22.04-arm
             suffix: Linux-arm64.tar.gz
+            appimage_suffix: Linux-arm64.AppImage
+            appimage_arch: aarch64
           - name: Windows x86-64
             os: windows-2025
             suffix: Windows-x86_64.zip
@@ -72,6 +79,7 @@ jobs:
 
       # SDL3's backends and raylib's window need these to build; players need
       # only the X11 and OpenGL headers, which the launcher can install.
+      # squashfs-tools builds the AppImage (mksquashfs and unsquashfs).
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -79,7 +87,7 @@ jobs:
           sudo apt-get install -y ninja-build libx11-dev libxext-dev libxrandr-dev \
             libxinerama-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev \
             libwayland-dev wayland-protocols libdecor-0-dev libegl1-mesa-dev libgl-dev libgbm-dev \
-            libdrm-dev libudev-dev libasound2-dev libpulse-dev
+            libdrm-dev libudev-dev libasound2-dev libpulse-dev squashfs-tools
 
       - name: Build the payload and the launcher
         if: runner.os != 'Windows'
@@ -128,20 +136,28 @@ jobs:
           mkdir -p dist upload
           case "$RUNNER_OS" in
             macOS)
-              ditto "build/launcher/DQ8Recomp Launcher.app" "dist/DQ8Recomp Launcher.app"
-              ditto build/payload "dist/DQ8Recomp Launcher.app/Contents/Resources/payload"
-              (cd dist && ditto -c -k --keepParent "DQ8Recomp Launcher.app" "../upload/$ARCHIVE")
+              mkdir -p dist/pkg
+              ditto "build/launcher/DQ8Recomp Launcher.app" "dist/pkg/DQ8Recomp Launcher.app"
+              ditto build/payload "dist/pkg/DQ8Recomp Launcher.app/Contents/Resources/payload"
+              cp recomplauncher.json dist/pkg/
+              # Without --keepParent the zip holds the folder's contents at its root.
+              ditto -c -k dist/pkg "upload/$ARCHIVE"
               ;;
             Linux)
               mkdir -p dist/DQ8Recomp
               cp build/launcher/dq8-launcher dist/DQ8Recomp/
               cp -a build/payload dist/DQ8Recomp/payload
+              cp recomplauncher.json dist/DQ8Recomp/
               tar -C dist -czf "upload/$ARCHIVE" DQ8Recomp
+              sh tools/appimage/build-appimage.sh build/launcher/dq8-launcher build/payload \
+                recomplauncher.json ${{ matrix.appimage_arch }} \
+                "upload/DQ8Recomp-$VERSION-${{ matrix.appimage_suffix }}"
               ;;
             Windows)
               mkdir -p dist/DQ8Recomp
               cp build/launcher/dq8-launcher.exe build/launcher/*.dll dist/DQ8Recomp/
               cp -r build/payload dist/DQ8Recomp/payload
+              cp recomplauncher.json dist/DQ8Recomp/
               (cd dist && 7z a -tzip -mx=7 "../upload/$ARCHIVE" DQ8Recomp > /dev/null)
               ;;
           esac
@@ -154,7 +170,7 @@ jobs:
         run: |
           tar -C build/payload -czf "upload/DQ8Recomp-$VERSION-source.tar.gz" \
             --transform "s,^source,DQ8Recomp-$VERSION," source
-          cp build/payload-cache/ffmpeg-*.tar.xz upload/
+          cp build/payload-cache/ffmpeg-*.tar.xz "upload/DQ8Recomp-$VERSION-ffmpeg-source.tar.xz"
           ls -l upload
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -188,10 +204,11 @@ jobs:
           version="${GITHUB_SHA::7}"
           cd release
           for suffix in macOS-arm64.zip macOS-x86_64.zip Linux-x86_64.tar.gz Linux-arm64.tar.gz \
-                        Windows-x86_64.zip source.tar.gz; do
+                        Linux-x86_64.AppImage Linux-arm64.AppImage Windows-x86_64.zip \
+                        source.tar.gz ffmpeg-source.tar.xz; do
             [[ -f "DQ8Recomp-$version-$suffix" ]] || { echo "::error::DQ8Recomp-$version-$suffix is missing"; exit 1; }
           done
-          ffmpeg=$(ls ffmpeg-*.tar.xz)
+          ffmpeg="DQ8Recomp-$version-ffmpeg-source.tar.xz"
           sha256sum -- * > ../SHA256SUMS.txt
           mv ../SHA256SUMS.txt .
           sed -e "s/@VERSION@/$version/g" -e "s/@COMMIT@/$GITHUB_SHA/g" -e "s/@FFMPEG_SOURCE@/$ffmpeg/g" \

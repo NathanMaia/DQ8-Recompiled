@@ -263,6 +263,45 @@ int runProcessToFile(const std::vector<std::string> &args, const ChildEnvironmen
     return code;
 }
 
+int runProcessLogged(const std::vector<std::string> &args, const ChildEnvironment &environment,
+                     const std::filesystem::path &log, const std::atomic<bool> &cancel, std::string &error) {
+    std::error_code ec;
+    if (log.has_parent_path())
+        std::filesystem::create_directories(log.parent_path(), ec);
+    const std::string logPath = pathUtf8(log);
+    SDL_IOStream *file = SDL_IOFromFile(logPath.c_str(), "w");
+    if (!file) {
+        error = "Could not write " + logPath + ": " + SDL_GetError();
+        return -1;
+    }
+    SDL_Process *process = spawn(args, environment, file, error);
+    // The child holds its own handle to the file.
+    SDL_CloseIO(file);
+    if (!process)
+        return -1;
+
+    bool killed = false, exited = false;
+    Uint64 forceAt = 0u;
+    int code = -1;
+    while (!exited) {
+        if (cancel.load() && !killed) {
+            stop(process, false);
+            killed = true;
+            forceAt = SDL_GetTicks() + 5000u;
+        } else if (forceAt != 0u && SDL_GetTicks() >= forceAt) {
+            stop(process, true);
+            forceAt = 0u;
+        }
+        exited = SDL_WaitProcess(process, false, &code);
+        if (!exited)
+            SDL_Delay(100);
+    }
+    SDL_DestroyProcess(process);
+    if (killed)
+        error = "Cancelled.";
+    return code;
+}
+
 std::string probeOutput(const std::vector<std::string> &args, const ChildEnvironment &environment) {
     std::string first, error;
     const std::atomic<bool> never{false};

@@ -1,5 +1,6 @@
 #include "launcher_app.h"
 
+#include "launcher_cli.h"
 #include "launcher_iso.h"
 #include "ui/ui_glyphs.h"
 #include "ui/ui_style.h"
@@ -30,10 +31,6 @@ namespace {
 constexpr const char *kPageNames[] = {"Your disc", "Tools", "Options", "Build", "Play"};
 constexpr Icon kPageIcons[] = {Icon::Disc, Icon::Wrench, Icon::Interface, Icon::Gear, Icon::Play};
 constexpr const char *kVersion = "SLUS_212.07";
-
-// How much of the whole build each step is, for the overall bar.
-constexpr double kStageWeight[] = {0.04, 0.04, 0.02, 0.05, 0.08, 0.02, 0.75};
-static_assert(std::size(kStageWeight) == kStageCount, "a weight for every step");
 
 std::string humanSize(uint64_t bytes) {
     char text[32];
@@ -224,6 +221,10 @@ std::string iniEscape(const std::string &text) {
             out += c;
     return out;
 }
+
+// RecompLauncher's data folder, from its environment variable; empty when the
+// launcher runs on its own.
+std::filesystem::path recompLauncherFolder() { return recompLauncherData(SDL_getenv("RECOMPLAUNCHER_DATA")); }
 } // namespace
 
 const char *previewName(Preview preview) {
@@ -242,6 +243,11 @@ const char *previewName(Preview preview) {
 }
 
 std::filesystem::path configPath() {
+    if (const std::filesystem::path data = recompLauncherFolder(); !data.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(data, ec);
+        return launcherIniPath(data, {});
+    }
     char *folder = SDL_GetPrefPath("DQ8Recomp", "Launcher");
     if (!folder)
         return "dq8-launcher.ini";
@@ -294,6 +300,13 @@ LauncherApp::LauncherApp(std::filesystem::path repo, std::optional<Payload> payl
                          const LauncherConfig &overrides, bool persist)
     : m_repo(std::move(repo)), m_payload(std::move(payload)), m_window(window), m_config(loadConfig()),
       m_persist(persist) {
+    // Under RecompLauncher its data folder is the workspace, before the overrides.
+    if (const std::filesystem::path data = recompLauncherFolder(); !data.empty()) {
+        m_dataManaged = true;
+        m_config.workspace = pathUtf8(data);
+    }
+    const char *recompLauncher = SDL_getenv("RECOMPLAUNCHER");
+    m_recompLauncher = recompLauncher && std::strcmp(recompLauncher, "1") == 0;
     if (!overrides.disc.empty())
         m_config.disc = overrides.disc;
     if (!overrides.workspace.empty())
@@ -504,9 +517,7 @@ void LauncherApp::launchGame() {
                         "from " + pathUtf8(extractedDisc(workspace)) + ".";
         return;
     }
-    const std::vector<std::string> args = {pathUtf8(gamePath(buildRepo())),
-                                           pathUtf8(extractedDisc(workspace) / kVersion),
-                                           "--iso=" + m_config.disc, "--gs=sdlgpu"};
+    const std::vector<std::string> args = gameCommand(gamePath(buildRepo()), workspace, m_config.disc);
     std::vector<const char *> argv;
     for (const std::string &arg : args)
         argv.push_back(arg.c_str());
@@ -963,7 +974,10 @@ void LauncherApp::drawToolsPage() {
         if (!report->instructions.empty())
             wrapped(palette::kText, report->instructions);
         const bool installing = m_install->running.load();
-        if (report->install) {
+        // Under RecompLauncher the launcher installs nothing: its explanation and
+        // button go, the instructions and the command stay.
+        const bool offerInstall = report->install && !m_recompLauncher;
+        if (offerInstall) {
             wrapped(palette::kTextMuted, report->install->explanation);
             ImGui::Dummy(ImVec2(0.0f, em(0.2f)));
             ImGui::BeginDisabled(installing || m_waitingForInstaller || !m_live);
@@ -993,7 +1007,7 @@ void LauncherApp::drawToolsPage() {
             wrapped(palette::kBad, installError);
         if (!report->installCommand.empty()) {
             ImGui::Dummy(ImVec2(0.0f, em(0.2f)));
-            if (report->install)
+            if (offerInstall)
                 wrapped(palette::kTextMuted, "Or yourself, in a terminal:");
             commandWell(report->installCommand, m_copiedAt, m_time);
         }
@@ -1062,11 +1076,15 @@ void LauncherApp::drawOptionsPage() {
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextUnformatted(pathUtf8(extractedDisc(utf8Path(m_config.workspace))).c_str());
         ImGui::PopTextWrapPos();
-        ImGui::BeginDisabled(m_pipeline.running() || !m_live);
+        ImGui::BeginDisabled(m_pipeline.running() || !m_live || m_dataManaged);
         if (ui::iconButton("Change...", Icon::Folder))
             SDL_ShowOpenFolderDialog(onWorkspacePicked, new std::shared_ptr<DialogPicks>(m_picks), m_window,
                                      m_config.workspace.c_str(), false);
         ImGui::EndDisabled();
+        if (m_dataManaged) {
+            ImGui::SameLine(0.0f, em(0.6f));
+            ImGui::TextColored(color(palette::kTextMuted), "Managed by RecompLauncher");
+        }
         ui::endSettings();
     }
     ui::sectionHeader("Build");
@@ -1167,13 +1185,10 @@ void LauncherApp::drawBuildPage() {
         return static_cast<double>(SDL_GetTicks() - stage.startedMs) / 1000.0;
     };
     // The whole build, weighted by how long each step usually takes.
-    double overall = 0.0, remaining = -1.0, spent = 0.0;
+    const double overall = overallProgress(stages);
+    double remaining = -1.0, spent = 0.0;
     for (size_t i = 0; i < kStageCount; ++i) {
         const StageState &stage = stages[i];
-        if (stage.status == StageState::Status::Done || stage.status == StageState::Status::Skipped)
-            overall += kStageWeight[i];
-        else if (stage.status == StageState::Status::Running && stage.progress > 0.0)
-            overall += kStageWeight[i] * stage.progress;
         if (stage.status == StageState::Status::Running && stage.remaining >= 0.0)
             remaining = stage.remaining;
         spent += elapsed(stage);

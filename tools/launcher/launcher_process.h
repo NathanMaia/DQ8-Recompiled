@@ -36,6 +36,13 @@ int runProcessToFile(const std::vector<std::string> &args, const ChildEnvironmen
                      const std::filesystem::path &log, const std::function<void(const std::string &)> &onLine,
                      const std::atomic<bool> &stop, std::string &error);
 
+// Like runProcessToFile, but nothing is watched: the output only goes to `log`,
+// and the exit code comes back once the child is done. `cancel` stops it as
+// runProcess does, and a child still running 5 s later is forced. A cancelled
+// run says so in error and returns the code the child ended with.
+int runProcessLogged(const std::vector<std::string> &args, const ChildEnvironment &environment,
+                     const std::filesystem::path &log, const std::atomic<bool> &cancel, std::string &error);
+
 // The first line of `args`'s output, for version probes; empty on failure.
 std::string probeOutput(const std::vector<std::string> &args, const ChildEnvironment &environment);
 

@@ -65,6 +65,7 @@ dq8_embed_window_icon(dq8_launcher_ui)
 
 # The parts with no window, which the tests exercise directly.
 add_library(dq8_launcher_core STATIC
+    launcher_cli.cpp
     launcher_iso.cpp
     launcher_json.cpp
     launcher_payload.cpp
@@ -98,7 +99,7 @@ enable_testing()
 add_executable(dq8-launcher-tests launcher_tests.cpp)
 target_link_libraries(dq8-launcher-tests PRIVATE dq8_launcher_core dq8_launcher_ui)
 dq8_use_utf8_code_page(dq8-launcher-tests)
-add_test(NAME launcher COMMAND dq8-launcher-tests)
+add_test(NAME launcher COMMAND dq8-launcher-tests "${DQ8_ROOT}" "$<TARGET_FILE:dq8-launcher>")
 # Every page drawn once off screen; 77 (skipped) where there is no GPU.
 add_test(NAME launcher-pages COMMAND dq8-launcher --smoke --repo "${DQ8_ROOT}")
 set_tests_properties(launcher-pages PROPERTIES SKIP_RETURN_CODE 77)

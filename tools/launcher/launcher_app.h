@@ -103,6 +103,12 @@ private:
     std::optional<Payload> m_payload;
     SDL_Window *m_window = nullptr;
     LauncherConfig m_config;
+    // RecompLauncher's data folder is set: the folder is its to choose, so the
+    // Options page does not change it.
+    bool m_dataManaged = false;
+    // Started by RecompLauncher (RECOMPLAUNCHER=1), which installs the tools
+    // itself: the install buttons stay hidden.
+    bool m_recompLauncher = false;
     Page m_page = Page::Disc;
     bool m_live = true;
     bool m_persist = true;

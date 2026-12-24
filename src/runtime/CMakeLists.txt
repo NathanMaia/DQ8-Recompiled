@@ -97,6 +97,13 @@ if(DQ8_LINK_GENERATED)
     # On Windows the runtime's FFmpeg is DLLs; the launcher starts dq8.exe from
     # this build folder, so they go beside it. Elsewhere this does nothing.
     ps2x_stage_ffmpeg_runtime_dlls(dq8)
+    # A release's FFmpeg is in build/deps. Found from the executable too, a game
+    # folder moved after the build still starts.
+    if(APPLE)
+        set_property(TARGET dq8 APPEND PROPERTY BUILD_RPATH "@loader_path/../../../deps/lib")
+    elseif(UNIX)
+        set_property(TARGET dq8 APPEND PROPERTY BUILD_RPATH "$ORIGIN/../../../deps/lib")
+    endif()
 
     # The hardware GS backend, when SDL3 was found. Selected at runtime with
     # --gs=sdlgpu; without it dq8 still runs on the software rasteriser.

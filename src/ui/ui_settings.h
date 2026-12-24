@@ -54,7 +54,12 @@ std::string serializeSettings(const Settings &settings);
 // Unknown or malformed entries keep their current value in `settings`.
 void parseSettings(const std::string &text, Settings &settings);
 
-// DQ8_SETTINGS_FILE, or settings.ini in SDL's per-user preferences folder.
+// The file named by the environment: `settingsFile` when it is not empty, else
+// `recompData` + "/settings.ini" (no second separator after / or \), else "".
+// Null and empty both mean unset.
+std::string settingsPathFromEnvironment(const char *settingsFile, const char *recompData);
+// DQ8_SETTINGS_FILE, else settings.ini in RECOMPLAUNCHER_DATA, else settings.ini in
+// SDL's per-user preferences folder.
 std::string defaultSettingsPath();
 // A missing file leaves the defaults; returns false only when it cannot be read.
 bool loadSettings(const std::string &path, Settings &settings);

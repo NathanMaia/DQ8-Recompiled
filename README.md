@@ -1,5 +1,7 @@
 # DQ8Recomp
 
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 An experimental native port of **Dragon Quest VIII: Journey of the Cursed King**
 for PlayStation 2, built with [PS2Recomp](https://github.com/ran-j/PS2Recomp).
 The game's MIPS code is translated to C++ locally and linked to a runtime that
@@ -30,16 +32,17 @@ computer, from your disc.
    | Windows | `DQ8Recomp-…-Windows-x86_64.zip` |
    | Mac with Apple silicon (M1 or newer) | `DQ8Recomp-…-macOS-arm64.zip` |
    | Mac with an Intel processor | `DQ8Recomp-…-macOS-x86_64.zip` |
-   | Linux on a PC | `DQ8Recomp-…-Linux-x86_64.tar.gz` |
-   | Linux on ARM | `DQ8Recomp-…-Linux-arm64.tar.gz` |
+   | Linux on a PC | `DQ8Recomp-…-Linux-x86_64.AppImage` (alternative: `DQ8Recomp-…-Linux-x86_64.tar.gz`) |
+   | Linux on ARM | `DQ8Recomp-…-Linux-arm64.AppImage` (alternative: `DQ8Recomp-…-Linux-arm64.tar.gz`) |
 
    Not sure which Mac you have? In the Apple menu, choose **About This Mac**: "Apple
    M1" or later means Apple silicon, and "Intel" means Intel. The other files in
    the list are for developers.
 
-2. Unpack it. On Windows, right-click the file and choose **Extract All**: the
-   launcher can't run from inside the zip. On macOS, double-click it. On Linux,
-   use your file manager's **Extract**.
+2. Unpack it, unless it is the Linux AppImage: that one runs as downloaded. On
+   Windows, right-click the file and choose **Extract All**: the launcher can't
+   run from inside the zip. On macOS, double-click it. On Linux, use your file
+   manager's **Extract** (for the `.tar.gz`).
 
 3. Open the launcher.
    - **Windows:** open `dq8-launcher` in the `DQ8Recomp` folder. If Windows says it
@@ -49,6 +52,7 @@ computer, from your disc.
      drag **DQ8Recomp Launcher** onto the Terminal window, and press Return. That
      unblocks the app and the tools inside it. Then double-click the app.
    - **Linux:** open `dq8-launcher` in the `DQ8Recomp` folder.
+   - **Linux AppImage:** mark the file as executable (`chmod +x`), then open it.
 
 4. Drag your disc image onto the launcher's window, and go through its pages with
    **Continue**. If something is missing, such as a C++ compiler, press **Install
@@ -63,6 +67,9 @@ download the latest release again and open it: your saves stay, and the build
 only redoes what changed. In the game, **F1** opens the menu for controls,
 display and sound. [Running and controls](https://github.com/Sinan-Karakaya/DQ8-Recompiled/wiki/Running)
 lists the keyboard and gamepad buttons.
+
+When you run the game through [RecompLauncher](https://recomplauncher.com), the
+game, its saves and its settings are kept in the game's `recompdata` folder.
 
 ## Build from source
 

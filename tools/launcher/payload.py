@@ -273,7 +273,7 @@ def keep_licenses(source: Path, names: list, dest: Path) -> None:
 def notices(version: str, target: str) -> str:
     ffmpeg = ("" if target.startswith("windows") else
               f"  FFmpeg {FFMPEG[0]:<9} LGPL 2.1 or later. Its source is published with every\n"
-              f"                   release, as ffmpeg-{FFMPEG[0]}.tar.xz.\n")
+              f"                   release, as DQ8Recomp-{version}-ffmpeg-source.tar.xz.\n")
     python = (f"  Python {WINDOWS_PYTHON[0]:<9} PSF License. python.org's build also bundles OpenSSL,\n"
               "                   SQLite, libffi and others, whose licenses follow Python's own.\n"
               if target.startswith("windows") else

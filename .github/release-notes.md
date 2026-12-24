@@ -2,6 +2,7 @@ Built from @COMMIT@ on `main`.
 
 ## What's New
 
+- **RecompLauncher support and Linux AppImage:** The game can run through [RecompLauncher](https://recomplauncher.com), which keeps its game files, saves and settings in the `recompdata` folder. Linux also gets an **AppImage** download that runs without unpacking.
 - **Much sharper videos with a quality slider:** Cutscenes and opening videos now look significantly clearer and cleaner, with less blockiness and better colors. You can pick how strong the enhancement is (from **Off** up to **Ultra**) using the new **Video quality** slider in both the launcher and the in-game menu (**F1 → Display → Picture**).
 - **Optional HD video replacements:** If you have upscaled versions of the game's movies, you can drop them into `mods/movies/` and turn on **HD replacement videos** to play them automatically. If a video is missing or the option is off, the game seamlessly falls back to the original disc movie.
 - **No more audio static during drops or pauses:** Fixed an issue that could cause loud static noise in videos or menus when the game paused, loaded, or briefly slowed down.
@@ -19,10 +20,12 @@ These downloads build Dragon Quest VIII from your own disc: the launcher transla
 | Mac with Apple silicon | `DQ8Recomp-@VERSION@-macOS-arm64.zip` |
 | Mac with an Intel processor | `DQ8Recomp-@VERSION@-macOS-x86_64.zip` |
 | Windows | `DQ8Recomp-@VERSION@-Windows-x86_64.zip` |
-| Linux on x86-64 | `DQ8Recomp-@VERSION@-Linux-x86_64.tar.gz` |
-| Linux on ARM64 | `DQ8Recomp-@VERSION@-Linux-arm64.tar.gz` |
+| Linux on x86-64 (AppImage) | `DQ8Recomp-@VERSION@-Linux-x86_64.AppImage` |
+| Linux on ARM64 (AppImage) | `DQ8Recomp-@VERSION@-Linux-arm64.AppImage` |
+| Linux on x86-64 (tar.gz) | `DQ8Recomp-@VERSION@-Linux-x86_64.tar.gz` |
+| Linux on ARM64 (tar.gz) | `DQ8Recomp-@VERSION@-Linux-arm64.tar.gz` |
 
-1. Unpack it (on Windows, right-click it and choose **Extract All**) and open **DQ8Recomp Launcher**, or `dq8-launcher` on Windows and Linux.
+1. Unpack it (on Windows, right-click it and choose **Extract All**) and open **DQ8Recomp Launcher**, or `dq8-launcher` on Windows and Linux. The Linux AppImage needs no unpacking: mark it executable (`chmod +x`) and open it. The `.tar.gz` is still available as an alternative.
 2. Drop your disc image on its window and go through its pages with **Continue**. If something is missing, such as a C++ compiler, **Install for me** installs it.
 3. Press **Start building**. The first build takes about ten minutes on a recent computer, longer with fewer cores; later ones only redo what changed.
 4. Press Play.

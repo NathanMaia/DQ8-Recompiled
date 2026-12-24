@@ -37,6 +37,13 @@ struct StageState {
 // "running", "already done"...: for logs and reports.
 const char *statusName(StageState::Status status);
 
+// How much of the whole build each step is. Named apart from launcher_app.cpp's
+// own copy, which would make kStageWeight ambiguous there.
+inline constexpr double kBuildStageWeight[kStageCount] = {0.04, 0.04, 0.02, 0.05, 0.08, 0.02, 0.75};
+// The whole build's progress, 0 to 1: a finished or skipped step counts whole,
+// a running one by its progress, and one of unknown progress not at all.
+double overallProgress(const std::array<StageState, kStageCount> &stages);
+
 // What compiling one step costs, in units of a small file (about 0.2 s). Only
 // translated functions vary much: none passes a few seconds now, but time grows
 // with about the cube of their size, and a 10.8 MB one once took an hour.
@@ -86,6 +93,7 @@ struct DiscInfo {
     std::string executable; // "SLUS_212.07"
     uint64_t size = 0;
     bool supported = false; // the revision this project translates
+    bool installProblem = false; // the source tree's hash list is missing or broken: not the disc's fault
 };
 DiscInfo inspectDisc(const std::filesystem::path &repo, const std::filesystem::path &disc);
 
@@ -143,15 +151,28 @@ struct BuiltFrom {
     std::string version;
     std::filesystem::path disc;
 };
+// The launcher's marker of its last finished build.
+std::filesystem::path builtMarkerPath(const std::filesystem::path &repo);
 void markBuilt(const std::filesystem::path &repo, const BuiltFrom &from);
 // True when the launcher's last build was made from exactly this and what Play
 // needs is still there. A stub or a hand-made build does not count, nor does
 // one from another release or disc: Play would start the old game.
 bool launcherBuilt(const std::filesystem::path &repo, const BuiltFrom &from);
+// Forgets the last build, so Play waits for the next one.
+void clearBuilt(const std::filesystem::path &repo);
+
+// What Play runs: the game, the disc's boot file, the disc image and the
+// renderer, then `extra`.
+std::vector<std::string> gameCommand(const std::filesystem::path &game, const std::filesystem::path &workspace,
+                                     const std::string &disc, const std::vector<std::string> &extra = {});
 
 // Whether CMake configured the build directory with `compiler` ("cl"): its
 // cache names a file of that name, still there, as the C and C++ compiler.
 bool configuredWith(const std::filesystem::path &build, const std::string &compiler);
+
+// Whether the cache in `build` was made in another folder: the build was moved,
+// and CMake refuses that cache until it configures fresh.
+bool cmakeCacheMoved(const std::filesystem::path &build);
 
 #if defined(_WIN32)
 // What runs args after Visual Studio's vcvars64.bat, from a batch file it

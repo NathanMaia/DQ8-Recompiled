@@ -1,0 +1,204 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your disc image (.iso) of the North American release, serial SLUS-21207.",
+      "help": "The game is built from this disc on your computer. Nothing from the game is downloaded.",
+      "formats": [
+        { "type": "file", "extensions": ["iso"] }
+      ],
+      "check": { "iso9660": "SLUS_212.07" }
+    }
+  ],
+  "start": {
+    "program": ["DQ8Recomp.AppImage", "dq8-launcher", "dq8-launcher.exe", "DQ8Recomp Launcher.app"],
+    "args": ["--play", "--disc={input:game}", "--workspace={data}"],
+    "env": { "DQ8_HD_MOVIES_DIR": "{data}/mods/movies" }
+  },
+  "prepare": {
+    "program": ["DQ8Recomp.AppImage", "dq8-launcher", "dq8-launcher.exe", "DQ8Recomp Launcher.app"],
+    "args": ["--prepare", "--disc={input:game}", "--workspace={data}"],
+    "done": ["{data}/DQ8Recomp-source/build/game/launcher-built.txt"]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [{ "path": "{data}/settings.ini" }]
+    }
+  ],
+  "saves": ["{data}/Extracted_Usa/mc0", "{data}/Extracted_Usa/mc1"],
+  "folders": {
+    "mods": [{ "path": "{data}/mods/movies" }],
+    "logs": [{ "path": "{data}" }]
+  },
+  "actions": [
+    { "id": "mods", "label": "Open Mods Folder", "open": "mods" }
+  ],
+  "exit_codes": {
+    "40": "The game is not built for this disc yet. Run Easy Setup again from the game's page."
+  },
+  "system": {
+    "minimum": { "os": "Windows, macOS or Linux", "storage": "About 8 GB of free space" }
+  },
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Fullscreen",
+      "help": "Fills the screen instead of a window.",
+      "choices": [
+        { "label": "Off", "set": { "window/fullscreen": "0" } },
+        { "label": "On", "set": { "window/fullscreen": "1" } }
+      ],
+      "defaults": { "window/fullscreen": "0" }
+    },
+    {
+      "id": "scale",
+      "label": "Internal resolution",
+      "help": "A multiple of the PS2's own resolution. Higher is slower.",
+      "choices": [
+        { "label": "1x (PS2)", "set": { "display/scale": "1" } },
+        { "label": "2x (experimental)", "set": { "display/scale": "2" } },
+        { "label": "3x (experimental)", "set": { "display/scale": "3" } },
+        { "label": "4x (experimental)", "set": { "display/scale": "4" } }
+      ],
+      "defaults": { "display/scale": "1" }
+    },
+    {
+      "id": "aspect",
+      "label": "Aspect ratio",
+      "help": "Auto follows the game's own Screen Size option.",
+      "choices": [
+        { "label": "Auto", "set": { "display/aspect": "auto" } },
+        { "label": "4:3", "set": { "display/aspect": "4:3" } },
+        { "label": "16:9", "set": { "display/aspect": "16:9" } },
+        { "label": "Native", "set": { "display/aspect": "native" } },
+        { "label": "Stretch", "set": { "display/aspect": "stretch" } }
+      ],
+      "defaults": { "display/aspect": "auto" }
+    },
+    {
+      "id": "filter",
+      "label": "Filter",
+      "help": "How the picture is smoothed when it is scaled.",
+      "choices": [
+        { "label": "Sharp", "set": { "display/filter": "sharp" } },
+        { "label": "Smooth", "set": { "display/filter": "smooth" } },
+        { "label": "Nearest", "set": { "display/filter": "nearest" } }
+      ],
+      "defaults": { "display/filter": "sharp" }
+    },
+    {
+      "id": "video_quality",
+      "label": "Video quality",
+      "help": "Enhances the game's videos. Higher levels are slower.",
+      "choices": [
+        { "label": "Off", "set": { "display/video_quality": "off" } },
+        { "label": "Low", "set": { "display/video_quality": "low" } },
+        { "label": "Medium", "set": { "display/video_quality": "medium" } },
+        { "label": "High", "set": { "display/video_quality": "high" } },
+        { "label": "Ultra", "set": { "display/video_quality": "ultra" } }
+      ],
+      "defaults": { "display/video_quality": "high" }
+    },
+    {
+      "id": "hd_movies",
+      "label": "HD movies",
+      "help": "Plays HD replacement videos from the movies mods folder, when there are any.",
+      "choices": [
+        { "label": "Off", "set": { "display/hd_movies": "0" } },
+        { "label": "On", "set": { "display/hd_movies": "1" } }
+      ],
+      "defaults": { "display/hd_movies": "1" }
+    },
+    {
+      "id": "volume",
+      "label": "Volume",
+      "help": "Sound volume, in percent.",
+      "slider": { "key": "sound/volume", "min": 0, "max": 100, "step": 5, "format": "%d" },
+      "defaults": { "sound/volume": "100" }
+    },
+    {
+      "id": "show_fps",
+      "label": "Show FPS",
+      "help": "Shows the frame rate on screen.",
+      "choices": [
+        { "label": "Off", "set": { "interface/show_fps": "0" } },
+        { "label": "On", "set": { "interface/show_fps": "1" } }
+      ],
+      "defaults": { "interface/show_fps": "0" }
+    },
+    {
+      "id": "smooth_2d",
+      "label": "Smooth text and portraits",
+      "help": "Smooths 2D text and portraits, which the PS2 draws point-sampled.",
+      "advanced": true,
+      "choices": [
+        { "label": "Off", "set": { "display/smooth_2d": "off" } },
+        { "label": "Bicubic", "set": { "display/smooth_2d": "bicubic" } },
+        { "label": "Sharp", "set": { "display/smooth_2d": "sharp" } },
+        { "label": "MMPX", "set": { "display/smooth_2d": "mmpx" } },
+        { "label": "ScaleFX", "set": { "display/smooth_2d": "scalefx" } }
+      ],
+      "defaults": { "display/smooth_2d": "sharp" }
+    },
+    {
+      "id": "present",
+      "label": "Frame sync",
+      "help": "VSync avoids tearing. Immediate has the least lag but can tear.",
+      "advanced": true,
+      "choices": [
+        { "label": "VSync", "set": { "display/present": "vsync" } },
+        { "label": "Mailbox", "set": { "display/present": "mailbox" } },
+        { "label": "Immediate", "set": { "display/present": "immediate" } }
+      ],
+      "defaults": { "display/present": "vsync" }
+    },
+    {
+      "id": "integer_scale",
+      "label": "Integer scale",
+      "help": "Scales only in whole multiples, so the scanlines stay even.",
+      "advanced": true,
+      "choices": [
+        { "label": "Off", "set": { "display/integer_scale": "0" } },
+        { "label": "On", "set": { "display/integer_scale": "1" } }
+      ],
+      "defaults": { "display/integer_scale": "0" }
+    },
+    {
+      "id": "remove_line_blend",
+      "label": "Line blend",
+      "help": "The PS2's deflicker blend between lines. Keep it for the original look.",
+      "advanced": true,
+      "choices": [
+        { "label": "Keep", "set": { "display/remove_line_blend": "0" } },
+        { "label": "Remove", "set": { "display/remove_line_blend": "1" } }
+      ],
+      "defaults": { "display/remove_line_blend": "1" }
+    },
+    {
+      "id": "area_downscale",
+      "label": "Supersampling",
+      "help": "Averages source pixels when the picture shrinks, instead of point sampling.",
+      "advanced": true,
+      "choices": [
+        { "label": "Off", "set": { "display/area_downscale": "0" } },
+        { "label": "On", "set": { "display/area_downscale": "1" } }
+      ],
+      "defaults": { "display/area_downscale": "1" }
+    },
+    {
+      "id": "mute_in_background",
+      "label": "Mute in the background",
+      "help": "Silences the game while its window is not in front.",
+      "advanced": true,
+      "choices": [
+        { "label": "Off", "set": { "sound/mute_in_background": "0" } },
+        { "label": "On", "set": { "sound/mute_in_background": "1" } }
+      ],
+      "defaults": { "sound/mute_in_background": "0" }
+    }
+  ]
+}
