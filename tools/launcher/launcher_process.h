@@ -1,5 +1,6 @@
 // Runs a command line as a child process, through SDL's process API so it
 // works the same on every platform, and hands its output over line by line.
+// On Windows a child runs in the background: no console window opens for it.
 #pragma once
 
 #include <SDL3/SDL.h>

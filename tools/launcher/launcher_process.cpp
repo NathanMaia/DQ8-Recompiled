@@ -2,6 +2,16 @@
 
 #include "launcher_iso.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <filesystem>
 #include <system_error>
 
@@ -80,6 +90,52 @@ std::string resolve(const std::string &command, const std::vector<std::string> &
     return command;
 }
 
+// A started child: SDL's process, and on Windows a handle to it. SDL reports an
+// exit code of 0 for a child in the background, so waitChild reads the real one
+// from the handle.
+struct Child {
+    SDL_Process *process = nullptr;
+#if defined(_WIN32)
+    HANDLE handle = nullptr;
+#endif
+};
+
+// The one place a child is created, spawn's and stop's taskkill alike. On
+// Windows it runs in the background, so no console window opens for it.
+SDL_Process *createProcess(SDL_PropertiesID props) {
+#if defined(_WIN32)
+    SDL_SetBooleanProperty(props, SDL_PROP_PROCESS_CREATE_BACKGROUND_BOOLEAN, true);
+#endif
+    return SDL_CreateProcessWithProperties(props);
+}
+
+// Whether the child has exited, and then its code in `code`; with `block`, waits
+// until it has.
+bool waitChild(Child &child, bool block, int &code) {
+    int sdlCode = -1;
+    if (!SDL_WaitProcess(child.process, block, &sdlCode))
+        return false;
+#if defined(_WIN32)
+    DWORD exitCode = 0;
+    code = GetExitCodeProcess(child.handle, &exitCode) ? static_cast<int>(exitCode) : -1;
+#else
+    code = sdlCode;
+#endif
+    return true;
+}
+
+// Closes what spawn opened for the child. The child itself is not stopped.
+void closeChild(Child &child) {
+#if defined(_WIN32)
+    if (child.handle)
+        CloseHandle(child.handle);
+    child.handle = nullptr;
+#endif
+    if (child.process)
+        SDL_DestroyProcess(child.process);
+    child.process = nullptr;
+}
+
 // A plain kill leaves what the child started running: ninja forwards SIGTERM
 // to its compilers, and Windows needs taskkill /T for the tree.
 void stop(SDL_Process *process, bool force) {
@@ -89,10 +145,13 @@ void stop(SDL_Process *process, bool force) {
     if (pid > 0) {
         const std::string id = std::to_string(pid);
         const char *args[] = {"taskkill", "/T", "/F", "/PID", id.c_str(), nullptr};
-        if (SDL_Process *killer = SDL_CreateProcess(args, false)) {
+        const SDL_PropertiesID props = SDL_CreateProperties();
+        SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, args);
+        if (SDL_Process *killer = createProcess(props)) {
             SDL_WaitProcess(killer, true, nullptr);
             SDL_DestroyProcess(killer);
         }
+        SDL_DestroyProperties(props);
     }
     SDL_KillProcess(process, true);
 #else
@@ -102,11 +161,12 @@ void stop(SDL_Process *process, bool force) {
 
 // Starts args[0] with stdout and stderr going to `output`, or to a pipe the
 // caller reads when there is none.
-SDL_Process *spawn(const std::vector<std::string> &args, const ChildEnvironment &environment, SDL_IOStream *output,
-                   std::string &error) {
+Child spawn(const std::vector<std::string> &args, const ChildEnvironment &environment, SDL_IOStream *output,
+            std::string &error) {
+    Child child;
     if (args.empty()) {
         error = "Nothing to run.";
-        return nullptr;
+        return child;
     }
     std::vector<std::string> resolved = args;
     resolved[0] = resolve(args[0], environment.extraPath);
@@ -131,14 +191,27 @@ SDL_Process *spawn(const std::vector<std::string> &args, const ChildEnvironment 
     if (output)
         SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_STDOUT_POINTER, output);
     SDL_SetBooleanProperty(props, SDL_PROP_PROCESS_CREATE_STDERR_TO_STDOUT_BOOLEAN, true);
-    SDL_Process *process = SDL_CreateProcessWithProperties(props);
+    child.process = createProcess(props);
     SDL_DestroyProperties(props);
     // The child has its own copy by now.
     if (env)
         SDL_DestroyEnvironment(env);
-    if (!process)
+    if (!child.process) {
         error = "Could not start " + args[0] + ": " + SDL_GetError();
-    return process;
+        return child;
+    }
+#if defined(_WIN32)
+    const Sint64 pid = SDL_GetNumberProperty(SDL_GetProcessProperties(child.process), SDL_PROP_PROCESS_PID_NUMBER, 0);
+    if (pid > 0)
+        child.handle = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (!child.handle) {
+        // Without the handle its exit code cannot be read, so the child's tree is stopped rather than left unwatched.
+        error = "Could not follow " + args[0] + " to its exit (error " + std::to_string(GetLastError()) + ")";
+        stop(child.process, true);
+        closeChild(child);
+    }
+#endif
+    return child;
 }
 
 // Hands each complete line in `pending` to onLine and keeps the unfinished rest.
@@ -163,11 +236,11 @@ std::string joinedPath(const std::vector<std::string> &extra) {
 int runProcess(const std::vector<std::string> &args, const ChildEnvironment &environment,
                const std::function<void(const std::string &)> &onLine, const std::atomic<bool> &cancel,
                std::string &error) {
-    SDL_Process *process = spawn(args, environment, nullptr, error);
-    if (!process)
+    Child child = spawn(args, environment, nullptr, error);
+    if (!child.process)
         return -1;
 
-    SDL_IOStream *output = SDL_GetProcessOutput(process);
+    SDL_IOStream *output = SDL_GetProcessOutput(child.process);
     std::string pending;
     char buffer[4096];
     bool killed = false, exited = false;
@@ -175,11 +248,11 @@ int runProcess(const std::vector<std::string> &args, const ChildEnvironment &env
     int code = -1;
     while (output) {
         if (cancel.load() && !killed) {
-            stop(process, false);
+            stop(child.process, false);
             killed = true;
             forceAt = SDL_GetTicks() + 5000u;
         } else if (forceAt != 0u && SDL_GetTicks() >= forceAt) {
-            stop(process, true);
+            stop(child.process, true);
             forceAt = 0u;
         }
         const size_t read = SDL_ReadIO(output, buffer, sizeof(buffer));
@@ -191,7 +264,7 @@ int runProcess(const std::vector<std::string> &args, const ChildEnvironment &env
             // hold the pipe open, so stop waiting for EOF.
             if (exited)
                 break;
-            exited = SDL_WaitProcess(process, false, &code);
+            exited = waitChild(child, false, code);
             if (!exited)
                 SDL_Delay(5);
             continue;
@@ -202,8 +275,8 @@ int runProcess(const std::vector<std::string> &args, const ChildEnvironment &env
     if (!pending.empty() && onLine)
         onLine(pending);
     if (!exited)
-        SDL_WaitProcess(process, true, &code);
-    SDL_DestroyProcess(process);
+        waitChild(child, true, code);
+    closeChild(child);
     if (killed) {
         error = "Cancelled.";
         return -1;
@@ -223,10 +296,10 @@ int runProcessToFile(const std::vector<std::string> &args, const ChildEnvironmen
         error = "Could not write " + logPath + ": " + SDL_GetError();
         return -1;
     }
-    SDL_Process *process = spawn(args, environment, file, error);
+    Child child = spawn(args, environment, file, error);
     // The child holds its own handle to the file.
     SDL_CloseIO(file);
-    if (!process)
+    if (!child.process)
         return -1;
 
     std::string pending;
@@ -236,12 +309,12 @@ int runProcessToFile(const std::vector<std::string> &args, const ChildEnvironmen
     for (bool exited = false; !exited;) {
         if (stop.load()) {
             // Neither kills nor waits for the child.
-            SDL_DestroyProcess(process);
+            closeChild(child);
             error = "Stopped watching.";
             return -1;
         }
         // Read after the check, so that the last pass sees all the child wrote.
-        exited = SDL_WaitProcess(process, false, &code);
+        exited = waitChild(child, false, code);
         // Windows keeps the file locked while the child writes it: there the
         // lines arrive once it exits.
         if (SDL_IOStream *reader = SDL_IOFromFile(logPath.c_str(), "rb")) {
@@ -259,7 +332,7 @@ int runProcessToFile(const std::vector<std::string> &args, const ChildEnvironmen
     }
     if (!pending.empty() && onLine)
         onLine(pending);
-    SDL_DestroyProcess(process);
+    closeChild(child);
     return code;
 }
 
@@ -274,10 +347,10 @@ int runProcessLogged(const std::vector<std::string> &args, const ChildEnvironmen
         error = "Could not write " + logPath + ": " + SDL_GetError();
         return -1;
     }
-    SDL_Process *process = spawn(args, environment, file, error);
+    Child child = spawn(args, environment, file, error);
     // The child holds its own handle to the file.
     SDL_CloseIO(file);
-    if (!process)
+    if (!child.process)
         return -1;
 
     bool killed = false, exited = false;
@@ -285,18 +358,18 @@ int runProcessLogged(const std::vector<std::string> &args, const ChildEnvironmen
     int code = -1;
     while (!exited) {
         if (cancel.load() && !killed) {
-            stop(process, false);
+            stop(child.process, false);
             killed = true;
             forceAt = SDL_GetTicks() + 5000u;
         } else if (forceAt != 0u && SDL_GetTicks() >= forceAt) {
-            stop(process, true);
+            stop(child.process, true);
             forceAt = 0u;
         }
-        exited = SDL_WaitProcess(process, false, &code);
+        exited = waitChild(child, false, code);
         if (!exited)
             SDL_Delay(100);
     }
-    SDL_DestroyProcess(process);
+    closeChild(child);
     if (killed)
         error = "Cancelled.";
     return code;

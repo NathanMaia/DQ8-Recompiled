@@ -11,6 +11,19 @@
 #include "launcher_tools.h"
 #include "ui/ui_settings.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+// windef.h makes far and near empty macros, and the tests name a path far.
+#undef far
+#undef near
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -138,6 +151,8 @@ void isoReader() {
     require(lastDone == lastTotal && lastTotal == cnf.size() + bin.size(), "extraction reports every byte");
     std::ifstream copied(out / "BIN" / "TEST.BIN", std::ios::binary);
     std::string back((std::istreambuf_iterator<char>(copied)), std::istreambuf_iterator<char>());
+    // Closed before the folder is removed at the end: Windows does not delete an open file.
+    copied.close();
     require(back == bin, "an extracted file matches byte for byte");
 
     const DiscInfo noHashes = inspectDisc(folder / "no-repo", path);
@@ -823,6 +838,236 @@ void windowsTools() {
 #endif
 }
 
+#if defined(_WIN32)
+// What the probe is for: this program run with --console-probe, printing how
+// many processes share its console and whether the console's window shows.
+int consoleProbe() {
+    DWORD owners[64] = {};
+    const DWORD total = GetConsoleProcessList(owners, 64);
+    const HWND window = GetConsoleWindow();
+    std::printf("console processes %lu\n", static_cast<unsigned long>(total));
+    std::printf("console window visible %d\n", (window && IsWindowVisible(window)) ? 1 : 0);
+    return 7;
+}
+
+// A child runs in the background, with no console window, yet its exit code
+// and its output still come back.
+void backgroundChild() {
+    std::vector<std::string> lines;
+    std::string error;
+    const std::atomic<bool> never{false};
+    const int code = runProcess({"cmd", "/d", "/c", "echo one& exit /b 3"}, ChildEnvironment{},
+                                [&](const std::string &line) { lines.push_back(line); }, never, error);
+    require(code == 3, "the exit code comes back from a background child: " + error);
+    require(lines.size() == 1u && lines[0] == "one", "and its line comes back through the pipe");
+}
+
+// A background child gets a console of its own, which nothing else shares, and
+// that console's window does not show.
+void backgroundConsole(const std::string &self) {
+    std::vector<std::string> lines;
+    std::string error;
+    const std::atomic<bool> never{false};
+    const int code = runProcess({self, "--console-probe"}, ChildEnvironment{},
+                                [&](const std::string &line) { lines.push_back(line); }, never, error);
+    require(code == 7, "the probe exits 7: " + error);
+    require(lines.size() == 2u && lines[0] == "console processes 1" && lines[1] == "console window visible 0",
+            "the probe's console is its own, with no window showing");
+}
+
+// A folder for one test, named with this run's process id: a folder left behind
+// by an earlier run of the suite is never reused.
+std::filesystem::path runFolder(const std::string &name) {
+    return std::filesystem::temp_directory_path() / (name + "-" + std::to_string(GetCurrentProcessId()));
+}
+
+// The stand-in for taskkill (see taskkillIsBackground): this program run as
+// taskkill.exe records its arguments and its console beside itself, and exits.
+int taskkillProbe(int argc, char **argv) {
+    std::vector<wchar_t> module(32768u);
+    GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
+    const std::filesystem::path record = std::filesystem::path(module.data()).parent_path() / "taskkill-console.txt";
+    DWORD owners[64] = {};
+    const DWORD total = GetConsoleProcessList(owners, 64);
+    const HWND window = GetConsoleWindow();
+    std::ofstream out(record, std::ios::binary | std::ios::trunc);
+    out << "arguments";
+    for (int i = 1; i < argc; ++i)
+        out << ' ' << argv[i];
+    out << "\nconsole processes " << static_cast<unsigned long>(total) << "\nconsole window visible "
+        << ((window && IsWindowVisible(window)) ? 1 : 0) << "\n";
+    return 0;
+}
+
+// The scenario (see taskkillIsBackground): this program run with --stop-scenario
+// FILE cancels a sleep probe, so that stop() starts taskkill from this program's folder.
+int stopScenario(const std::string &self, const std::string &file) {
+    std::string error;
+    const std::atomic<bool> cancel{true};
+    const int code = runProcess({self, "--sleep-probe", file}, ChildEnvironment{}, {}, cancel, error);
+    return code == -1 && error == "Cancelled." ? 0 : 1;
+}
+
+// stop() ends a child's tree with taskkill, and that taskkill must open no console
+// window either. Windows looks for taskkill first in the folder of the program that
+// starts it, so the suite runs a copy of itself from a folder that also holds a copy
+// named taskkill.exe: that copy stands in for taskkill, and records its console.
+// (The working directory is no place to look: NoDefaultCurrentDirectoryInExePath
+// is set on some machines, and then Windows does not search it.)
+void taskkillIsBackground(const std::string &self) {
+    const std::filesystem::path folder = runFolder("dq8-launcher-taskkill");
+    const std::filesystem::path record = folder / "taskkill-console.txt";
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    std::filesystem::create_directories(folder, ec);
+    const std::filesystem::path exe = std::filesystem::absolute(utf8Path(self), ec);
+    std::filesystem::copy_file(exe, folder / "scenario.exe", ec);
+    require(!ec, "a copy of the suite is made: " + ec.message());
+    std::filesystem::copy_file(exe, folder / "taskkill.exe", ec);
+    require(!ec, "a stand-in taskkill is made: " + ec.message());
+    std::string error;
+    const std::atomic<bool> never{false};
+    const int code = runProcess({pathUtf8(folder / "scenario.exe"), "--stop-scenario", pathUtf8(folder / "pid.txt")},
+                                ChildEnvironment{}, {}, never, error);
+    std::ifstream file(record, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    file.close();
+    std::filesystem::remove_all(folder, ec);
+    require(code == 0, "the scenario cancels its child: " + error);
+    require(text.rfind("arguments /T /F /PID ", 0) == 0, "stop() ran taskkill, which recorded: " + text);
+    require(text.find("\nconsole processes 1\n") != std::string::npos &&
+                text.find("\nconsole window visible 0\n") != std::string::npos,
+            "the taskkill that stop() starts has a console of its own, with no window showing: " + text);
+}
+
+// What the cancellation test runs two levels down: this program run with
+// --sleep-probe FILE writes its process id to FILE, then waits to be stopped.
+int sleepProbe(const std::string &file) {
+    const std::filesystem::path path = utf8Path(file);
+    std::filesystem::path partial = path;
+    partial += ".tmp";
+    std::ofstream(partial, std::ios::trunc) << GetCurrentProcessId();
+    // Renamed once whole, so that a reader never sees part of the number. Another process may hold the new
+    // file open for a moment (a virus scanner, say), which fails the rename, so it is tried again for a while.
+    std::error_code ec;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        std::filesystem::rename(partial, path, ec);
+        if (!ec)
+            break;
+        Sleep(50);
+    }
+    Sleep(60000);
+    return 0;
+}
+
+// The middle of that tree: this program run with --tree-probe FILE starts a
+// sleep probe, and waits for it.
+int treeProbe(const std::string &self, const std::string &file) {
+    std::string error;
+    const std::atomic<bool> never{false};
+    return runProcess({self, "--sleep-probe", file}, ChildEnvironment{}, {}, never, error);
+}
+
+// Every run gives back the handles it took from Windows, however it ends: it
+// finishes, it is cancelled, or its watcher leaves it. Once the first rounds have
+// settled, forty rounds of all six kinds of run leave the count where it was. The
+// allowance of 4 covers a handle a rare first use may still take; a handle kept
+// per run would add far more.
+void handlesReturned() {
+    const auto handles = [] {
+        DWORD count = 0;
+        require(GetProcessHandleCount(GetCurrentProcess(), &count) != 0, "the handle count can be read");
+        return static_cast<long long>(count);
+    };
+    const std::filesystem::path folder = runFolder("dq8-launcher-handles");
+    const std::filesystem::path fileLog = folder / "to-file.log", loggedLog = folder / "logged.log";
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    const std::vector<std::string> finished = {"cmd", "/d", "/c", "echo one"};
+    const std::vector<std::string> slow = {"cmd", "/d", "/c", "ping -n 30 127.0.0.1 >nul"};
+    const std::atomic<bool> never{false}, cancelled{true}, stopped{true};
+    const auto oneRound = [&] {
+        std::string error;
+        require(runProcess(finished, ChildEnvironment{}, {}, never, error) == 0, "a run finishes: " + error);
+        require(runProcess(slow, ChildEnvironment{}, {}, cancelled, error) == -1 && error == "Cancelled.",
+                "a run is cancelled: " + error);
+        require(runProcessToFile(finished, ChildEnvironment{}, fileLog, {}, never, error) == 0,
+                "a run to a file finishes: " + error);
+        // The watcher leaves the child to finish on its own; it is a short one.
+        require(runProcessToFile(finished, ChildEnvironment{}, fileLog, {}, stopped, error) == -1,
+                "a run to a file is left by its watcher: " + error);
+        require(runProcessLogged(finished, ChildEnvironment{}, loggedLog, never, error) == 0,
+                "a logged run finishes: " + error);
+        static_cast<void>(runProcessLogged(slow, ChildEnvironment{}, loggedLog, cancelled, error));
+        require(error == "Cancelled.", "a logged run is cancelled: " + error);
+    };
+    for (int i = 0; i < 3; ++i)
+        oneRound();
+    const long long before = handles();
+    for (int i = 0; i < 40; ++i)
+        oneRound();
+    const long long grown = handles() - before;
+    std::filesystem::remove_all(folder, ec);
+    require(grown <= 4, "the handles of 240 runs come back, but the count grew by " + std::to_string(grown));
+}
+
+// Cancelling stops the whole tree a command started, not only its first
+// process: the sleep probe, two levels down, must be gone when the run returns.
+void cancelStopsTree(const std::string &self) {
+    const std::filesystem::path folder = runFolder("dq8-launcher-tree");
+    const std::filesystem::path pidFile = folder / "pid.txt";
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    std::filesystem::create_directories(folder, ec);
+
+    // Once the probe is up, the test takes a handle to it and cancels, so the
+    // tree is running when it is stopped and the probe can be watched to its end.
+    std::atomic<bool> cancel{false};
+    HANDLE probe = nullptr;
+    DWORD probeId = 0;
+    std::thread waiter([&] {
+        std::error_code found;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        // Tried again until the probe is taken: the id may be read before the probe is open to it.
+        while (!probe && std::chrono::steady_clock::now() < deadline) {
+            if (std::filesystem::exists(pidFile, found)) {
+                std::ifstream(pidFile) >> probeId;
+                probe = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, probeId);
+            }
+            if (!probe)
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        cancel = true;
+    });
+    std::string error;
+    const int code = runProcess({self, "--tree-probe", pathUtf8(pidFile)}, ChildEnvironment{}, {}, cancel, error);
+    waiter.join();
+    // The probe is stopped and the folder removed before any check, so that a failed check leaves neither behind.
+    const bool watched = probe != nullptr;
+    bool ended = false;
+    if (probe) {
+        // The handle, taken while the probe ran, signals once the probe has ended.
+        ended = WaitForSingleObject(probe, 5000) == WAIT_OBJECT_0;
+        if (!ended)
+            TerminateProcess(probe, 1);
+        CloseHandle(probe);
+    } else if (probeId != 0) {
+        // Not watched, but it may have started: it is stopped by its id if it still runs.
+        if (HANDLE stray = OpenProcess(PROCESS_TERMINATE, FALSE, probeId)) {
+            TerminateProcess(stray, 1);
+            CloseHandle(stray);
+        }
+    }
+    // Read before the folder goes, to tell a probe that never started from one that could not be opened.
+    const std::string state = std::string("pid.txt ") + (std::filesystem::exists(pidFile, ec) ? "found" : "missing") +
+                              ", probe id " + std::to_string(probeId) + ", code " + std::to_string(code) + " " + error;
+    std::filesystem::remove_all(folder, ec);
+    require(code == -1 && error == "Cancelled.", "the cancelled tree says so: " + error);
+    require(watched, "the sleep probe under the tree could be watched: " + state);
+    require(ended, "no process of the tree survives the cancel");
+}
+#endif
+
 void childProcess() {
 #if !defined(_WIN32)
     std::vector<std::string> lines;
@@ -979,6 +1224,24 @@ void settingsPathChoice() {
             "a data folder without a trailing separator gets a /");
 }
 
+#if defined(_WIN32)
+// Removes a folder, trying again for up to 5 s: a process that vcvars64.bat starts can keep
+// the batch's redirected log open for a moment after the batch has ended. Whether it is gone.
+bool removeFolderSoon(const std::filesystem::path &folder) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (;;) {
+        std::error_code ec;
+        std::filesystem::remove_all(folder, ec);
+        const bool present = std::filesystem::exists(folder, ec);
+        if (!ec && !present)
+            return true;
+        if (std::chrono::steady_clock::now() >= deadline)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
+#endif
+
 // The build's commands run from a batch file that sets up Visual Studio first,
 // and a path under a user folder that is not ASCII reaches CMake whole.
 void compilerEnvironment() {
@@ -989,8 +1252,11 @@ void compilerEnvironment() {
     std::filesystem::create_directories(folder, ec);
     ChildEnvironment environment;
     environment.set = {{"WindowsSdkDir", "C:\\dq8-stale-sdk\\"}, {"WindowsSDKVersion", "0.0.0.0\\"}};
+    // touch, not make_directory: CMake 3.28, the one this machine's PATH finds, makes a folder named "C:" in the
+    // working directory when make_directory gets a path that starts with a drive letter, and the cleanup below
+    // then leaves the folder behind.
     const std::vector<std::string> command =
-        withCompilerEnvironment({"cmake", "-E", "make_directory", pathUtf8(folder / "made")}, folder, environment);
+        withCompilerEnvironment({"cmake", "-E", "touch", pathUtf8(folder / "made.txt")}, folder, environment);
     std::vector<std::string> lines;
     std::string error;
     const std::atomic<bool> never{false};
@@ -998,8 +1264,8 @@ void compilerEnvironment() {
                 0,
             "CMake runs after vcvars64.bat: " + error);
     require(lines.empty(), "vcvars64.bat stays silent on success");
-    require(std::filesystem::is_directory(folder / "made", ec), "and gets the path it was given");
-    std::filesystem::remove_all(folder, ec);
+    require(std::filesystem::is_regular_file(folder / "made.txt", ec), "and gets the path it was given");
+    require(removeFolderSoon(folder), "the folder is removed once the batch lets go of its log");
 #endif
 }
 // What the command line asks for: both forms of a value, what --play takes,
@@ -1216,6 +1482,18 @@ void manifestDefaults(const std::filesystem::path &repoRoot) {
 } // namespace
 
 int main(int argc, char **argv) try {
+#if defined(_WIN32)
+    if (argc > 0 && std::filesystem::path(argv[0]).stem() == "taskkill")
+        return taskkillProbe(argc, argv);
+    if (argc > 1 && std::strcmp(argv[1], "--console-probe") == 0)
+        return consoleProbe();
+    if (argc > 2 && std::strcmp(argv[1], "--tree-probe") == 0)
+        return treeProbe(argv[0], argv[2]);
+    if (argc > 2 && std::strcmp(argv[1], "--sleep-probe") == 0)
+        return sleepProbe(argv[2]);
+    if (argc > 2 && std::strcmp(argv[1], "--stop-scenario") == 0)
+        return stopScenario(argv[0], argv[2]);
+#endif
     sha256Vectors();
     isoReader();
     bootLines();
@@ -1245,6 +1523,13 @@ int main(int argc, char **argv) try {
     childProcessToFile();
     loggedProcess();
     childEnvironment();
+#if defined(_WIN32)
+    backgroundChild();
+    backgroundConsole(argv[0]);
+    taskkillIsBackground(argv[0]);
+    handlesReturned();
+    cancelStopsTree(argv[0]);
+#endif
     settingsPathChoice();
     settingsUnderUnicodeFolder();
     compilerEnvironment();
