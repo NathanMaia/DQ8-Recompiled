@@ -10,6 +10,8 @@
 namespace dq8::ui {
 
 enum class Corner : uint8_t { TopLeft, TopRight, BottomLeft, BottomRight };
+// The art of the game's button prompts. Auto follows the controller in use.
+enum class ButtonIcons : uint8_t { Auto, PlayStation, Xbox, Nintendo };
 
 struct Settings {
     // Window
@@ -45,6 +47,7 @@ struct Settings {
     bool pauseInBackground = false;
     bool hideIdleCursor = true;
     bool debugHotkeys = false;
+    ButtonIcons buttonIcons = ButtonIcons::Auto;
 
     // Game
     float fastForwardSpeed = 2.0f; // 0 runs unpaced

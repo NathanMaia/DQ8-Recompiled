@@ -370,6 +370,13 @@ void Overlay::drawInterfacePage() {
         settingRow("Back + Start opens the menu", "The Guide button (Xbox, PS, Home) always does.");
         if (toggle("backstart", &m_settings.backStartOpensMenu))
             markDirty();
+        settingRow("Button icons", "Auto follows the controller in use.");
+        static constexpr const char *kButtonIconNames[] = {"Auto", "PlayStation", "Xbox", "Nintendo"};
+        int buttonIcons = static_cast<int>(m_settings.buttonIcons);
+        if (segmented("buttonicons", &buttonIcons, kButtonIconNames, 4)) {
+            m_settings.buttonIcons = static_cast<ButtonIcons>(buttonIcons);
+            markDirty();
+        }
         endSettings();
     }
 
@@ -446,7 +453,7 @@ void Overlay::drawInterfacePage() {
 }
 
 void Overlay::drawControlsPage() {
-    const auto controllers = m_backend.padInput().controllers();
+    const auto &controllers = m_controllers;
     sectionHeader("Devices");
     if (beginSettings("devices")) {
         gfx::PadConfig config = m_settings.pad;

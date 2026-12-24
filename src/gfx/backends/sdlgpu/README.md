@@ -33,3 +33,17 @@ changes; `gs_draw.frag` applies the last pass. Partial texture updates compare
 
 `video_enhance` deblocks and upscales (FSR1 EASU + RCAS) frames that
 `GsVideoDetector` recognises as video.
+
+## Button icons
+
+`requestButtonIcons` swaps the art of the controller button atlas: the PS2 face
+and shoulder cells of its 256x256 texture are overwritten with Xbox- or
+Nintendo-style buttons from `gs_button_icons.cpp`, and `Original` restores the
+game's own cells. The next presentation applies the request and resets the
+texture cache, so the atlas is rebuilt with the new cells. The menu sends it
+from the Interface page's button icons setting. Auto follows the controller in
+use: the last one that pressed a button or moved past its dead zone, or else the
+first one playing the game. PlayStation and GameCube keep the original art,
+Switch gets Nintendo's, and every other type gets Xbox's. Auto with no
+controller playing the game (none connected, or the chosen one unplugged) keeps
+the original art.

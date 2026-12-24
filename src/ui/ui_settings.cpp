@@ -43,6 +43,9 @@ constexpr Named<ControllerSelection> kSelections[] = {
 constexpr Named<Corner> kCorners[] = {
     {Corner::TopLeft, "top-left"}, {Corner::TopRight, "top-right"},
     {Corner::BottomLeft, "bottom-left"}, {Corner::BottomRight, "bottom-right"}};
+constexpr Named<ButtonIcons> kButtonIcons[] = {
+    {ButtonIcons::Auto, "auto"}, {ButtonIcons::PlayStation, "playstation"},
+    {ButtonIcons::Xbox, "xbox"}, {ButtonIcons::Nintendo, "nintendo"}};
 
 template <typename T, size_t N>
 const char *nameOf(const Named<T> (&table)[N], T value) {
@@ -172,6 +175,7 @@ void apply(Settings &s, const std::string &section, const std::string &key, cons
         else if (key == "pause_in_background") parseBool(value, s.pauseInBackground);
         else if (key == "hide_idle_cursor") parseBool(value, s.hideIdleCursor);
         else if (key == "debug_hotkeys") parseBool(value, s.debugHotkeys);
+        else if (key == "button_icons") parseNamed(kButtonIcons, value, s.buttonIcons);
     } else if (section == "game") {
         if (key == "fast_forward_speed") parseNumber(value, s.fastForwardSpeed, 0.0f, 16.0f);
     }
@@ -220,7 +224,8 @@ std::string serializeSettings(const Settings &s) {
         << "\npause_in_menu = " << flag(s.pauseInMenu)
         << "\npause_in_background = " << flag(s.pauseInBackground)
         << "\nhide_idle_cursor = " << flag(s.hideIdleCursor)
-        << "\ndebug_hotkeys = " << flag(s.debugHotkeys) << '\n'
+        << "\ndebug_hotkeys = " << flag(s.debugHotkeys)
+        << "\nbutton_icons = " << nameOf(kButtonIcons, s.buttonIcons) << '\n'
         << "\n[game]\nfast_forward_speed = " << s.fastForwardSpeed << '\n';
     return out.str();
 }

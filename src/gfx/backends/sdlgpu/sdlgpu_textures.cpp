@@ -326,6 +326,7 @@ GsTextureCache::GsTextureCache(SdlGpuDevice &device, GsVram &vram, GsTargetCache
 
 GsTextureCache::~GsTextureCache() {
     reset();
+    releaseButtonIconBuffer();
 }
 
 void GsTextureCache::reset() {
@@ -334,6 +335,7 @@ void GsTextureCache::reset() {
     m_pendingUploadBytes.clear();
     m_pendingIndex8.clear();
     m_pendingIndex8SourcePages.reset();
+    m_pendingIcons.clear();
     for (auto &vec : m_texelPageEntries)
         vec.clear();
     for (auto &vec : m_clutPageEntries)
@@ -612,6 +614,7 @@ SDL_GPUTexture *GsTextureCache::acquire(const GSDrawState &state, std::string &e
         if (outDeferredDirty)
             *outDeferredDirty = found->second.dirty;
         m_lastSerial = found->second.serial;
+        applyButtonIcons(key, found->second);
         return found->second.texture;
     }
 
@@ -632,6 +635,7 @@ SDL_GPUTexture *GsTextureCache::acquire(const GSDrawState &state, std::string &e
     if (entry.serial == 0u)
         entry.serial = ++m_serialClock;
     m_lastSerial = entry.serial;
+    applyButtonIcons(key, entry);
     SDL_GPUTexture *texture = entry.texture;
     auto [inserted, ok] = m_entries.emplace(key, std::move(entry));
     if (ok) {
@@ -980,11 +984,91 @@ bool GsTextureCache::hasPendingCpuFor(SDL_GPUTexture *texture) const {
     for (const PendingUpload &item : m_pendingUploads)
         if (item.texture == texture)
             return true;
+    return hasPendingIconFor(texture);
+}
+
+bool GsTextureCache::hasPendingIconFor(SDL_GPUTexture *texture) const {
+    for (const PendingIcon &item : m_pendingIcons)
+        if (item.texture == texture)
+            return true;
     return false;
 }
 
+void GsTextureCache::setButtonIcons(GsButtonIcons style) {
+    if (style == m_buttonIcons)
+        return;
+    m_pendingIcons.clear();
+    releaseButtonIconBuffer();
+    m_buttonIcons = style;
+    if (style == GsButtonIcons::Original || !m_device.valid())
+        return;
+
+    // Each cell starts on a 256-byte boundary, as the texel uploads do.
+    const std::vector<GsButtonIcon> icons = gsButtonIcons(style);
+    size_t total = 0u;
+    for (const GsButtonIcon &icon : icons) {
+        const size_t offset = (total + 255u) & ~size_t(255u);
+        m_iconRegions.push_back({icon.x, icon.y, icon.width, icon.height, static_cast<uint32_t>(offset)});
+        total = offset + icon.rgba.size();
+    }
+
+    SDL_GPUDevice *device = m_device.handle();
+    SDL_GPUTransferBufferCreateInfo info{};
+    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    info.size = static_cast<uint32_t>(total);
+    m_iconBuffer = SDL_CreateGPUTransferBuffer(device, &info);
+    if (!m_iconBuffer) {
+        std::fprintf(stderr, "[gfx] button icons unavailable: SDL_CreateGPUTransferBuffer: %s\n",
+                     SDL_GetError());
+        m_iconRegions.clear();
+        return;
+    }
+    void *mapped = SDL_MapGPUTransferBuffer(device, m_iconBuffer, false);
+    if (!mapped) {
+        std::fprintf(stderr, "[gfx] button icons unavailable: SDL_MapGPUTransferBuffer: %s\n",
+                     SDL_GetError());
+        releaseButtonIconBuffer();
+        return;
+    }
+    for (size_t i = 0u; i < icons.size(); ++i)
+        std::memcpy(static_cast<uint8_t *>(mapped) + m_iconRegions[i].offset, icons[i].rgba.data(),
+                    icons[i].rgba.size());
+    SDL_UnmapGPUTransferBuffer(device, m_iconBuffer);
+}
+
+void GsTextureCache::releaseButtonIconBuffer() {
+    if (m_iconBuffer && m_device.valid())
+        SDL_ReleaseGPUTransferBuffer(m_device.handle(), m_iconBuffer);
+    m_iconBuffer = nullptr;
+    m_iconRegions.clear();
+}
+
+void GsTextureCache::applyButtonIcons(const GsTextureKey &key, Entry &entry) {
+    if (m_buttonIcons == GsButtonIcons::Original || !m_iconBuffer || !entry.texture)
+        return;
+    if (entry.iconSerial == entry.serial)
+        return;
+    if ((key.psm & 0x3fu) != GS_PSM_T8 || key.width != kButtonAtlasWidth ||
+        key.height != kButtonAtlasHeight)
+        return;
+    if (!m_buttonIconsAnyAtlas) {
+        if (entry.identity.clut != kButtonAtlasClutIdentity)
+            return;
+        if (entry.identity.texels != 0u && entry.identity.texels != kButtonAtlasTexelIdentity)
+            return;
+    }
+    // Zero when the texels came from a render target, or after a partial update
+    // cleared the whole-texture hash. Then the palette alone does not identify
+    // the atlas, so it must also sit at its own base address.
+    if (entry.identity.texels == 0u && key.tbp0 != kButtonAtlasTbp0)
+        return;
+    for (uint32_t i = 0u; i < m_iconRegions.size(); ++i)
+        m_pendingIcons.push_back({entry.texture, i});
+    entry.iconSerial = entry.serial;
+}
+
 bool GsTextureCache::recordUploads(SDL_GPUCommandBuffer *commands, std::string &error) {
-    if (m_pendingUploads.empty() && m_pendingIndex8.empty())
+    if (m_pendingUploads.empty() && m_pendingIndex8.empty() && m_pendingIcons.empty())
         return true;
     if (!m_pendingUploads.empty()) {
         SDL_GPUDevice *device = m_device.handle();
@@ -1042,11 +1126,37 @@ bool GsTextureCache::recordUploads(SDL_GPUCommandBuffer *commands, std::string &
         m_pendingIndex8.clear();
         m_pendingIndex8SourcePages.reset();
     }
+    // Last, so the icon cells survive whatever texels were written before them.
+    if (!m_pendingIcons.empty()) {
+        SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
+        if (!copy) {
+            error = std::string("SDL_BeginGPUCopyPass(button icons): ") + SDL_GetError();
+            return false;
+        }
+        for (const PendingIcon &item : m_pendingIcons) {
+            const IconRegion &icon = m_iconRegions[item.region];
+            SDL_GPUTextureTransferInfo source{};
+            source.transfer_buffer = m_iconBuffer;
+            source.offset = icon.offset;
+            source.pixels_per_row = icon.width;
+            source.rows_per_layer = icon.height;
+            SDL_GPUTextureRegion destination{};
+            destination.texture = item.texture;
+            destination.x = icon.x;
+            destination.y = icon.y;
+            destination.w = icon.width;
+            destination.h = icon.height;
+            destination.d = 1u;
+            SDL_UploadToGPUTexture(copy, &source, &destination, false);
+        }
+        SDL_EndGPUCopyPass(copy);
+        m_pendingIcons.clear();
+    }
     return true;
 }
 
 bool GsTextureCache::flushUploads(std::string &error, bool forceStandalone) {
-    if (m_pendingUploads.empty() && m_pendingIndex8.empty())
+    if (m_pendingUploads.empty() && m_pendingIndex8.empty() && m_pendingIcons.empty())
         return true;
     SDL_GPUDevice *device = m_device.handle();
     if (!device)

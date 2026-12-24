@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace dq8::ui {
@@ -652,6 +653,69 @@ const char *controllerFamilyName(SDL_GamepadType type) {
     case Family::Xbox: break;
     }
     return type == SDL_GAMEPAD_TYPE_XBOXONE ? "Xbox" : "Controller";
+}
+
+gfx::GsButtonIcons buttonIconsFor(SDL_GamepadType type) {
+    switch (familyOf(type)) {
+    case Family::PlayStation:
+    case Family::PlayStation5:
+    case Family::GameCube: return gfx::GsButtonIcons::Original;
+    case Family::Nintendo: return gfx::GsButtonIcons::Nintendo;
+    case Family::Xbox:
+    case Family::Xbox360: break;
+    }
+    return gfx::GsButtonIcons::Xbox;
+}
+
+const gfx::ControllerInfo *controllerInUse(const std::vector<gfx::ControllerInfo> &controllers,
+                                           SDL_JoystickID lastUsed) {
+    const gfx::ControllerInfo *first = nullptr;
+    for (const auto &controller : controllers) {
+        if (!controller.active)
+            continue;
+        if (lastUsed != 0 && controller.id == lastUsed)
+            return &controller;
+        if (!first)
+            first = &controller;
+    }
+    return first;
+}
+
+SDL_JoystickID noteControllerUse(SDL_JoystickID lastUsed, const SDL_Event &event, float stickDeadZone,
+                                 float triggerThreshold) {
+    switch (event.type) {
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        return event.gbutton.which;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+        // Stick drift inside the dead zone is noise, as the game reads it; a
+        // trigger counts only past the threshold where the game takes a press.
+        constexpr float kAxisRange = 32768.0f;
+        const bool trigger = event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER ||
+                             event.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+        const float zone = trigger ? triggerThreshold : stickDeadZone;
+        const bool moved = static_cast<float>(std::abs(static_cast<int>(event.gaxis.value))) > zone * kAxisRange;
+        return moved ? event.gaxis.which : lastUsed;
+    }
+    default:
+        return lastUsed;
+    }
+}
+
+gfx::GsButtonIcons resolveButtonIcons(ButtonIcons setting, gfx::ControllerSelection selection,
+                                      const std::vector<gfx::ControllerInfo> &controllers,
+                                      SDL_JoystickID lastUsed) {
+    switch (setting) {
+    case ButtonIcons::PlayStation: return gfx::GsButtonIcons::Original;
+    case ButtonIcons::Xbox: return gfx::GsButtonIcons::Xbox;
+    case ButtonIcons::Nintendo: return gfx::GsButtonIcons::Nintendo;
+    case ButtonIcons::Auto: break;
+    }
+    // With no controller playing the game, the game's own art: a generic pad
+    // would pick Xbox's.
+    if (selection == gfx::ControllerSelection::None)
+        return gfx::GsButtonIcons::Original;
+    const gfx::ControllerInfo *inUse = controllerInUse(controllers, lastUsed);
+    return inUse ? buttonIconsFor(inUse->type) : gfx::GsButtonIcons::Original;
 }
 
 void drawPadDiagram(ImDrawList *list, ImVec2 min, ImVec2 size, const gfx::PadSnapshot &pad,

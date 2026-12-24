@@ -15,6 +15,7 @@
 //     scale resolution -- so colour is compared within a threshold.
 
 #include "gfx/backends/sdlgpu/sdlgpu_backend.h"
+#include "gfx/gs/gs_button_icons.h"
 #include "gfx/gs/gs_vram.h"
 #include "gfx/gs/gs_transfer.h"
 
@@ -3302,6 +3303,327 @@ bool hdVideoReplacementCase(Harness &harness) {
     return true;
 }
 
+// -----------------------------------------------------------------------
+// Button icons over the controller atlas. A synthetic 256x256 8-bit texture
+// stands in for the real atlas. With the test hook on, the cache lets any such
+// texture through, whatever its palette; a texture with no texel hash must still
+// sit at the atlas's base address. Expectations come from a CPU model of the
+// indices and the palette, never from the PS2 art.
+// -----------------------------------------------------------------------
+
+namespace {
+
+using dq8::gfx::GsButtonIcon;
+using dq8::gfx::GsButtonIcons;
+using AtlasModel = std::vector<uint8_t>;
+
+constexpr uint32_t kAtlasSize = 256u;
+// The real atlas's base: TBP0 0x2a00, which is page 336. Texels span pages 336..343.
+constexpr uint32_t kAtlasPage = dq8::gfx::kButtonAtlasTbp0 >> 5u;
+// A base the atlas does not sit at, for the render target case that must keep the PS2 art.
+constexpr uint32_t kAtlasElsewherePage = 400u;
+constexpr uint32_t kAtlasBw = 4u;      // 256 texels = 4 blocks of 64
+constexpr uint32_t kAtlasClutPage = 480u;
+// The whole frame: the face and shoulder cells sit inside it, with plain
+// atlas texels around them.
+constexpr uint32_t kAtlasViewW = 128u;
+constexpr uint32_t kAtlasViewH = 64u;
+
+uint8_t atlasIndexAt(uint32_t x, uint32_t y, uint32_t generation) {
+    return static_cast<uint8_t>(x * 7u + y * 13u + (x >> 3u) * 5u + generation * 31u);
+}
+
+uint32_t atlasPaletteAt(uint32_t index) {
+    return rgba(static_cast<uint8_t>(index * 3u + 17u), static_cast<uint8_t>(255u - index),
+                static_cast<uint8_t>(index * 7u + 5u), 0x80u);
+}
+
+// A texel index reads CLUT slot clutSlot(index): CSM1 swaps index bits 3 and 4.
+uint32_t clutSlot(uint32_t index) {
+    return (index & ~0x18u) | ((index & 0x08u) << 1u) | ((index & 0x10u) >> 1u);
+}
+
+void seedAtlasPalette(Harness &harness) {
+    dq8::gfx::GsVram writer;
+    writer.attach(harness.gpuVram.data(), kVramBytes);
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const uint32_t slot = clutSlot(i);
+        writer.write(GS_PSM_CT32, kAtlasClutPage << 5u, 1u, slot & 15u, slot >> 4u, atlasPaletteAt(i));
+    }
+}
+
+// Writes every index into local memory before anything is cached.
+void seedAtlasTexels(Harness &harness, AtlasModel &model, uint32_t generation) {
+    dq8::gfx::GsVram writer;
+    writer.attach(harness.gpuVram.data(), kVramBytes);
+    for (uint32_t y = 0u; y < kAtlasSize; ++y) {
+        for (uint32_t x = 0u; x < kAtlasSize; ++x) {
+            const uint8_t index = atlasIndexAt(x, y, generation);
+            model[y * kAtlasSize + x] = index;
+            writer.write(GS_PSM_T8, kAtlasPage << 5u, kAtlasBw, x, y, index);
+        }
+    }
+}
+
+// A host write through the backend, so the texture cache hears about it.
+void hostWriteAtlasTexel(Harness &harness, AtlasModel &model, uint32_t x, uint32_t y, uint8_t index) {
+    harness.gpu->WriteVram(GS_PSM_T8, kAtlasPage << 5u, kAtlasBw, x, y, index);
+    model[y * kAtlasSize + x] = index;
+}
+
+GSDrawState atlasState(uint32_t page = kAtlasPage) {
+    GSDrawState state = baseState();
+    state.prim.tme = true;
+    state.prim.fst = true;
+    state.context.tex0.tbp0 = page << 5u;
+    state.context.tex0.tbw = kAtlasBw;
+    state.context.tex0.psm = GS_PSM_T8;
+    state.context.tex0.cbp = kAtlasClutPage << 5u;
+    state.context.tex0.cpsm = GS_PSM_CT32;
+    state.context.tex0.csm = 0u;
+    state.context.tex0.tfx = 1u;  // DECAL: the texel colour goes straight through
+    state.context.tex0.tcc = 1u;
+    state.textureWidth = kAtlasSize;
+    state.textureHeight = kAtlasSize;
+    return state;
+}
+
+// Draws the top-left view of the atlas 1:1 into the frame and reads it back.
+void drawAtlasView(Harness &harness, uint32_t page = kAtlasPage) {
+    harness.gpu->Submit(texelSprite(atlasState(page), 0.0f, 0.0f, static_cast<float>(kAtlasViewW),
+                                    static_cast<float>(kAtlasViewH), static_cast<float>(kAtlasViewW),
+                                    static_cast<float>(kAtlasViewH)));
+    harness.finish();
+}
+
+// The colour the frame should show at atlas texel (x, y): the icon's texel in
+// a replaced cell, or the palette entry of the texel's index elsewhere.
+uint32_t expectedAtlasRgb(const AtlasModel &model, const std::vector<GsButtonIcon> &icons,
+                          uint32_t x, uint32_t y) {
+    for (const GsButtonIcon &icon : icons) {
+        if (x < icon.x || y < icon.y || x >= icon.x + icon.width || y >= icon.y + icon.height)
+            continue;
+        const size_t texel = (static_cast<size_t>(y - icon.y) * icon.width + (x - icon.x)) * 4u;
+        return rgba(icon.rgba[texel], icon.rgba[texel + 1u], icon.rgba[texel + 2u], 0u);
+    }
+    return atlasPaletteAt(model[y * kAtlasSize + x]) & 0x00ffffffu;
+}
+
+// Counts view texels whose colour differs from the model and reports the first.
+uint32_t atlasViewMismatches(Harness &harness, const AtlasModel &model, GsButtonIcons style,
+                             const char *label) {
+    const std::vector<GsButtonIcon> icons = dq8::gfx::gsButtonIcons(style);
+    uint32_t mismatches = 0u;
+    for (uint32_t y = 0u; y < kAtlasViewH; ++y) {
+        for (uint32_t x = 0u; x < kAtlasViewW; ++x) {
+            const uint32_t got = harness.gpuPixel(x, y) & 0x00ffffffu;
+            const uint32_t want = expectedAtlasRgb(model, icons, x, y) & 0x00ffffffu;
+            if (got == want)
+                continue;
+            if (mismatches == 0u) {
+                std::fprintf(stderr, "FAIL: %s: first mismatch at (%u,%u) got %06x want %06x\n",
+                             label, x, y, got, want);
+            }
+            ++mismatches;
+        }
+    }
+    return mismatches;
+}
+
+// Icons change at a presentation, as they do in the game.
+void applyIconStyle(Harness &harness, GsButtonIcons style) {
+    harness.gpu->requestButtonIcons(style);
+    (void)presentFrame(harness);
+}
+
+// Ends a case with the test hook off and the backend asked for the PS2 art.
+struct IconCaseGuard {
+    Harness &harness;
+    ~IconCaseGuard() {
+        harness.gpu->setButtonIconsAnyAtlasForTests(false);
+        harness.gpu->requestButtonIcons(GsButtonIcons::Original);
+    }
+};
+
+// Without the test hook, a 256x256 8-bit texture is the atlas only when its
+// palette and texels are the atlas's own. This one is not, so it keeps the PS2
+// art even though Xbox is asked for.
+bool buttonIconsUnrecognisedAtlasCase(Harness &harness) {
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    IconCaseGuard guard{harness};
+    harness.gpu->setButtonIconsAnyAtlasForTests(false);
+    seedAtlasPalette(harness);
+    AtlasModel model(kAtlasSize * kAtlasSize);
+    seedAtlasTexels(harness, model, 0u);
+
+    applyIconStyle(harness, GsButtonIcons::Xbox);
+    drawAtlasView(harness);
+    if (reportBackendError(harness, "button icons unrecognised"))
+        return false;
+    return atlasViewMismatches(harness, model, GsButtonIcons::Original, "button icons unrecognised") == 0u;
+}
+
+// The PS2 art, then Xbox, then Nintendo. Each change lands at the next
+// presentation, and the atlas is rebuilt with the new cells.
+bool buttonIconsFirstBuildCase(Harness &harness) {
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    IconCaseGuard guard{harness};
+    harness.gpu->setButtonIconsAnyAtlasForTests(true);
+    seedAtlasPalette(harness);
+    AtlasModel model(kAtlasSize * kAtlasSize);
+    seedAtlasTexels(harness, model, 0u);
+
+    drawAtlasView(harness);
+    if (reportBackendError(harness, "button icons original"))
+        return false;
+    if (atlasViewMismatches(harness, model, GsButtonIcons::Original, "button icons original") != 0u)
+        return false;
+
+    applyIconStyle(harness, GsButtonIcons::Xbox);
+    drawAtlasView(harness);
+    if (reportBackendError(harness, "button icons xbox"))
+        return false;
+    if (atlasViewMismatches(harness, model, GsButtonIcons::Xbox, "button icons xbox") != 0u)
+        return false;
+
+    applyIconStyle(harness, GsButtonIcons::Nintendo);
+    drawAtlasView(harness);
+    if (reportBackendError(harness, "button icons nintendo"))
+        return false;
+    return atlasViewMismatches(harness, model, GsButtonIcons::Nintendo, "button icons nintendo") == 0u;
+}
+
+// Every index re-sent after the icons are in: the cells come back, and the
+// rest of the view shows the new indices. Then partial writes, one beside the
+// cells and one inside a cell.
+bool buttonIconsResendCase(Harness &harness) {
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    IconCaseGuard guard{harness};
+    harness.gpu->setButtonIconsAnyAtlasForTests(true);
+    seedAtlasPalette(harness);
+    AtlasModel model(kAtlasSize * kAtlasSize);
+    seedAtlasTexels(harness, model, 0u);
+    applyIconStyle(harness, GsButtonIcons::Xbox);
+    drawAtlasView(harness);
+    if (atlasViewMismatches(harness, model, GsButtonIcons::Xbox, "button icons before resend") != 0u)
+        return false;
+
+    for (uint32_t y = 0u; y < kAtlasSize; ++y)
+        for (uint32_t x = 0u; x < kAtlasSize; ++x)
+            hostWriteAtlasTexel(harness, model, x, y, atlasIndexAt(x, y, 1u));
+    drawAtlasView(harness);
+    if (reportBackendError(harness, "button icons resend"))
+        return false;
+    if (atlasViewMismatches(harness, model, GsButtonIcons::Xbox, "button icons after full resend") != 0u)
+        return false;
+
+    // Beside the cells: plain texels under the new indices.
+    for (uint32_t y = 48u; y < 64u; ++y)
+        for (uint32_t x = 0u; x < 16u; ++x)
+            hostWriteAtlasTexel(harness, model, x, y, atlasIndexAt(x, y, 2u));
+    // Inside the circle cell: the icon must cover the write again.
+    for (uint32_t y = 24u; y < 28u; ++y)
+        for (uint32_t x = 8u; x < 12u; ++x)
+            hostWriteAtlasTexel(harness, model, x, y, atlasIndexAt(x, y, 2u));
+    drawAtlasView(harness);
+    if (reportBackendError(harness, "button icons partial"))
+        return false;
+    return atlasViewMismatches(harness, model, GsButtonIcons::Xbox, "button icons after partial writes") == 0u;
+}
+
+// The atlas as the game has it, built over the pages at `page`: indices that a
+// host transfer put into a colour target over those pages. The cache expands the
+// texture from that target on the GPU, so its texels carry no hash, and only the
+// palette and the base address identify it. The style is asked for before the
+// first build: a rebuild after a style change reads VRAM and hashes the texels,
+// which would skip the base address check. At the atlas's base the Xbox cells go
+// on; anywhere else the PS2 art stays.
+bool renderTargetAtlasCase(Harness &harness, uint32_t page, bool isAtlas) {
+    const std::string label = isAtlas ? "button icons target" : "button icons target elsewhere";
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Xbox);
+    IconCaseGuard guard{harness};
+    harness.gpu->setButtonIconsAnyAtlasForTests(true);
+    seedAtlasPalette(harness);
+    AtlasModel model(kAtlasSize * kAtlasSize);
+    for (uint32_t y = 0u; y < kAtlasSize; ++y)
+        for (uint32_t x = 0u; x < kAtlasSize; ++x)
+            model[y * kAtlasSize + x] = atlasIndexAt(x, y, 0u);
+
+    // A 256x256 colour target over the atlas pages, so it owns them.
+    GSDrawState target = baseState();
+    target.context.frame = {page, 4u, GS_PSM_CT32, 0u};
+    target.context.scissor = {0u, static_cast<uint16_t>(kAtlasSize - 1u), 0u,
+                              static_cast<uint16_t>(kAtlasSize - 1u)};
+    harness.gpu->Submit(spriteBatch(target, 0.0f, 0.0f, static_cast<float>(kAtlasSize),
+                                    static_cast<float>(kAtlasSize), rgba(0x80u, 0x80u, 0x80u, 0x80u)));
+
+    // The indices arrive as a host transfer into those pages, as the game's
+    // atlas upload does, in raster order.
+    GSTransferCommand command{};
+    command.direction = 0u;
+    command.bitbltbuf.dbp = page << 5u;
+    command.bitbltbuf.dbw = kAtlasBw;
+    command.bitbltbuf.dpsm = GS_PSM_T8;
+    command.trxreg.rrw = kAtlasSize;
+    command.trxreg.rrh = kAtlasSize;
+    harness.gpu->BeginTransfer(command);
+    for (uint32_t offset = 0u; offset < model.size();) {
+        const uint32_t count = std::min<uint32_t>(4096u, static_cast<uint32_t>(model.size()) - offset);
+        harness.gpu->UploadImage(model.data() + offset, count);
+        offset += count;
+    }
+
+    drawAtlasView(harness, page);
+    if (reportBackendError(harness, label.c_str()))
+        return false;
+    const GsButtonIcons shown = isAtlas ? GsButtonIcons::Xbox : GsButtonIcons::Original;
+    if (atlasViewMismatches(harness, model, shown, label.c_str()) != 0u)
+        return false;
+    if (harness.gpu->stats().texturesFromRenderTargets == 0u) {
+        std::fprintf(stderr, "FAIL: %s: the atlas was not sourced from a render target\n", label.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool buttonIconsRenderTargetCase(Harness &harness) {
+    return renderTargetAtlasCase(harness, kAtlasPage, true);
+}
+
+// The same render target atlas at another base: it is not the button atlas, so
+// Xbox is never applied and the cells stay original.
+bool buttonIconsRenderTargetElsewhereCase(Harness &harness) {
+    return renderTargetAtlasCase(harness, kAtlasElsewherePage, false);
+}
+
+// Xbox, then back to the PS2 art: the cells return to the atlas's own texels.
+bool buttonIconsOriginalCase(Harness &harness) {
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    IconCaseGuard guard{harness};
+    harness.gpu->setButtonIconsAnyAtlasForTests(true);
+    seedAtlasPalette(harness);
+    AtlasModel model(kAtlasSize * kAtlasSize);
+    seedAtlasTexels(harness, model, 0u);
+
+    applyIconStyle(harness, GsButtonIcons::Xbox);
+    drawAtlasView(harness);
+    if (atlasViewMismatches(harness, model, GsButtonIcons::Xbox, "button icons back: xbox") != 0u)
+        return false;
+
+    applyIconStyle(harness, GsButtonIcons::Original);
+    drawAtlasView(harness);
+    if (reportBackendError(harness, "button icons back to original"))
+        return false;
+    return atlasViewMismatches(harness, model, GsButtonIcons::Original, "button icons back to original") == 0u;
+}
+
+} // namespace
+
 int main() {
     std::string error;
     std::unique_ptr<dq8::gfx::SdlGpuBackend> backend = dq8::gfx::createSdlGpuBackend(error);
@@ -3345,7 +3667,11 @@ int main() {
         !disjointHostInvalidationCase(harness) ||
         !paddedLiveTargetCase(harness) ||
         !partialTargetRefreshCase(harness) || !independentTargetResolveCase(harness) ||
-        !opaqueSpriteRefreshCase(harness))
+        !opaqueSpriteRefreshCase(harness) ||
+        !buttonIconsUnrecognisedAtlasCase(harness) ||
+        !buttonIconsFirstBuildCase(harness) || !buttonIconsResendCase(harness) ||
+        !buttonIconsRenderTargetCase(harness) || !buttonIconsRenderTargetElsewhereCase(harness) ||
+        !buttonIconsOriginalCase(harness))
         return 1;
 
     const dq8::gfx::SdlGpuStats stats = harness.gpu->stats();

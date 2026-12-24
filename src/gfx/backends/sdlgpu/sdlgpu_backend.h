@@ -7,6 +7,7 @@
 
 #include "runtime/gs/gs_backend.h"
 #include "gfx/backends/sdlgpu/sdlgpu_window.h"
+#include "gfx/gs/gs_button_icons.h"
 
 #include <cstdint>
 #include <memory>
@@ -147,6 +148,12 @@ public:
     void requestResolutionScale(uint32_t scale);
     // The scale in use; any thread, without the backend lock.
     uint32_t activeResolutionScale() const;
+    // Xbox or Nintendo art over the button atlas, or Original for the PS2 art.
+    // Any thread; the next presentation applies it, as with the scale, and
+    // textures built from the atlas after that carry the new cells.
+    void requestButtonIcons(GsButtonIcons style);
+    // Tests only: treats any 256x256 8-bit texture as the button atlas.
+    void setButtonIconsAnyAtlasForTests(bool any);
 
     // Opens a window and claims it for the GPU device. Present() then composes
     // straight into the swapchain and reports BackendNative, so the frame never

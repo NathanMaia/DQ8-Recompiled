@@ -1277,6 +1277,8 @@ struct SdlGpuBackend::Impl {
     std::string lastWindowError;
     std::atomic<uint32_t> requestedScale{0u};
     std::atomic<uint32_t> activeScale{1u};
+    // The button icon style plus one, so zero means no request is waiting.
+    std::atomic<uint32_t> requestedButtonIcons{0u};
     // Removes the PS2's one-line display blend; read by the composing thread.
     // DQ8_GFX_REMOVE_LINE_BLEND sets it for the trace replay, which has no menu.
     std::atomic<bool> removeLineBlend{std::getenv("DQ8_GFX_REMOVE_LINE_BLEND") != nullptr};
@@ -4883,6 +4885,29 @@ struct SdlGpuBackend::Impl {
         std::fprintf(stderr, "[gfx] internal resolution %ux\n", scale);
     }
 
+    // The same point in the stream as applyRequestedScale. A change drops the
+    // texture cache, so the atlas is rebuilt with the new cells on next use.
+    void applyRequestedButtonIcons() {
+        const uint32_t requested = requestedButtonIcons.exchange(0u, std::memory_order_acq_rel);
+        if (requested == 0u || !textures)
+            return;
+        const auto style = static_cast<GsButtonIcons>(requested - 1u);
+        if (style == textures->buttonIcons())
+            return;
+        if (!flushDraws(true)) {
+            // Keep the request for the next presentation rather than drop it. A
+            // newer request that arrived meanwhile takes the slot and wins.
+            uint32_t expected = 0u;
+            requestedButtonIcons.compare_exchange_strong(expected, requested, std::memory_order_acq_rel,
+                                                         std::memory_order_acquire);
+            return;
+        }
+        lastSubmitValid = false;
+        textures->reset();
+        textures->setButtonIcons(style);
+        std::fprintf(stderr, "[gfx] button icons: %s\n", gsButtonIconsName(style));
+    }
+
     // Uploads a CPU-composed frame into the present source. Only used when the
     // frame could not be taken straight from a render target.
     bool showHostPixels(const PresentationFrame &frame) {
@@ -5710,6 +5735,7 @@ GSPresentationTicket SdlGpuBackend::PreparePresentation(const GSPresentationRequ
         m_impl->scaleFxRendersThisFrame = 0u;
         m_impl->lastError.clear();
         m_impl->applyRequestedScale();
+        m_impl->applyRequestedButtonIcons();
         {
             Impl::ScopedTimer composeTimer(m_impl->presentComposeNanos);
             m_impl->acquirePresentation(request, stage);
@@ -5857,6 +5883,16 @@ void SdlGpuBackend::requestResolutionScale(uint32_t scale) {
 
 uint32_t SdlGpuBackend::activeResolutionScale() const {
     return m_impl->activeScale.load(std::memory_order_acquire);
+}
+
+void SdlGpuBackend::requestButtonIcons(GsButtonIcons style) {
+    m_impl->requestedButtonIcons.store(static_cast<uint32_t>(style) + 1u, std::memory_order_release);
+}
+
+void SdlGpuBackend::setButtonIconsAnyAtlasForTests(bool any) {
+    std::lock_guard lock(m_impl->mutex);
+    if (m_impl->textures)
+        m_impl->textures->setButtonIconsAnyAtlasForTests(any);
 }
 
 void SdlGpuBackend::setGameWidescreenQuery(GameWidescreenQuery query) {

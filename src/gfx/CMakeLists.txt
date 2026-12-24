@@ -22,6 +22,7 @@ set(DQ8_GFX_GS_SOURCES
     gs/gs_state.cpp
     gs/gs_sprite_map.cpp
     gs/gs_video_detect.cpp
+    gs/gs_button_icons.cpp
 )
 # GsVram's pixel accessors are backed by ps2xRuntime's swizzle tables. In the
 # standalone dump-harness build nothing else compiles them, so they come in

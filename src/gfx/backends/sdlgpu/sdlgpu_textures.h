@@ -11,6 +11,7 @@
 
 #include "gfx/backends/sdlgpu/sdlgpu_device.h"
 #include "gfx/backends/sdlgpu/sdlgpu_targets.h"
+#include "gfx/gs/gs_button_icons.h"
 #include "gfx/gs/gs_vram.h"
 
 #include "runtime/gs/gs_types.h"
@@ -132,7 +133,18 @@ public:
 
     void setDeferredUploads(bool enabled) { m_deferredUploads = enabled; }
     void setTimingEnabled(bool enabled) { m_timingEnabled = enabled; }
-    bool hasPendingUploads() const { return !m_pendingUploads.empty() || !m_pendingIndex8.empty(); }
+    // Replacement art for the button atlas. Changing the style releases the
+    // icon upload buffer and drops queued icon writes, so callers reset() the
+    // cache first; textures built afterwards get the new art.
+    void setButtonIcons(GsButtonIcons style);
+    GsButtonIcons buttonIcons() const { return m_buttonIcons; }
+    // Tests only: skips the palette and texel hashes, so any 256x256 8-bit
+    // texture counts as the button atlas. A texture with no texel hash still
+    // has to sit at the atlas's base address.
+    void setButtonIconsAnyAtlasForTests(bool any) { m_buttonIconsAnyAtlas = any; }
+    bool hasPendingUploads() const {
+        return !m_pendingUploads.empty() || !m_pendingIndex8.empty() || !m_pendingIcons.empty();
+    }
     bool hasPendingIndex8() const { return !m_pendingIndex8.empty(); }
     bool pendingIndex8Touches(const GsPageSet &pages) const {
         return (m_pendingIndex8SourcePages & pages).any();
@@ -191,6 +203,9 @@ private:
         bool renderable = false;
         // See lastSerial(). Assigned by acquire() and update(), never reused.
         uint64_t serial = 0u;
+        // The serial the button icons were last queued for. Equal to serial
+        // when the cells already hold the icons for the current texels.
+        uint64_t iconSerial = 0u;
         // Hash of each 16x16 tile of the converted RGBA the GPU texture holds,
         // in tile raster order. A partial update converts only the tiles its
         // region touches and compares them here, so the serial moves only when
@@ -246,7 +261,12 @@ private:
     bool uploadRegion(SDL_GPUTexture *texture, const GsRegion &region, std::string &error);
     bool queueOrUploadRegion(SDL_GPUTexture *texture, const GsRegion &region, std::string &error);
     bool hasPendingIndex8For(SDL_GPUTexture *texture) const;
+    bool hasPendingIconFor(SDL_GPUTexture *texture) const;
     bool hasPendingCpuFor(SDL_GPUTexture *texture) const;
+    // Queues the button icon cells over `entry` when it is the button atlas
+    // and its texels changed since the icons were last queued.
+    void applyButtonIcons(const GsTextureKey &key, Entry &entry);
+    void releaseButtonIconBuffer();
     bool ensureBatchUploadBuffer(size_t bytes, std::string &error);
     // Transfer buffers come from a fence-guarded pool: the movie path uploads
     // dozens of regions a frame, and creating a fresh buffer per region spent
@@ -301,6 +321,26 @@ private:
     std::vector<PendingIndex8> m_pendingIndex8;
     std::vector<SdlGpuDevice::Index8Expand> m_index8Batch;
     GsPageSet m_pendingIndex8SourcePages{};
+    // Icon cells to copy over a texture. Recorded after every other write, so
+    // the cells end up showing the icons whatever was uploaded before them.
+    struct IconRegion {
+        uint32_t x = 0u;
+        uint32_t y = 0u;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint32_t offset = 0u;
+    };
+    struct PendingIcon {
+        SDL_GPUTexture *texture = nullptr;
+        uint32_t region = 0u;
+    };
+    std::vector<PendingIcon> m_pendingIcons;
+    std::vector<IconRegion> m_iconRegions;
+    // Holds every icon's texels for the current style. Written once per style
+    // and never remapped, so no fence guards it.
+    SDL_GPUTransferBuffer *m_iconBuffer = nullptr;
+    GsButtonIcons m_buttonIcons = GsButtonIcons::Original;
+    bool m_buttonIconsAnyAtlas = false;
     SDL_GPUTransferBuffer *m_batchUpload = nullptr;
     uint32_t m_batchUploadCapacity = 0u;
     uint32_t m_batchUploadCursor = 0u;

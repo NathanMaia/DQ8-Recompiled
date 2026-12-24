@@ -167,6 +167,8 @@ private:
     bool canChangeSpeed() const { return static_cast<bool>(m_host.setSpeed); }
     std::string speedLabel(float speed) const;
     SDL_GamepadType displayedControllerType() const;
+    // The button art the setting asks for; Auto follows the controller in use.
+    gfx::GsButtonIcons resolvedButtonIcons() const;
     double now() const;
 
     gfx::SdlGpuBackend &m_backend;
@@ -198,6 +200,12 @@ private:
     Capture m_capture;
     uint32_t m_pendingScale = 0u;
     double m_pendingScaleSince = 0.0;
+    // The art last asked of the backend, so the request is sent only on a change.
+    gfx::GsButtonIcons m_requestedButtonIcons = gfx::GsButtonIcons::Original;
+    // The controllers as this frame reads them: controllers() is called once a frame.
+    std::vector<gfx::ControllerInfo> m_controllers;
+    // The controller that last pressed or moved past its dead zone; Auto art follows it.
+    SDL_JoystickID m_lastUsedController = 0;
 
     std::vector<Toast> m_toasts;
     std::vector<std::pair<SDL_JoystickID, std::string>> m_controllerNames;

@@ -90,12 +90,15 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
     static constexpr gfx::SdlGpuAspect kAspectValues[] = {gfx::SdlGpuAspect::Auto, gfx::SdlGpuAspect::Standard,
                                                           gfx::SdlGpuAspect::Wide, gfx::SdlGpuAspect::Native,
                                                           gfx::SdlGpuAspect::Stretch};
+    static constexpr const char *kButtonIconNames[] = {"auto", "playstation", "xbox", "nintendo"};
+    static constexpr ButtonIcons kButtonIconValues[] = {ButtonIcons::Auto, ButtonIcons::PlayStation,
+                                                        ButtonIcons::Xbox, ButtonIcons::Nintendo};
     static constexpr const char *kFilters[] = {"sharp", "smooth", "nearest"};
     static constexpr gfx::SdlGpuFilter kFilterValues[] = {gfx::SdlGpuFilter::Sharp, gfx::SdlGpuFilter::Smooth,
                                                           gfx::SdlGpuFilter::Nearest};
     SettingsPage page{};
     // Settings the script changes are saved as the menu's own changes are.
-    static constexpr const char *kSaved[] = {"aspect", "filter", "integer", "supersample", "smooth2d", "videoenhance", "videoquality", "hdmovies", "scale", "fps", "speed"};
+    static constexpr const char *kSaved[] = {"aspect", "filter", "integer", "supersample", "smooth2d", "videoenhance", "videoquality", "hdmovies", "scale", "fps", "speed", "buttonicons"};
     if (std::find(std::begin(kSaved), std::end(kSaved), command) != std::end(kSaved))
         markDirty();
     if (command == "menu") {
@@ -121,6 +124,9 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
         m_backend.setDisplayOptions(m_settings.display);
     } else if (command == "filter" && pick(first, kFilters, kFilterValues, m_settings.display.filter)) {
         m_backend.setDisplayOptions(m_settings.display);
+    } else if (command == "buttonicons" &&
+               pick(first, kButtonIconNames, kButtonIconValues, m_settings.buttonIcons)) {
+        // resolvedButtonIcons() applies the choice on the next frame.
     } else if (command == "integer") {
         m_settings.display.integerScale = on;
         m_backend.setDisplayOptions(m_settings.display);

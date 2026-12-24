@@ -6,6 +6,7 @@
 // case says otherwise the sprite is 0..22 x 0..16 on screen with the same
 // texel range, so the Y axis is 1:1 and gives V 0..15 with deltaV 0.125.
 
+#include "gfx/gs/gs_button_icons.h"
 #include "gfx/gs/gs_sprite_map.h"
 #include "gfx/gs/gs_video_detect.h"
 #include "gfx/gs/gs_vram.h"
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <vector>
 
 namespace {
 
@@ -636,6 +638,146 @@ void testInvalidatePagesClearsOnlyOverlap() {
     }
 }
 
+// Button icons: the replacement cells for the controller atlas. Pure data, so
+// they are checked here without a device.
+using dq8::gfx::GsButtonIcon;
+using dq8::gfx::GsButtonIcons;
+using dq8::gfx::gsButtonIcons;
+using dq8::gfx::gsButtonIconsName;
+
+struct IconCell {
+    uint32_t x;
+    uint32_t y;
+    uint32_t w;
+    uint32_t h;
+};
+
+// The PS2 cells, in gsButtonIcons order: circle, triangle, square, cross, then
+// L2, L1, R1, R2.
+constexpr IconCell kIconCells[8] = {
+    {0u, 20u, 22u, 22u},  {22u, 20u, 22u, 22u}, {44u, 20u, 22u, 22u}, {66u, 20u, 22u, 22u},
+    {5u, 0u, 22u, 20u},   {37u, 0u, 22u, 20u},  {69u, 0u, 22u, 20u},  {101u, 0u, 22u, 20u},
+};
+
+constexpr GsButtonIcons kIconStyles[2] = {GsButtonIcons::Xbox, GsButtonIcons::Nintendo};
+
+void failIcons(const char *style, const char *what) {
+    std::printf("FAIL: %s icons: %s\n", style, what);
+    ++g_failures;
+}
+
+uint8_t iconAlpha(const GsButtonIcon &icon, uint32_t x, uint32_t y) {
+    return icon.rgba[(static_cast<size_t>(y) * icon.width + x) * 4u + 3u];
+}
+
+// True when some fully covered texel has exactly this colour.
+bool hasSolidColour(const GsButtonIcon &icon, uint8_t r, uint8_t g, uint8_t b) {
+    for (size_t t = 0u; t + 3u < icon.rgba.size(); t += 4u) {
+        if (icon.rgba[t] == r && icon.rgba[t + 1u] == g && icon.rgba[t + 2u] == b &&
+            icon.rgba[t + 3u] == 0x80u)
+            return true;
+    }
+    return false;
+}
+
+void testButtonIconsOriginalEmpty() {
+    check(gsButtonIcons(GsButtonIcons::Original).empty(), "original style returns no icons");
+}
+
+void testButtonIconsCells() {
+    for (const GsButtonIcons style : kIconStyles) {
+        const char *tag = gsButtonIconsName(style);
+        const std::vector<GsButtonIcon> icons = gsButtonIcons(style);
+        if (icons.size() != 8u) {
+            failIcons(tag, "not eight cells");
+            continue;
+        }
+        for (size_t i = 0u; i < icons.size(); ++i) {
+            const GsButtonIcon &icon = icons[i];
+            const IconCell &cell = kIconCells[i];
+            if (icon.x != cell.x || icon.y != cell.y || icon.width != cell.w || icon.height != cell.h)
+                failIcons(tag, "a cell is not at its atlas position");
+            if (icon.rgba.size() != static_cast<size_t>(icon.width) * icon.height * 4u)
+                failIcons(tag, "a cell's texel count does not match its size");
+        }
+    }
+}
+
+void testButtonIconsDisjoint() {
+    for (const GsButtonIcons style : kIconStyles) {
+        const char *tag = gsButtonIconsName(style);
+        const std::vector<GsButtonIcon> icons = gsButtonIcons(style);
+        for (size_t i = 0u; i < icons.size(); ++i) {
+            const GsButtonIcon &a = icons[i];
+            if (a.x + a.width > dq8::gfx::kButtonAtlasWidth || a.y + a.height > dq8::gfx::kButtonAtlasHeight)
+                failIcons(tag, "a cell leaves the atlas");
+            for (size_t j = i + 1u; j < icons.size(); ++j) {
+                const GsButtonIcon &b = icons[j];
+                const bool overlap = a.x < b.x + b.width && b.x < a.x + a.width &&
+                                     a.y < b.y + b.height && b.y < a.y + a.height;
+                if (overlap)
+                    failIcons(tag, "two cells overlap");
+            }
+        }
+    }
+}
+
+void testButtonIconsAlpha() {
+    for (const GsButtonIcons style : kIconStyles) {
+        const char *tag = gsButtonIconsName(style);
+        for (const GsButtonIcon &icon : gsButtonIcons(style)) {
+            for (size_t t = 0u; t + 3u < icon.rgba.size(); t += 4u) {
+                const uint8_t alpha = icon.rgba[t + 3u];
+                if (alpha > 0x80u)
+                    failIcons(tag, "alpha above the GS opaque value 0x80");
+                // Transparent texels carry the dark outline, so filtering at an
+                // edge does not pull in the PS2 art's colour.
+                if (alpha == 0u && (icon.rgba[t] != 10u || icon.rgba[t + 1u] != 10u ||
+                                    icon.rgba[t + 2u] != 12u))
+                    failIcons(tag, "transparent texel is not the outline colour");
+            }
+            const uint32_t right = icon.width - 1u;
+            const uint32_t bottom = icon.height - 1u;
+            if (iconAlpha(icon, 0u, 0u) != 0u || iconAlpha(icon, right, 0u) != 0u ||
+                iconAlpha(icon, 0u, bottom) != 0u || iconAlpha(icon, right, bottom) != 0u)
+                failIcons(tag, "a corner is not transparent");
+            if (iconAlpha(icon, icon.width / 2u, icon.height / 2u) != 0x80u)
+                failIcons(tag, "the centre of a cell is not opaque");
+        }
+    }
+}
+
+void testButtonIconsStyles() {
+    const std::vector<GsButtonIcon> xbox = gsButtonIcons(GsButtonIcons::Xbox);
+    const std::vector<GsButtonIcon> nintendo = gsButtonIcons(GsButtonIcons::Nintendo);
+    if (xbox.size() != 8u || nintendo.size() != 8u) {
+        failIcons("xbox/nintendo", "missing cells");
+        return;
+    }
+    for (size_t i = 0u; i < 8u; ++i) {
+        if (xbox[i].rgba == nintendo[i].rgba)
+            failIcons("xbox/nintendo", "a cell is identical in both styles");
+    }
+}
+
+void testButtonIconsFaceColours() {
+    // The Xbox letters are the letterColor values of ui_glyphs.cpp, and each
+    // face sits where its label does on the pad: circle B, triangle Y, square
+    // X, cross A.
+    const std::vector<GsButtonIcon> xbox = gsButtonIcons(GsButtonIcons::Xbox);
+    if (xbox.size() == 8u) {
+        check(hasSolidColour(xbox[0], 232, 92, 80), "xbox circle cell shows a red B");
+        check(hasSolidColour(xbox[1], 244, 204, 76), "xbox triangle cell shows a yellow Y");
+        check(hasSolidColour(xbox[2], 84, 148, 244), "xbox square cell shows a blue X");
+        check(hasSolidColour(xbox[3], 110, 204, 104), "xbox cross cell shows a green A");
+    }
+    const std::vector<GsButtonIcon> nintendo = gsButtonIcons(GsButtonIcons::Nintendo);
+    if (nintendo.size() == 8u) {
+        for (size_t i = 0u; i < 4u; ++i)
+            check(hasSolidColour(nintendo[i], 200, 202, 206), "nintendo face letters are light grey");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -674,6 +816,12 @@ int main() {
     testHostReadAndDeactivatedKeepVideo();
     testGenerationTracksVideoOnly();
     testInvalidatePagesClearsOnlyOverlap();
+    testButtonIconsOriginalEmpty();
+    testButtonIconsCells();
+    testButtonIconsDisjoint();
+    testButtonIconsAlpha();
+    testButtonIconsStyles();
+    testButtonIconsFaceColours();
 
     if (g_failures != 0) {
         std::printf("gs-2d: %d failure(s)\n", g_failures);
