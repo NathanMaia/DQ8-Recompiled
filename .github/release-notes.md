@@ -2,14 +2,10 @@ Built from @COMMIT@ on `main`.
 
 ## What's New
 
-- **RecompLauncher support and Linux AppImage:** The game can run through [RecompLauncher](https://recomplauncher.com), which keeps its game files, saves and settings in the `recompdata` folder. Linux also gets an **AppImage** download that runs without unpacking.
-- **Much sharper videos with a quality slider:** Cutscenes and opening videos now look significantly clearer and cleaner, with less blockiness and better colors. You can pick how strong the enhancement is (from **Off** up to **Ultra**) using the new **Video quality** slider in both the launcher and the in-game menu (**F1 → Display → Picture**).
-- **Optional HD video replacements:** If you have upscaled versions of the game's movies, you can drop them into `mods/movies/` and turn on **HD replacement videos** to play them automatically. If a video is missing or the option is off, the game seamlessly falls back to the original disc movie.
-- **No more audio static during drops or pauses:** Fixed an issue that could cause loud static noise in videos or menus when the game paused, loaded, or briefly slowed down.
-- **Sky and sun visual fix:** Fixed a visual seam/line artifact around the sun glow in the sky.
-- **Smoother effects and menus:** Improved performance during heavy battle effects and when 3D character previews appear on top of 2D menus (such as equipping items in the inventory).
-- **Safer debug tools:** Debug shortcuts (quick savestates and capture tools) are now hidden behind the **Debug mode** checkbox in the settings menu and ask before restarting the game so they don't interfere with normal play.
-- **Faster builds & reliability fixes:** Fixed a build step that could hang when preparing video shaders, and fixed graphics test checks so the full test suite passes cleanly.
+- **Easy setup in Quiver and RecompLauncher:** pick your disc image and the launcher builds the game, then starts it from the game's page. Saves, settings and mods stay in the `recompdata` folder.
+- **No more console windows on Windows:** opening the launcher, checking the tools, building, cancelling and starting the game no longer flash or leave a command prompt window.
+- **Linux AppImage:** Linux gets an AppImage download that runs without unpacking.
+- **Build fix for long folder paths on Windows:** one translated function's name is shorter, so the build fits Windows' path limit inside a launcher's folder.
 
 ---
 
