@@ -2,6 +2,7 @@ Built from @COMMIT@ on `main`.
 
 ## What's New
 
+- **No Apple silicon download in this release:** GitHub had no macOS ARM64 machine to build it on. On a Mac with Apple silicon, use release `aa84ff2`, which has it.
 - **Easy setup in Quiver and RecompLauncher:** pick your disc image and the launcher builds the game, then starts it from the game's page. Saves, settings and mods stay in the `recompdata` folder.
 - **No more console windows on Windows:** opening the launcher, checking the tools, building, cancelling and starting the game no longer flash or leave a command prompt window.
 - **Linux AppImage:** Linux gets an AppImage download that runs without unpacking.
@@ -13,7 +14,6 @@ These downloads build Dragon Quest VIII from your own disc: the launcher transla
 
 | Your computer | Download |
 | --- | --- |
-| Mac with Apple silicon | `DQ8Recomp-@VERSION@-macOS-arm64.zip` |
 | Mac with an Intel processor | `DQ8Recomp-@VERSION@-macOS-x86_64.zip` |
 | Windows | `DQ8Recomp-@VERSION@-Windows-x86_64.zip` |
 | Linux on x86-64 (AppImage) | `DQ8Recomp-@VERSION@-Linux-x86_64.AppImage` |
