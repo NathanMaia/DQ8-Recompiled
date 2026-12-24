@@ -88,6 +88,35 @@ int main() try {
     require(!(read(pad).pressed & 0x2000u), "gamepad edge is consumed once");
     SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTX, 1000);
     require(((read(pad).sticks >> 8u) & 255u) == 128u, "stick drift dead zone");
+    // The left stick's diagonals reach the corners of the square; straight
+    // directions and drift stay as they were.
+    const auto leftStick = [&](Sint16 x, Sint16 y) {
+        SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTX, x);
+        SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTY, y);
+        return read(pad).sticks & 0xffffu;
+    };
+    require(leftStick(23170, 23170) == 0xffffu, "left diagonal (+,+) reaches the corner");
+    require(leftStick(-23170, -23170) == 0x0000u, "left diagonal (-,-) reaches the corner");
+    require(leftStick(23170, -23170) == 0xff00u, "left diagonal (+,-) reaches the corner");
+    require(leftStick(-23170, 23170) == 0x00ffu, "left diagonal (-,+) reaches the corner");
+    require(leftStick(20000, 0) == 0xce80u, "left right unchanged");
+    require(leftStick(-20000, 0) == 0x3180u, "left left unchanged");
+    require(leftStick(0, 20000) == 0x80ceu, "left down unchanged");
+    require(leftStick(32767, 0) == 0xff80u, "left full right");
+    require(leftStick(0, -32768) == 0x8000u, "left full up");
+    require(leftStick(20000, 4000) == 0xce80u, "left minor axis in drift is centred");
+    require(leftStick(3500, 3500) == 0x8080u, "left drift on both axes is centred");
+    require(leftStick(32767, -32768) == 0xff00u, "left full diagonal (+,-)");
+    require(leftStick(30000, 30000) == 0xffffu, "left diagonal past full travel clamps");
+    require(leftStick(22000, 22000) == 0xf9f9u, "left diagonal (22000,22000)");
+    require(leftStick(-22000, -22000) == 0x0606u, "left diagonal (-22000,-22000)");
+    require(leftStick(24000, -12000) == 0xe84bu, "left diagonal (24000,-12000)");
+    SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_RIGHTX, 23170);
+    SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_RIGHTY, 23170);
+    require((read(pad).sticks >> 16u) == 0xdadau, "right diagonal is not squared");
+    SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_RIGHTX, 0);
+    SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_RIGHTY, 0);
+    require(leftStick(0, 0) == 0x8080u, "sticks recentred");
     require(SDL_DetachVirtualJoystick(id), "detach controller");
     SDL_CloseJoystick(joystick);
     r = read(pad);

@@ -1,6 +1,7 @@
 #include "gfx/backends/sdlgpu/sdlgpu_input.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -78,6 +79,26 @@ int bindingValue(const PadBinding &binding, SDL_Gamepad *gamepad, const bool *ke
 uint8_t stickByte(int raw, int deadZone) {
     raw = std::clamp(raw, -kAxisFull, kAxisFull - 1);
     return std::abs(raw) < deadZone ? 128u : static_cast<uint8_t>((raw + kAxisFull) >> 8);
+}
+
+// The game applies a dead zone to each axis of the left stick on its own, so
+// it needs diagonals that reach the corners. Most controllers move inside a
+// circle, about 0.71 per axis there, which leaves too little to run. Push the
+// position out along its own direction until the circle fills the square. The
+// drift dead zone comes first: drift is not magnified, and straight
+// directions stay as they are.
+void circleToSquare(int &x, int &y, int deadZone) {
+    const auto settle = [&](int raw) {
+        raw = std::clamp(raw, -kAxisFull, kAxisFull - 1);
+        return std::abs(raw) < deadZone ? 0 : raw;
+    };
+    x = settle(x);
+    y = settle(y);
+    if (x == 0 || y == 0)
+        return;
+    const double scale = std::hypot(x, y) / std::max(std::abs(x), std::abs(y));
+    x = static_cast<int>(x * scale);
+    y = static_cast<int>(y * scale);
 }
 } // namespace
 
@@ -410,8 +431,11 @@ PadSnapshot SdlPadInput::sample(const bool *keys) const {
     if (m_config.invertCameraY)
         rightY = -rightY;
     const int deadZone = static_cast<int>(m_config.stickDeadZone * kAxisFull);
-    const uint8_t lx = stickByte(axis(PadInput::LeftStickLeft, PadInput::LeftStickRight), deadZone);
-    const uint8_t ly = stickByte(axis(PadInput::LeftStickUp, PadInput::LeftStickDown), deadZone);
+    int leftX = axis(PadInput::LeftStickLeft, PadInput::LeftStickRight);
+    int leftY = axis(PadInput::LeftStickUp, PadInput::LeftStickDown);
+    circleToSquare(leftX, leftY, deadZone);
+    const uint8_t lx = stickByte(leftX, deadZone);
+    const uint8_t ly = stickByte(leftY, deadZone);
     const uint8_t rx = stickByte(rightX, deadZone);
     const uint8_t ry = stickByte(rightY, deadZone);
     return {held, (uint32_t(rx) << 24u) | (uint32_t(ry) << 16u) | (uint32_t(lx) << 8u) | ly};
