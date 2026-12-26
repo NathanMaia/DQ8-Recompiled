@@ -113,7 +113,10 @@ build() {
     git -C "$src" fetch -q --depth 1 origin "$COMMIT"
     git -C "$src" -c advice.detachedHead=false checkout -q FETCH_HEAD
     [ "$(git -C "$src" rev-parse HEAD)" = "$COMMIT" ] || die "the fetched commit is not $COMMIT"
-    git -C "$src" submodule update -q --init --recursive --depth 1
+    # Upstream records its submodules by SSH address, which a machine without a GitHub key cannot
+    # read. git passes this rewrite on to the submodules' own clones.
+    git -C "$src" -c url.https://github.com/.insteadOf=git@github.com: \
+        submodule update -q --init --recursive --depth 1
     [ "$(git -C "$src/src/ncnn" rev-parse HEAD)" = "$NCNN" ] || die "src/ncnn is not $NCNN"
     [ "$(git -C "$src/src/libwebp" rev-parse HEAD)" = "$LIBWEBP" ] || die "src/libwebp is not $LIBWEBP"
     [ "$(git -C "$src/src/ncnn/glslang" rev-parse HEAD)" = "$GLSLANG" ] || die "src/ncnn/glslang is not $GLSLANG"

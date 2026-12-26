@@ -105,6 +105,12 @@ jobs:
           sudo apt-get install -y cmake libvulkan-dev glslang-tools mesa-vulkan-drivers
           sh tools/upscaler/build-linux.sh build build/upscaler/bin build/upscaler/work
 
+      # payload.py needs the build to fetch its own glslang, so the compiler the upscaler's build
+      # used goes away first, whether or not that build worked.
+      - name: Remove the system glslang again (Linux ARM64)
+        if: matrix.name == 'Linux ARM64'
+        run: sudo apt-get remove -y glslang-tools
+
       - name: Warn when the Linux ARM64 payload has no upscaler
         if: matrix.name == 'Linux ARM64' && steps.upscaler.outcome != 'success'
         run: |
