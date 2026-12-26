@@ -4,6 +4,7 @@
 #pragma once
 
 #include "gfx/backends/sdlgpu/sdlgpu_backend.h"
+#include "ui/hdart_job.h"
 #include "ui/ui_glyphs.h"
 #include "ui/ui_settings.h"
 
@@ -31,6 +32,14 @@ inline constexpr const char *kImageExtension = ".bmp";
 inline bool saveImage(SDL_Surface *surface, const char *path) { return SDL_SaveBMP(surface, path); }
 #endif
 
+// The HD art section's reading of the generator: whether it can run, why it cannot, and its status.
+struct HdArtReading {
+    bool available = false;
+    std::string problem; // empty when it can run
+    hdart::Tools tools;
+    hdart::Snapshot snapshot;
+};
+
 // What the menu can ask of the game around it. A control whose function is
 // empty is not shown.
 struct HostServices {
@@ -46,6 +55,13 @@ struct HostServices {
     // DQ8_PAD_SCRIPT is; presents are counted instead when it is empty.
     std::function<uint64_t()> guestFrame;
     std::function<void(bool)> setHdMoviesEnabled;
+    // The game's data folder and the HD interface art's folder, which the HD art generator reads
+    // and writes. Both are needed to generate.
+    std::string hdArtDataDir;
+    std::string hdArtPackageDir;
+    // The generator's reading in place of the menu's own job. Only the previews set it, to show
+    // states they make up; empty for the game.
+    std::function<HdArtReading()> hdArtReading;
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
     std::function<bool(std::string &)> saveState;
     std::function<bool(std::string &)> loadState;
@@ -81,6 +97,14 @@ public:
     void showMenu(const char *label);
     void openAbout();
     void openShortcuts();
+    // The HD art section of the Display page. showHdArt opens it; the others do what its buttons
+    // do, and the script commands and previews use them too.
+    void showHdArt();
+    void showHdArtConfirm();
+    void startHdArt();
+    void cancelHdArt();
+    // Ends the generator of a job that has stopped reporting; the images already made are kept.
+    void forceStopHdArt();
     // Picks the Controls page's controller or keyboard tab.
     void showBindings(bool keyboard);
     void notify(std::string text, Icon icon = Icon::Info, double seconds = 3.0);
@@ -150,6 +174,11 @@ private:
     void updateCursor();
     void sampleFrameRate();
     void collectSavedScreenshots();
+    // HD art (ui_pages.cpp): the section, the reading it draws, and the refresh of the interface art
+    // while the generator makes images.
+    HdArtReading readHdArt() const;
+    void drawHdArtSection();
+    void updateHdArt();
 
     // Settings side.
     void markDirty();
@@ -167,6 +196,8 @@ private:
     bool canChangeSpeed() const { return static_cast<bool>(m_host.setSpeed); }
     std::string speedLabel(float speed) const;
     SDL_GamepadType displayedControllerType() const;
+    // The button art the setting asks for; Auto follows the controller in use.
+    gfx::GsButtonIcons resolvedButtonIcons() const;
     double now() const;
 
     gfx::SdlGpuBackend &m_backend;
@@ -198,6 +229,12 @@ private:
     Capture m_capture;
     uint32_t m_pendingScale = 0u;
     double m_pendingScaleSince = 0.0;
+    // The art last asked of the backend, so the request is sent only on a change.
+    gfx::GsButtonIcons m_requestedButtonIcons = gfx::GsButtonIcons::Original;
+    // The controllers as this frame reads them: controllers() is called once a frame.
+    std::vector<gfx::ControllerInfo> m_controllers;
+    // The controller that last pressed or moved past its dead zone; Auto art follows it.
+    SDL_JoystickID m_lastUsedController = 0;
 
     std::vector<Toast> m_toasts;
     std::vector<std::pair<SDL_JoystickID, std::string>> m_controllerNames;
@@ -237,6 +274,17 @@ private:
     std::mutex m_savedMutex;
     std::vector<std::pair<bool, std::string>> m_saved;
     std::vector<Saver> m_savers;
+
+    // HD art. m_hdArt is the menu's own job, made only when HostServices gives no reading.
+    std::unique_ptr<hdart::HdArtJob> m_hdArt;
+    bool m_hdArtConfirming = false;
+    std::string m_hdArtError;       // a start that failed, shown until the job it followed changes
+    uint64_t m_hdArtJobId = 0;      // the job the reading last showed: a new one clears m_hdArtError
+    hdart::PackRefresh m_hdArtRefresh; // when the pack is read again while a job works, and after it (updateHdArt)
+    bool m_scrollToHdArt = false;
+    bool m_hdArtCancelSent = false; // Cancel was asked of a hung job; shown while the job stays hung
+    std::string m_hdArtStopError;   // a Force stop that was refused, shown while the job stays hung
+    uint64_t m_hdArtFeedbackJob = 0; // the job Cancel or Force stop was asked of; another job drops that feedback
 };
 
 } // namespace dq8::ui

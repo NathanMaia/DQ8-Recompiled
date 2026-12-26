@@ -1,0 +1,118 @@
+{
+  "packages": [
+    {
+      "name": "sse2neon",
+      "version": "1.9.1",
+      "file": "sse2neon-1.9.1.tar.gz",
+      "sha256": "6b70e7cb8c5ce4641002b85deaafe97efdf9ade9b49884edeaf678b35f0e132f",
+      "url": "https://github.com/DLTcollab/sse2neon/archive/refs/tags/v1.9.1.tar.gz",
+      "git": "https://github.com/DLTcollab/sse2neon.git",
+      "tag": "v1.9.1",
+      "license": "MIT"
+    },
+    {
+      "name": "toml11",
+      "version": "4.4.0",
+      "file": "toml11-4.4.0.tar.gz",
+      "sha256": "815bfe6792aa11a13a133b86e7f0f45edc5d71eb78f5fb6686c49c7f792b9049",
+      "url": "https://github.com/ToruNiina/toml11/archive/refs/tags/v4.4.0.tar.gz",
+      "git": "https://github.com/ToruNiina/toml11.git",
+      "tag": "v4.4.0",
+      "license": "MIT"
+    },
+    {
+      "name": "elfio",
+      "version": "3.12",
+      "file": "ELFIO-3.12.tar.gz",
+      "sha256": "e4ebc9ce3d6916461bc3e7765bb45e6210f0a9b93978bf91e59b05388c024489",
+      "url": "https://github.com/serge1/ELFIO/archive/refs/tags/Release_3.12.tar.gz",
+      "git": "https://github.com/serge1/ELFIO.git",
+      "tag": "Release_3.12",
+      "license": "MIT"
+    },
+    {
+      "name": "fmt",
+      "version": "12.1.0",
+      "file": "fmt-12.1.0.tar.gz",
+      "sha256": "ea7de4299689e12b6dddd392f9896f08fb0777ac7168897a244a6d6085043fea",
+      "url": "https://github.com/fmtlib/fmt/archive/refs/tags/12.1.0.tar.gz",
+      "git": "https://github.com/fmtlib/fmt.git",
+      "tag": "12.1.0",
+      "license": "MIT AND (MIT OR CC0-1.0) AND BSD-3-Clause AND Python-2.0 AND LicenseRef-public-domain"
+    },
+    {
+      "name": "libdwarf",
+      "version": "2.2.0",
+      "file": "libdwarf-2.2.0.tar.gz",
+      "sha256": "379bc309a86a713ca0227c95e4f7f79e5c463200741e315feaa804b43a33d2d9",
+      "url": "https://github.com/davea42/libdwarf-code/archive/refs/tags/v2.2.0.tar.gz",
+      "git": "https://github.com/davea42/libdwarf-code.git",
+      "tag": "v2.2.0",
+      "license": "LGPL-2.1-only AND GPL-2.0-only AND BSD-2-Clause AND BSD-3-Clause AND Apache-2.0 AND LicenseRef-public-domain"
+    },
+    {
+      "name": "rabbitizer",
+      "version": "1.14.3",
+      "file": "rabbitizer-1.14.3.tar.gz",
+      "sha256": "cda4b90f68914e86f6d134c3edec944be09f8ba1327358fa217e99a0fb2e3e26",
+      "url": "https://github.com/Decompollaborate/rabbitizer/archive/refs/tags/1.14.3.tar.gz",
+      "git": "https://github.com/Decompollaborate/rabbitizer.git",
+      "tag": "1.14.3",
+      "license": "MIT"
+    },
+    {
+      "name": "nlohmann_json",
+      "version": "3.11.3",
+      "file": "nlohmann-json-3.11.3.tar.gz",
+      "sha256": "0d8ef5af7f9794e3263480193c491549b2ba6cc74bb018906202ada498a79406",
+      "url": "https://github.com/nlohmann/json/archive/refs/tags/v3.11.3.tar.gz",
+      "git": "https://github.com/nlohmann/json.git",
+      "tag": "v3.11.3",
+      "license": "MIT AND Apache-2.0 AND CC0-1.0 AND BSD-3-Clause AND GPL-3.0-only AND LicenseRef-public-domain"
+    },
+    {
+      "name": "raylib",
+      "version": "5.5",
+      "file": "raylib-5.5-trimmed.tar.gz",
+      "sha256": "cdf31993117492585a61e1095ccc870ad1183626c327c5be731074fa9d4a85d6",
+      "url": "https://github.com/raysan5/raylib/archive/refs/tags/5.5.tar.gz",
+      "git": "https://github.com/raysan5/raylib.git",
+      "tag": "5.5",
+      "license": "Zlib AND MIT AND (MIT OR Unlicense) AND (Unlicense OR MIT-0) AND (WTFPL OR CC0-1.0) AND WTFPL AND (MIT OR CC0-1.0) AND Apache-2.0 AND BSD-3-Clause AND LGPL-2.1-or-later AND HPND AND LicenseRef-public-domain",
+      "modified": true,
+      "original_sha256": "aea98ecf5bc5c5e0b789a76de0083a21a70457050ea4cc2aec7566935f5e258e"
+    },
+    {
+      "name": "glslang",
+      "version": "15.4.0",
+      "file": "glslang-15.4.0.tar.gz",
+      "sha256": "b16c78e7604b9be9f546ee35ad8b6db6f39bbbbfb19e8d038b6fe2ea5bba4ff4",
+      "url": "https://github.com/KhronosGroup/glslang/archive/refs/tags/15.4.0.tar.gz",
+      "git": "https://github.com/KhronosGroup/glslang.git",
+      "tag": "15.4.0",
+      "license": "BSD-3-Clause AND BSD-2-Clause AND MIT AND Apache-2.0 AND GPL-3.0-or-later WITH Bison-exception-2.2 AND LicenseRef-NVIDIA-preprocessor"
+    },
+    {
+      "name": "spirv_cross",
+      "version": "1.4.321.0",
+      "file": "SPIRV-Cross-vulkan-sdk-1.4.321.0.tar.gz",
+      "sha256": "6037555620c27105bf1d4068a6eeb4b0d7953630d556a1ca9799dfe06fd2fb68",
+      "url": "https://github.com/KhronosGroup/SPIRV-Cross/archive/refs/tags/vulkan-sdk-1.4.321.0.tar.gz",
+      "git": "https://github.com/KhronosGroup/SPIRV-Cross.git",
+      "tag": "vulkan-sdk-1.4.321.0",
+      "license": "Apache-2.0 AND (Apache-2.0 OR MIT) AND MIT AND CC-BY-4.0 AND LicenseRef-KhronosFreeUse"
+    },
+    {
+      "name": "sdl3",
+      "version": "3.4.16",
+      "file": "SDL3-3.4.16-trimmed.tar.gz",
+      "sha256": "d613bac91d02b98b5a89b083cd6463f69757634aa1a8cdd4f754058dff5bfd76",
+      "url": "https://github.com/libsdl-org/SDL/releases/download/release-3.4.16/SDL3-3.4.16.tar.gz",
+      "git": "https://github.com/libsdl-org/SDL.git",
+      "tag": "release-3.4.16",
+      "license": "Zlib AND MIT AND Apache-2.0 AND BSD-3-Clause AND (GPL-3.0-only OR BSD-3-Clause OR LicenseRef-HIDAPI) AND SunPro AND HPND AND Unlicense AND BSL-1.0 AND Unicode-3.0 AND CC-BY-4.0 AND LicenseRef-public-domain",
+      "modified": true,
+      "original_sha256": "7322236cd12090c3eb40b9728be4d49c76f66ad17d04369584d4ecad5cf77c68"
+    }
+  ]
+}

@@ -60,6 +60,65 @@ void setVariable(SDL_Environment *env, const std::string &name, const std::strin
     SDL_SetEnvironmentVariable(env, (names.empty() ? name : names.front()).c_str(), value.c_str(), true);
 }
 
+#if defined(_WIN32)
+bool startsWith(const std::string &name, const char *prefix) {
+    const size_t length = SDL_strlen(prefix);
+    return name.size() >= length && SDL_strncasecmp(name.c_str(), prefix, length) == 0;
+}
+
+bool endsWith(const std::string &name, const char *suffix) {
+    const size_t length = SDL_strlen(suffix);
+    return name.size() >= length && SDL_strcasecmp(name.c_str() + name.size() - length, suffix) == 0;
+}
+
+// The variables that steer a build away from the compiler it is set up for: a
+// Visual Studio prompt left open, a CMake or compiler wrapper set for another
+// project. The launcher removes them from its children, then sets what its own
+// builds need, so those values come through. VSLANG stays: the game's build asks
+// for English compiler messages with it.
+bool steersBuild(const std::string &name) {
+    static const char *const exact[] = {
+        "CC",          "CXX",         "LD",           "AR",          "RC",          "CFLAGS",
+        "CXXFLAGS",    "LDFLAGS",     "CL",           "_CL_",        "LINK",        "_LINK_",
+        "MAKEFLAGS",   "NINJA_STATUS", "PYTHONHOME",  "PYTHONPATH",  "CMAKE_TOOLCHAIN_FILE",
+        "CMAKE_PREFIX_PATH", "DevEnvDir", "INCLUDE",   "LIB",         "LIBPATH",
+        "VSINSTALLDIR", "VCINSTALLDIR", "VCIDEINSTALLDIR", "VCTOOLSINSTALLDIR", "VCTOOLSREDISTDIR",
+        "VCTOOLSVERSION"};
+    for (const char *wanted : exact)
+        if (SDL_strcasecmp(name.c_str(), wanted) == 0)
+            return true;
+    // CMAKE_GENERATOR and its _PLATFORM, _TOOLSET and _INSTANCE; the vcvars64.bat state.
+    if (startsWith(name, "CMAKE_GENERATOR") || startsWith(name, "VSCMD_"))
+        return true;
+    // CMAKE_C_COMPILER_LAUNCHER and CMAKE_CXX_COMPILER_LAUNCHER, such as ccache or sccache.
+    if (startsWith(name, "CMAKE_") && endsWith(name, "_COMPILER_LAUNCHER"))
+        return true;
+    // VS160COMNTOOLS and the like: the Visual Studio install folders CMake's older search reads.
+    if (startsWith(name, "VS") && endsWith(name, "COMNTOOLS") && name.size() > 11u) {
+        for (size_t i = 2u; i + 9u < name.size(); ++i)
+            if (name[i] < '0' || name[i] > '9')
+                return false;
+        return true;
+    }
+    return false;
+}
+
+// Every variable's name in env, spelled as it is there.
+std::vector<std::string> variableNames(SDL_Environment *env) {
+    std::vector<std::string> names;
+    char **variables = SDL_GetEnvironmentVariables(env);
+    if (!variables)
+        return names;
+    for (char **variable = variables; *variable; ++variable) {
+        const char *equals = SDL_strchr(*variable, '=');
+        if (equals && equals != *variable)
+            names.emplace_back(*variable, static_cast<size_t>(equals - *variable));
+    }
+    SDL_free(variables);
+    return names;
+}
+#endif
+
 // Spawning searches the launcher's own PATH, not the child's, so commands are
 // resolved here against the augmented one.
 std::string resolve(const std::string &command, const std::vector<std::string> &extraPath) {
@@ -177,9 +236,25 @@ Child spawn(const std::vector<std::string> &args, const ChildEnvironment &enviro
 
     SDL_Environment *env = SDL_CreateEnvironment(true);
     if (env) {
+#if defined(_WIN32)
+        // Removed before the launcher's own variables are set, so those come through.
+        for (const std::string &name : variableNames(env))
+            if (steersBuild(name))
+                SDL_UnsetEnvironmentVariable(env, name.c_str());
+#endif
         setVariable(env, "PATH", joinedPath(environment.extraPath));
         for (const auto &[name, value] : environment.set)
             setVariable(env, name, value);
+#if defined(_WIN32)
+        // Git checks a path past 260 characters out only with core.longpaths, which
+        // Git for Windows leaves off. The child gets it through the environment, after
+        // any git entries the caller or the user's environment already has, so no
+        // configuration file, and no Windows setting, changes.
+        const char *count = variable(env, "GIT_CONFIG_COUNT");
+        const std::string counted = count ? count : "";
+        for (const auto &[name, value] : gitConfigVariables(counted, "core.longpaths", "true"))
+            setVariable(env, name, value);
+#endif
     }
     const SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, argv.data());
@@ -227,10 +302,69 @@ void takeLines(std::string &pending, const std::function<void(const std::string 
 std::string joinedPath(const std::vector<std::string> &extra) {
     std::string path;
     for (const std::string &dir : extra)
-        path += dir + kPathSeparator;
-    if (const char *current = variable(SDL_GetEnvironment(), "PATH"))
-        path += current;
+        if (!cygwinRuntimeDir(dir))
+            path += dir + kPathSeparator;
+    if (const char *current = variable(SDL_GetEnvironment(), "PATH")) {
+        // Split on the separator, keeping empty entries, and leave the Cygwin folders out.
+        const std::string text = current;
+        std::vector<std::string> kept;
+        for (size_t start = 0;;) {
+            const size_t end = text.find(kPathSeparator, start);
+            const std::string dir = text.substr(start, end == std::string::npos ? std::string::npos : end - start);
+            if (!cygwinRuntimeDir(dir))
+                kept.push_back(dir);
+            if (end == std::string::npos)
+                break;
+            start = end + 1u;
+        }
+        for (size_t i = 0; i < kept.size(); ++i) {
+            if (i != 0u)
+                path += kPathSeparator;
+            path += kept[i];
+        }
+    }
     return path;
+}
+
+bool cygwinRuntimeDir(const std::string &dir) {
+#if defined(_WIN32)
+    if (dir.empty())
+        return false;
+    std::error_code ec;
+    return std::filesystem::is_regular_file(utf8Path(dir) / "cygwin1.dll", ec);
+#else
+    static_cast<void>(dir);
+    return false;
+#endif
+}
+
+bool posixRuntimeDir(const std::string &dir) {
+#if defined(_WIN32)
+    if (cygwinRuntimeDir(dir))
+        return true;
+    if (dir.empty())
+        return false;
+    std::error_code ec;
+    return std::filesystem::is_regular_file(utf8Path(dir) / "msys-2.0.dll", ec);
+#else
+    static_cast<void>(dir);
+    return false;
+#endif
+}
+
+std::vector<std::pair<std::string, std::string>> gitConfigVariables(const std::string &count, const std::string &key,
+                                                                    const std::string &value) {
+    // Only digits are a count git reads; anything else leaves no entries to keep.
+    size_t used = 0u;
+    bool digits = !count.empty() && count.size() <= 6u;
+    for (const char c : count)
+        digits = digits && c >= '0' && c <= '9';
+    if (digits)
+        used = static_cast<size_t>(std::stoul(count));
+    const std::string index = std::to_string(used);
+    return {{"GIT_CONFIG_KEY_" + index, key},
+            {"GIT_CONFIG_VALUE_" + index, value},
+            {"GIT_CONFIG_COUNT", std::to_string(used + 1u)}};
 }
 
 int runProcess(const std::vector<std::string> &args, const ChildEnvironment &environment,

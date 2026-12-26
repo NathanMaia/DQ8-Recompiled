@@ -42,9 +42,21 @@ enum class SdlGpuVideoQuality : uint8_t {
     Ultra = 4,  // Anime4K Restore CNN L (1x) + Upscale CNN x2 L twice (4x) + light RCAS
 };
 
+// The anisotropic filter level: how many samples a texture takes along its steep axis.
+// Off takes none, as the PS2 did.
+enum class SdlGpuAnisotropy : uint8_t {
+    Off,
+    X2,
+    X4,
+    X8,
+    X16,
+};
+
 struct SdlGpuDisplayOptions {
     SdlGpuAspect aspect = SdlGpuAspect::Auto;
     SdlGpuFilter filter = SdlGpuFilter::Sharp;
+    // Sharpens textures seen at a steep angle. Off is the PS2's own texture sampling.
+    SdlGpuAnisotropy anisotropy = SdlGpuAnisotropy::Off;
     // Whole multiples of the picture's height, so scanlines stay even.
     bool integerScale = false;
     SDL_GPUPresentMode presentMode = SDL_GPU_PRESENTMODE_VSYNC;
@@ -58,6 +70,15 @@ struct SdlGpuDisplayOptions {
     SdlGpuVideoQuality videoQuality = SdlGpuVideoQuality::Off;
     // Plays external HD replacement videos from mods/movies/ when available.
     bool hdMovies = true;
+    // Re-renders the game's text atlas at 4x texel density from a system font
+    // (gs_hd_font.h). Only known atlases are replaced; off is the PS2's own art.
+    bool hdFont = false;
+    // Draws the regions of the cached textures that an HD texture pack replaces
+    // (sdlgpu_texpack.h) at a higher texel density. Needs a pack folder; off is the PS2's art.
+    bool hdTextures = false;
+    // Cuts the game's one-pixel black frame from each side of the picture (at the internal
+    // scale) and stretches the rest over the same rectangle. Off is the PS2's own picture.
+    bool hideEdgeBorder = false;
     bool operator==(const SdlGpuDisplayOptions &) const = default;
 };
 

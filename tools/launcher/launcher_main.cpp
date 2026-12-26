@@ -21,6 +21,7 @@
 #include "launcher_pipeline.h"
 #include "launcher_process.h"
 #include "launcher_tools.h"
+#include "ui/ui_settings.h"
 #include "ui/ui_style.h"
 #include "ui/ui_widgets.h"
 
@@ -128,6 +129,16 @@ void printLine(const std::string &line) {
     std::fflush(stdout);
 }
 
+// The HD art generator's locator, beside settings.ini, as the window writes it at each start. A failure
+// goes to `out`: the stdout of --prepare and --play holds only their progress lines.
+void writeHdArtLocator(const std::optional<std::filesystem::path> &checkout, const std::optional<Payload> &payload,
+                       std::FILE *out) {
+    std::string hdError;
+    if (writeHdArtTools(utf8Path(ui::defaultSettingsPath()), payload.has_value() ? &*payload : nullptr,
+                        checkout.has_value() ? *checkout : std::filesystem::path(), hdError) == HdArtTools::Failed)
+        std::fprintf(out, "[launcher] HD art locator: %s\n", hdError.c_str());
+}
+
 // The window's build, without the window: progress goes to stdout. Ctrl+C or
 // SIGTERM cancel it like the window's button, so ninja does not outlive it.
 int headlessBuild(const std::optional<std::filesystem::path> &checkout, const std::optional<Payload> &payload,
@@ -137,6 +148,7 @@ int headlessBuild(const std::optional<std::filesystem::path> &checkout, const st
         std::fprintf(stderr, "--build needs --disc\n");
         return 2;
     }
+    writeHdArtLocator(checkout, payload, stdout);
     Pipeline pipeline;
     PipelineOptions options;
     options.workspace = utf8Path(!config.workspace.empty() ? config.workspace
@@ -219,6 +231,7 @@ int prepareGame(const std::optional<std::filesystem::path> &checkout, const std:
         std::fprintf(stderr, "--prepare needs --disc\n");
         return 2;
     }
+    writeHdArtLocator(checkout, payload, stderr);
     const std::filesystem::path workspace = workspaceOf(config, payload, checkout);
     const std::filesystem::path repo = payload ? unpackedSource(workspace) : *checkout;
     const BuiltFrom from{workspace, payload ? payload->version : std::string(), utf8Path(config.disc)};
@@ -313,6 +326,7 @@ int playGame(const std::optional<std::filesystem::path> &checkout, const std::op
         std::fprintf(stderr, "--play needs --disc\n");
         return 2;
     }
+    writeHdArtLocator(checkout, payload, stderr);
     const std::filesystem::path workspace = workspaceOf(config, payload, checkout);
     const std::filesystem::path repo = payload ? unpackedSource(workspace) : *checkout;
     const BuiltFrom from{workspace, payload ? payload->version : std::string(), utf8Path(config.disc)};

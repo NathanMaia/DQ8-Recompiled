@@ -1,5 +1,11 @@
 # DQ8Recomp
 
+> **This is a modified fork** of [Sinan-Karakaya/DQ8-Recompiled](https://github.com/Sinan-Karakaya/DQ8-Recompiled),
+> the original recompilation project by [Sinan Karakaya](https://github.com/Sinan-Karakaya). All credit
+> for the original work goes to its author. This fork is maintained at
+> [NathanMaia/DQ8-Recompiled](https://github.com/NathanMaia/DQ8-Recompiled); the download, clone and
+> release links below point there.
+
 <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
 An experimental native port of **Dragon Quest VIII: Journey of the Cursed King**
@@ -24,13 +30,13 @@ You need:
 Nothing from the game is downloaded: the launcher builds the game on your
 computer, from your disc.
 
-1. Open the [latest release](https://github.com/Sinan-Karakaya/DQ8-Recompiled/releases/latest),
+1. Open the [latest release](https://github.com/NathanMaia/DQ8-Recompiled/releases/latest),
    scroll down to **Assets**, and click the file for your computer to download it:
 
    | Your computer | File to download |
    | --- | --- |
    | Windows | `DQ8Recomp-…-Windows-x86_64.zip` |
-   | Mac with Apple silicon (M1 or newer) | `DQ8Recomp-…-macOS-arm64.zip` |
+   | Mac with Apple silicon (M1 or newer) | `DQ8Recomp-…-macOS-arm64.zip` (not in recent releases; see the release notes) |
    | Mac with an Intel processor | `DQ8Recomp-…-macOS-x86_64.zip` |
    | Linux on a PC | `DQ8Recomp-…-Linux-x86_64.AppImage` (alternative: `DQ8Recomp-…-Linux-x86_64.tar.gz`) |
    | Linux on ARM | `DQ8Recomp-…-Linux-arm64.AppImage` (alternative: `DQ8Recomp-…-Linux-arm64.tar.gz`) |
@@ -71,6 +77,23 @@ lists the keyboard and gamepad buttons.
 When you run the game through [RecompLauncher](https://recomplauncher.com), the
 game, its saves and its settings are kept in the game's `recompdata` folder.
 
+## HD art (optional)
+
+HD art replaces the game's images with versions upscaled by
+[Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN). Item icons and portraits
+are upscaled by a 50/50 mix of [4x-FSMangaV2](https://openmodeldb.info/models/4x-FSMangaV2)
+and [Anime4K](https://github.com/bloc97/Anime4K), with light sharpening. It is made
+on your own computer, from your own disc. **Making HD art works on Windows only**
+for now. The Windows download includes the upscaler, so
+nothing else needs installing; the upscaler runs on your graphics card through
+Vulkan.
+
+Start it from the launcher, or press **F1** in the game and open the same option.
+Both show its progress. Making the art takes a long time, so let it finish.
+
+Making it from the in-game menu while the game is running can cause stutters.
+For smooth play, make it from the launcher with the game closed.
+
 ## Build from source
 
 This repository provides tools, runtime code, and configuration; it does not
@@ -78,9 +101,11 @@ provide the game, a BIOS, or a prebuilt game executable. You need your own
 lawfully obtained game dump.
 
 ```sh
-git clone --recurse-submodules https://github.com/Sinan-Karakaya/DQ8-Recompiled.git
+git clone --recurse-submodules https://github.com/NathanMaia/DQ8-Recompiled.git
 cd DQ8-Recompiled
 ```
+
+The submodules `thirdparty/PS2Recomp`, `thirdparty/simde` and `thirdparty/imgui` are declared in `.gitmodules` and point to forks under https://github.com/NathanMaia. The third-party source archives are in `thirdparty/archives`; its README.md lists them with their versions and licenses, and describes the SDL3 build into `build/deps`.
 
 Follow the [build guide](https://github.com/Sinan-Karakaya/DQ8-Recompiled/wiki/Building)
 to generate the game code and build the runtime. A default CMake build produces a
@@ -107,15 +132,14 @@ Then open `build/launcher/DQ8Recomp Launcher.app` on macOS, or run
 <image.iso>` runs the same build without the window.
 
 Each push to `main` is published to
-[Releases](https://github.com/Sinan-Karakaya/DQ8-Recompiled/releases), named by
+[Releases](https://github.com/NathanMaia/DQ8-Recompiled/releases), named by
 its commit's short hash. A release download carries everything the build needs
 (the source, CMake, Ninja, Python, SDL3, FFmpeg and the libraries the build
 would fetch) except a C++ compiler, which no release may include; the launcher
 installs that through the system: Apple's Command Line Tools on macOS, Visual
 Studio Build Tools on Windows, the distribution's packages on Linux.
 `python3 tools/launcher/payload.py --out build/payload` assembles a release's
-payload, as the Release workflow does for each platform: macOS on Apple silicon
-and Intel, Windows on x86-64, Linux on x86-64 and ARM64.
+payload, as the Release workflow does for each platform: macOS on Intel, Windows on x86-64, Linux on x86-64 and ARM64.
 
 ## Contributing
 
@@ -130,15 +154,36 @@ contributions are welcome.
 | `src/ui` | In-game menu (F1): display, sound, controls and quality-of-life settings |
 | `config` | Version-specific function maps and recompiler settings |
 | `tools` | The launcher, extraction, analysis, code generation, and tests |
-| `thirdparty` | Pinned PS2Recomp, SIMDe and Dear ImGui submodules |
+| `thirdparty` | Pinned PS2Recomp, SIMDe and Dear ImGui submodules; FidelityFX FSR 1, Anime4K and 4x-FSMangaV2 files kept in the repository; source archives of the fetched dependencies in `thirdparty/archives` |
 
 Documentation is maintained in the
 [wiki](https://github.com/Sinan-Karakaya/DQ8-Recompiled/wiki).
 
+## Credits
+
+- **Dragon Quest VIII: Journey of the Cursed King** was developed by Level-5 and
+  published by Square Enix. © 2004 Armor Project/Bird Studio/Level-5/Square Enix.
+- The original recompilation project is by
+  [Sinan Karakaya](https://github.com/Sinan-Karakaya/DQ8-Recompiled).
+- It is built on [PS2Recomp](https://github.com/ran-j/PS2Recomp) by ran-j and
+  contributors.
+- The optional HD art is upscaled with
+  [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) by Xintao Wang and
+  contributors, running on [ncnn](https://github.com/Tencent/ncnn) by Tencent.
+- Item icons and portraits are upscaled with 4x-FSMangaV2, by Jacob (as listed on
+  [OpenModelDB](https://openmodeldb.info/models/4x-FSMangaV2)), and with
+  [Anime4K](https://github.com/bloc97/Anime4K), by bloc97. Both models are kept in
+  `thirdparty/` so the project does not depend on their sites staying online.
+- Scalers, filters and other libraries are credited in [NOTICE](NOTICE).
+
+This is a non-commercial fan project.
+
 ## License and attribution
 
 Project code is available under [GNU GPL version 3](LICENSE). Dependencies retain
-their own licenses; see [NOTICE](NOTICE).
+their own licenses; see [NOTICE](NOTICE). The 4x-FSMangaV2 model in
+`thirdparty/fsmangav2` is not under the GPL: it is licensed CC BY-NC-SA 4.0, so it
+may be used only non-commercially, and a commercial distribution must remove it.
 
 This is an independent project, unaffiliated with Square Enix, Level-5, or Sony.
 Dragon Quest and PlayStation names belong to their respective owners. The project

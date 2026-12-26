@@ -1,16 +1,23 @@
 #version 450
 
 // Multi-stage recursive additive self-feedback blur for GS CT32 targets.
-// Combines 1..4 sequential fullscreen additive passes (TFX_MODULATE, CLAMP,
+// Combines 1 or 2 sequential fullscreen additive passes (TFX_MODULATE, CLAMP,
 // linear, no depth/alpha test) per ping-pong render pass with hardware bilinear
-// fetches and zero intermediate copies.
+// fetches and zero intermediate copies. The device never gives one dispatch more
+// than two passes (runFeedbackBlurChain), so the second pass is the deepest.
+//
+// Every texel of the surface is covered by a pass when its own sample point
+// (texel / scale, the one the rasteriser uses for it) lies in the pass rect. A
+// read of an earlier pass's output is filtered from the texels around the sample,
+// each decided that way, so a rect edge between a texel centre and its sample
+// point (a pass ending at 31.5 covers row 31) matches the unfused path.
 
 layout(set = 2, binding = 0) uniform sampler2D srcTex;
 
 layout(set = 3, binding = 0) uniform BlurParams {
     // xy: target size in GS pixels, z: scale, w: 0.5 / scale
     vec4 targetInfo;
-    // x: passCount (1..4), y: tcc (0 or 1), z: fst (0 or 1), w: unused
+    // x: passCount (1..2), y: tcc (0 or 1), z: fst (0 or 1), w: unused
     uvec4 flags;
     // Per-pass affine UV transform: uv = p * affine[i].xy + affine[i].zw (GS texels)
     vec4 affine[4];
@@ -32,13 +39,15 @@ vec2 mapPass(int i, vec2 p) {
     return p * a.xy + a.zw;
 }
 
+// The GS texel coordinate a fetch reads: FST sampling at 1x snaps to 1/16 pixel.
+vec2 readCoord(vec2 uvGs) {
+    if (params.flags.z != 0u && params.targetInfo.z <= 1.0)
+        return floor((uvGs - 0.5) * 16.0 + 0.002) / 16.0 + 0.5;
+    return uvGs;
+}
+
 vec4 sampleSrc(vec2 uvGs) {
-    vec2 size = params.targetInfo.xy;
-    if (params.flags.z != 0u && params.targetInfo.z <= 1.0) {
-        vec2 q = floor((uvGs - 0.5) * 16.0 + 0.002) / 16.0 + 0.5;
-        return texture(srcTex, q / size);
-    }
-    return texture(srcTex, uvGs / size);
+    return texture(srcTex, readCoord(uvGs) / params.targetInfo.xy);
 }
 
 vec4 combinePass(int i, vec4 dst, vec4 src) {
@@ -51,49 +60,45 @@ vec4 combinePass(int i, vec4 dst, vec4 src) {
     return vec4(clamp(dst.rgb + modColor.rgb, 0.0, 1.0), modColor.a);
 }
 
-vec4 eval1(vec2 p) {
-    vec4 d = sampleSrc(p);
-    if (!inRect(0, p))
+// Pass 0 at one texel of the surface, as the unfused path writes it: the texel's own
+// sample point decides coverage, and the texel is read at that point.
+vec4 pass0Texel(ivec2 texel) {
+    vec2 gs = vec2(texel) / params.targetInfo.z;
+    vec4 d = texelFetch(srcTex, texel, 0);
+    if (!inRect(0, gs))
         return d;
-    vec4 s = sampleSrc(mapPass(0, p));
-    return combinePass(0, d, s);
+    // The unfused path stores this pass in an RGBA8 target before the next pass reads it.
+    return round(combinePass(0, d, sampleSrc(mapPass(0, gs))) * 255.0) / 255.0;
 }
 
-vec4 eval2(vec2 p) {
-    vec4 d = eval1(p);
-    if (!inRect(1, p))
-        return d;
-    vec4 s = eval1(mapPass(1, p));
-    return combinePass(1, d, s);
-}
-
-vec4 eval3(vec2 p) {
-    vec4 d = eval2(p);
-    if (!inRect(2, p))
-        return d;
-    vec4 s = eval2(mapPass(2, p));
-    return combinePass(2, d, s);
+// Pass 0's output as the linear filter reads it at GS point p: the four texels around
+// the sample, each decided by its own coverage. Texel centres sit at k + 0.5 in the
+// physical texture, so a sample at a texel centre reads that texel alone.
+vec4 pass0Filtered(vec2 p) {
+    ivec2 physical = textureSize(srcTex, 0);
+    vec2 texels = (readCoord(p) / params.targetInfo.xy) * vec2(physical) - 0.5;
+    ivec2 base = ivec2(floor(texels));
+    vec2 f = texels - vec2(base);
+    ivec2 last = physical - 1;
+    ivec2 a = clamp(base, ivec2(0), last);
+    if (f.x < 1e-3 && f.y < 1e-3)
+        return pass0Texel(a);
+    ivec2 b = clamp(base + 1, ivec2(0), last);
+    vec4 top = mix(pass0Texel(a), pass0Texel(ivec2(b.x, a.y)), f.x);
+    vec4 bottom = mix(pass0Texel(ivec2(a.x, b.y)), pass0Texel(b), f.x);
+    return mix(top, bottom, f.y);
 }
 
 void main() {
     float scale = params.targetInfo.z;
     ivec2 host = ivec2(gl_FragCoord.xy);
     vec2 gsPos = vec2(host) / scale;
-    vec4 root = texelFetch(srcTex, host, 0);
-    uint n = params.flags.x;
-
-    vec4 d = root;
+    vec4 d = texelFetch(srcTex, host, 0);
     if (inRect(0, gsPos)) {
-        d = combinePass(0, d, sampleSrc(mapPass(0, gsPos)));
+        d = round(combinePass(0, d, sampleSrc(mapPass(0, gsPos))) * 255.0) / 255.0;
     }
-    if (n >= 2u && inRect(1, gsPos)) {
-        d = combinePass(1, d, eval1(mapPass(1, gsPos)));
-    }
-    if (n >= 3u && inRect(2, gsPos)) {
-        d = combinePass(2, d, eval2(mapPass(2, gsPos)));
-    }
-    if (n >= 4u && inRect(3, gsPos)) {
-        d = combinePass(3, d, eval3(mapPass(3, gsPos)));
+    if (params.flags.x >= 2u && inRect(1, gsPos)) {
+        d = combinePass(1, d, pass0Filtered(mapPass(1, gsPos)));
     }
     outColor = d;
 }

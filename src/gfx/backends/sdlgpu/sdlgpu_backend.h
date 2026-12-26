@@ -7,10 +7,13 @@
 
 #include "runtime/gs/gs_backend.h"
 #include "gfx/backends/sdlgpu/sdlgpu_window.h"
+#include "gfx/gs/gs_button_icons.h"
+#include "gfx/gs/gs_hd_hud.h"
 
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace dq8::gfx {
 
@@ -55,8 +58,33 @@ struct SdlGpuStats {
     uint64_t disabledColorClamps = 0u;
     uint64_t texturedPrimitives = 0u;
     uint64_t untranslatedTextures = 0u;
+    // Primitives drawn with the anisotropic filter (SdlGpuAnisotropy). Counts the
+    // requests: a framebuffer-fetch device draws them with the plain shader.
+    uint64_t anisotropicDraws = 0u;
     // ScaleFX results rewritten (their passes recorded), not cache hits.
     uint64_t scaleFxRenders = 0u;
+    // HD text font textures built: each is a full re-render of a text atlas
+    // (sdlgpu_hdfont.h). Lookups that find one already built do not count.
+    uint64_t hdFontBuilds = 0u;
+    // HD HUD atlas (sdlgpu_hdfont.h): texture serials whose texels were read back
+    // from local memory to be recognised, HD textures built, and sprite draws
+    // that took the HD texture. A read is one per serial, not one per draw.
+    uint64_t hdHudReads = 0u;
+    uint64_t hdHudBuilds = 0u;
+    uint64_t hdHudDraws = 0u;
+    // HD texture pack (sdlgpu_texpack.h): sprites drawn from a replacement, region reads
+    // made to key a region whose tile hashes were unknown, replacement textures uploaded,
+    // and regions captured.
+    uint64_t hdTextureDraws = 0u;
+    uint64_t hdTextureReads = 0u;
+    uint64_t hdTextureUploads = 0u;
+    uint64_t hdTextureCaptures = 0u;
+    // HD button icons (sdlgpu_hdicons.h): sprites over an icon cell drawn from its HD icon.
+    uint64_t hdIconDraws = 0u;
+    // Replacement textures freed to make room for another, and PNGs refused for their size
+    // or budget, or that did not decode or upload.
+    uint64_t hdTextureEvictions = 0u;
+    uint64_t hdTextureDecodeFailures = 0u;
     uint64_t secondaryDisplayCircuits = 0u;
     // Alpha-only replays of a strict depth test, widened to pass at equal depth:
     // an equal-depth fragment that failed the colour pass can still write alpha.
@@ -147,6 +175,20 @@ public:
     void requestResolutionScale(uint32_t scale);
     // The scale in use; any thread, without the backend lock.
     uint32_t activeResolutionScale() const;
+    // Xbox or Nintendo art over the button atlas, or Original for the PS2 art.
+    // Any thread; the next presentation applies it, as with the scale, and
+    // textures built from the atlas after that carry the new cells.
+    void requestButtonIcons(GsButtonIcons style);
+    // Tests only: treats any 256x256 8-bit texture as the button atlas.
+    void setButtonIconsAnyAtlasForTests(bool any);
+    // Tests only: any 512x512 4-bit half-table texture counts as the game's text
+    // atlas, and the HD font takes its glyphs from these bytes, not the system's.
+    void setHdFontAnyAtlasForTests(bool any);
+    void setHdFontFontsForTests(std::vector<uint8_t> primary, std::vector<uint8_t> symbols);
+    // Tests only: every 256x256 8-bit atlas is recognised as `set` (the HD HUD
+    // draws its cells), and the HD HUD takes its glyphs from these bytes.
+    void setHdHudAnyAtlasForTests(bool any, HdHudSet set = HdHudSet::Menu);
+    void setHdHudFontForTests(std::vector<uint8_t> bytes);
 
     // Opens a window and claims it for the GPU device. Present() then composes
     // straight into the swapchain and reports BackendNative, so the frame never
@@ -174,6 +216,34 @@ public:
     void setOverlay(SdlGpuOverlay *overlay);
     void setDisplayOptions(const SdlGpuDisplayOptions &options);
     const SdlGpuDisplayOptions &displayOptions() const;
+    // HD texture pack (sdlgpu_texpack.h). The folder holds regioes.txt and the replacement
+    // PNGs; the capture folder receives each declared region the game draws, as RGBA8.
+    // Changing either, or the loading mode, drops the pack's textures first.
+    void setHdTexturePackFolder(const std::string &folder);
+    void setHdTextureCaptureFolder(const std::string &folder);
+    // Decodes and uploads at once, with no frame budget: replays, where a frame must not
+    // depend on when the loader thread finished.
+    void setHdTextureSynchronous(bool synchronous);
+    // Asks for the pack to be looked at again, taken when the next frame starts: the PNGs that were
+    // missing or refused are looked for again, and a regions file that changed is read again with
+    // the pack made anew. Textures on the GPU are kept. A sprite keeps the replacement it was given
+    // when it was submitted. Called from the UI, as setDisplayOptions is.
+    void requestHdTexturePackRefresh();
+    // Asks for the whole pack to be read again, taken when the next frame starts: the pack is dropped
+    // with its textures, so every PNG is read anew, and a PNG replaced on disk shows. Unlike the refresh,
+    // textures on the GPU are not kept. A sprite submitted before the request keeps the replacement it
+    // was given. Called from the UI, as requestHdTexturePackRefresh is.
+    void requestHdTexturePackReload();
+    // Tests only: how many times requestHdTexturePackReload has been called.
+    uint64_t hdTextureReloadRequestsForTests() const;
+    // Tests only: the pack's budgets in bytes, the decode reservation, the upload per frame
+    // and the GPU cache. Kept here, so a pack made later has them too.
+    void setHdTextureLimitsForTests(uint64_t decodeBytes, uint64_t uploadBytesPerFrame,
+                                    uint64_t cacheBytes);
+    // Tests only: while paused, the loader thread decodes nothing and queued requests wait.
+    // waitHdTextureLoaderForTests returns once the loader is idle (see SdlGpuTexturePack).
+    void setHdTextureLoaderPausedForTests(bool paused);
+    void waitHdTextureLoaderForTests();
     // Submits or clears an external HD replacement video frame (RGBA8, alpha=0x80).
     // Safe to call from the EE/MPEG thread.
     void submitHdVideoFrame(const uint8_t *rgba, uint32_t width, uint32_t height, uint64_t generation);

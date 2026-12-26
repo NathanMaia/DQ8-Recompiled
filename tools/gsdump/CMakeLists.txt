@@ -143,6 +143,20 @@ add_executable(dq8-gs-2d-tests gs_2d_tests.cpp)
 target_link_libraries(dq8-gs-2d-tests PRIVATE dq8_gfx_gs)
 add_test(NAME gs-2d COMMAND dq8-gs-2d-tests)
 
+# The HD font is pure CPU. It is tested on a synthetic atlas and on the Roboto
+# font that ships with Dear ImGui; the font file is the test's argument.
+add_executable(dq8-hd-font-tests hd_font_tests.cpp)
+target_link_libraries(dq8-hd-font-tests PRIVATE dq8_gfx_gs)
+add_test(NAME hd-font COMMAND dq8-hd-font-tests
+         "${DQ8_ROOT}/thirdparty/imgui/misc/fonts/Roboto-Medium.ttf")
+
+# The HD texture pack core is pure CPU: region keys, PNG size and alpha rules,
+# the regioes.txt parser and the lookup. No device and no PNG decoder. The
+# built-in regions are compared with tools/hdtex/regioes.txt, given as argument.
+add_executable(dq8-texture-pack-tests texture_pack_tests.cpp)
+target_link_libraries(dq8-texture-pack-tests PRIVATE dq8_gfx_gs)
+add_test(NAME texture-pack COMMAND dq8-texture-pack-tests "${DQ8_ROOT}/tools/hdtex/regioes.txt")
+
 if(TARGET dq8_gfx_sdlgpu)
     add_executable(dq8-sdlgpu-input-tests sdlgpu_input_tests.cpp)
     target_link_libraries(dq8-sdlgpu-input-tests PRIVATE dq8_gfx_sdlgpu)
@@ -183,9 +197,19 @@ if(TARGET dq8_gfx_sdlgpu)
 endif()
 
 if(TARGET dq8_ui)
-    add_executable(dq8-ui-tests ui_tests.cpp)
-    target_link_libraries(dq8-ui-tests PRIVATE dq8_ui)
-    add_test(NAME ui COMMAND dq8-ui-tests)
+    # The HD art client's live tests run a stand-in for the generator. Only Windows runs the generator,
+    # so only Windows builds the stand-in and its live tests.
+    if(WIN32)
+        add_executable(dq8-hdart-fake-generator hdart_fake_generator.cpp)
+        add_executable(dq8-ui-tests ui_tests.cpp)
+        target_link_libraries(dq8-ui-tests PRIVATE dq8_ui)
+        add_dependencies(dq8-ui-tests dq8-hdart-fake-generator)
+        add_test(NAME ui COMMAND dq8-ui-tests $<TARGET_FILE:dq8-hdart-fake-generator>)
+    else()
+        add_executable(dq8-ui-tests ui_tests.cpp)
+        target_link_libraries(dq8-ui-tests PRIVATE dq8_ui)
+        add_test(NAME ui COMMAND dq8-ui-tests)
+    endif()
     # The menu drawn off screen over a painted backdrop: every view in CI,
     # and PNGs of them with --out.
     add_executable(dq8-ui-preview

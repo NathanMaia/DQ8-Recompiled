@@ -4,6 +4,8 @@
 # FetchContent build of glslang. Set DQ8_SHADER_COMPILER to force one.
 
 include_guard(GLOBAL)
+# Before the glslang and SPIRV-Cross declarations below, so the archives win.
+include("${CMAKE_CURRENT_LIST_DIR}/Dq8Archives.cmake")
 
 # Resolves the compiler once per configure, into global properties rather than
 # cache variables. A fetched glslang is referenced by generator expression, and
@@ -72,7 +74,7 @@ endfunction()
 # generated header, which <target> can then #include. Embedding rather than
 # loading at runtime keeps a backend a single self-contained object.
 function(dq8_add_shader TARGET)
-    cmake_parse_arguments(ARG "FRAMEBUFFER_FETCH;SMOOTH_2D;MSL_DECORATION_BINDING" "SOURCE;STAGE;SYMBOL" "" ${ARGN})
+    cmake_parse_arguments(ARG "FRAMEBUFFER_FETCH;SMOOTH_2D;ANISOTROPIC;MSL_DECORATION_BINDING" "SOURCE;STAGE;SYMBOL" "" ${ARGN})
     if(NOT ARG_SOURCE OR NOT ARG_STAGE OR NOT ARG_SYMBOL)
         message(FATAL_ERROR "dq8_add_shader: SOURCE, STAGE and SYMBOL are required")
     endif()
@@ -95,6 +97,10 @@ function(dq8_add_shader TARGET)
     if(ARG_SMOOTH_2D)
         string(APPEND STEM ".smooth2d")
         list(APPEND SHADER_DEFINES -DDQ8_ENABLE_SMOOTH_2D=1)
+    endif()
+    if(ARG_ANISOTROPIC)
+        string(APPEND STEM ".aniso")
+        list(APPEND SHADER_DEFINES -DDQ8_ENABLE_ANISO=1)
     endif()
     if(ARG_FRAMEBUFFER_FETCH)
         string(APPEND STEM ".fetch")

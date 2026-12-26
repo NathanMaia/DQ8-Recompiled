@@ -73,6 +73,7 @@ add_library(dq8_launcher_core STATIC
     launcher_process.cpp
     launcher_sha256.cpp
     launcher_tools.cpp
+    "${DQ8_ROOT}/src/ui/hdart_job.cpp"
 )
 target_include_directories(dq8_launcher_core PUBLIC "${CMAKE_CURRENT_LIST_DIR}")
 target_link_libraries(dq8_launcher_core PUBLIC ${DQ8_LAUNCHER_SDL})

@@ -22,6 +22,10 @@ set(DQ8_GFX_GS_SOURCES
     gs/gs_state.cpp
     gs/gs_sprite_map.cpp
     gs/gs_video_detect.cpp
+    gs/gs_button_icons.cpp
+    gs/gs_hd_font.cpp
+    gs/gs_hd_hud.cpp
+    gs/gs_texture_pack.cpp
 )
 # GsVram's pixel accessors are backed by ps2xRuntime's swizzle tables. In the
 # standalone dump-harness build nothing else compiles them, so they come in
@@ -40,6 +44,17 @@ if(MSVC AND DQ8_HOST_OPTIMIZATIONS)
 endif()
 
 target_include_directories(dq8_gfx_gs PUBLIC "${DQ8_GFX_ROOT}/src")
+# Private to the GS library: gs_hd_font.cpp rasterises with Dear ImGui's copy
+# of stb_truetype. The check mirrors src/ui/CMakeLists.txt. The implementation
+# is compiled into that file with STBTT_STATIC, so no symbol is exported.
+set(DQ8_GFX_STB_DIR "${DQ8_GFX_ROOT}/thirdparty/imgui")
+if(NOT EXISTS "${DQ8_GFX_STB_DIR}/imstb_truetype.h")
+    message(FATAL_ERROR
+        "Dear ImGui's imstb_truetype.h not found under ${DQ8_GFX_STB_DIR}. "
+        "Run: git submodule update --init thirdparty/imgui")
+endif()
+target_include_directories(dq8_gfx_gs PRIVATE "${DQ8_GFX_STB_DIR}")
+
 target_include_directories(dq8_gfx_gs SYSTEM PUBLIC
     "${DQ8_GFX_PS2X_RUNTIME}/include"
     "${DQ8_GFX_PS2X_RUNTIME}/include/runtime"
@@ -82,6 +97,9 @@ if(DQ8_GFX_SDL_TARGET)
         backends/sdlgpu/sdlgpu_display.cpp
         backends/sdlgpu/sdlgpu_input.cpp
         backends/sdlgpu/sdlgpu_scalefx.cpp
+        backends/sdlgpu/sdlgpu_hdfont.cpp
+        backends/sdlgpu/sdlgpu_hdicons.cpp
+        backends/sdlgpu/sdlgpu_texpack.cpp
         backends/sdlgpu/sdlgpu_targets.cpp
         backends/sdlgpu/sdlgpu_textures.cpp
         backends/sdlgpu/sdlgpu_video.cpp
@@ -104,6 +122,9 @@ if(DQ8_GFX_SDL_TARGET)
     dq8_add_shader(dq8_gfx_sdlgpu SMOOTH_2D
         SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_draw.frag"
         STAGE frag SYMBOL kGsDrawSmooth2dFragSpirv)
+    dq8_add_shader(dq8_gfx_sdlgpu ANISOTROPIC
+        SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_draw.frag"
+        STAGE frag SYMBOL kGsDrawAnisoFragSpirv)
     dq8_add_shader(dq8_gfx_sdlgpu
         SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_reinterpret.vert"
         STAGE vert SYMBOL kGsReinterpretVertSpirv)

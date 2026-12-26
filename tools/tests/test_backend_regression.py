@@ -4,12 +4,17 @@ import subprocess
 import tempfile
 import unittest
 
+from bash_locator import find_bash
+
 
 SCRIPT = Path(__file__).resolve().parents[1] / "gsdump/run_backend_regression.sh"
 
 
 class BackendRegressionTests(unittest.TestCase):
     def test_numbered_dump_names_keep_separate_outputs(self):
+        bash = find_bash()
+        if bash is None:
+            self.skipTest("no working bash on this machine")
         with tempfile.TemporaryDirectory(prefix="dq8 regression ") as directory:
             root = Path(directory)
             dumps = root / "dumps"
@@ -27,7 +32,7 @@ class BackendRegressionTests(unittest.TestCase):
                 "    print('mean abs error    : 0.00')\n")
             replay.chmod(0o755)
             output = root / "output"
-            result = subprocess.run(["bash", str(SCRIPT), str(dumps), str(output)],
+            result = subprocess.run([bash, str(SCRIPT), str(dumps), str(output)],
                                     env={**os.environ, "DQ8_GSREPLAY": str(replay)},
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

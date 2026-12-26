@@ -1,0 +1,999 @@
+// The HD art generator's client: see hdart_job.h.
+#include "hdart_job.h"
+
+#include <charconv>
+#include <chrono>
+#include <cstdlib>
+#include <cwctype>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <system_error>
+#include <utility>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace dq8::hdart {
+namespace {
+constexpr const char *kToolsFile = "hdart-tools.txt";
+constexpr const char *kWorkFolder = "_trabalho";
+constexpr const char *kStatusFile = "status.txt";
+constexpr const char *kCancelFile = "cancelar";
+constexpr const char *kLockFile = "trava.lock";
+constexpr const char *kLogFile = "gerador.log";
+// The generator's exit code when another one already works on the package.
+constexpr uint32_t kAlreadyRunning = 3;
+
+#if defined(_WIN32)
+std::wstring utf8ToWide(const std::string &text) {
+    if (text.empty())
+        return std::wstring();
+    const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (size <= 0)
+        return std::wstring();
+    std::wstring out(static_cast<size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size);
+    return out;
+}
+
+std::string wideToUtf8(const std::wstring &text) {
+    if (text.empty())
+        return std::string();
+    const int size =
+        WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+    if (size <= 0)
+        return std::string();
+    std::string out(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size, nullptr, nullptr);
+    return out;
+}
+#endif
+
+std::string trim(const std::string &text) {
+    const size_t first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos)
+        return std::string();
+    const size_t last = text.find_last_not_of(" \t\r\n");
+    return text.substr(first, last - first + 1);
+}
+
+// The key=value lines of a text. The first '=' splits a line, lines starting with '#' or ';' are
+// comments, and a UTF-8 byte order mark at the start is skipped.
+std::vector<std::pair<std::string, std::string>> keyValues(const std::string &text) {
+    std::vector<std::pair<std::string, std::string>> pairs;
+    size_t start = (text.compare(0, 3, "\xEF\xBB\xBF") == 0) ? 3 : 0;
+    while (start < text.size()) {
+        size_t end = text.find('\n', start);
+        if (end == std::string::npos)
+            end = text.size();
+        const std::string line = trim(text.substr(start, end - start));
+        start = end + 1;
+        if (line.empty() || line[0] == '#' || line[0] == ';')
+            continue;
+        const size_t equals = line.find('=');
+        if (equals == std::string::npos)
+            continue;
+        pairs.emplace_back(trim(line.substr(0, equals)), trim(line.substr(equals + 1)));
+    }
+    return pairs;
+}
+
+// Leaves `out` as it was when the text is not a whole number.
+bool parseNumber(const std::string &text, uint64_t &out) {
+    if (text.empty())
+        return false;
+    uint64_t value = 0;
+    const char *last = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), last, value);
+    if (ec != std::errc() || ptr != last)
+        return false;
+    out = value;
+    return true;
+}
+
+bool parseState(const std::string &text, State &state) {
+    const std::pair<const char *, State> names[] = {
+        {"starting", State::Starting}, {"running", State::Running},     {"cancelling", State::Cancelling},
+        {"cancelled", State::Cancelled}, {"error", State::Error},        {"done", State::Done}};
+    for (const auto &[name, value] : names) {
+        if (text == name) {
+            state = value;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool readFile(const std::filesystem::path &path, std::string &text) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec))
+        return false;
+    std::ifstream file(path, std::ios::binary);
+    if (!file)
+        return false;
+    text.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    return true;
+}
+
+bool readStatus(const std::filesystem::path &folder, Status &status) {
+    std::string text;
+    if (!readFile(folder / kStatusFile, text))
+        return false;
+    status = parseStatus(text);
+    return true;
+}
+
+std::string resolvePath(const std::filesystem::path &base, const std::string &value) {
+    if (value.empty())
+        return std::string();
+    std::filesystem::path path = pathFromUtf8(value);
+    if (!path.is_absolute())
+        path = base / path;
+    return pathToUtf8(path);
+}
+
+// The path made absolute, so that a relative folder keeps its meaning when the working folder
+// changes. A path that cannot be made absolute is kept as it is.
+std::filesystem::path absoluteOf(const std::string &text) {
+    const std::filesystem::path path = pathFromUtf8(text);
+    std::error_code ec;
+    const std::filesystem::path absolute = std::filesystem::absolute(path, ec);
+    return ec ? path : absolute;
+}
+
+uint64_t clockMs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+// A new job's id: the time it starts, in milliseconds.
+uint64_t newId() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+            .count());
+}
+
+std::string environmentTools() {
+#if defined(_WIN32)
+    const wchar_t *value = _wgetenv(L"DQ8_HDART_TOOLS");
+    return value ? pathToUtf8(std::filesystem::path(value)) : std::string();
+#else
+    const char *value = std::getenv("DQ8_HDART_TOOLS");
+    return value ? std::string(value) : std::string();
+#endif
+}
+
+// One argument in the form the C runtime splits back into it: quoted when it holds a space, a tab
+// or a quote; a quote is escaped, and so are the backslashes before it and those at the end.
+std::string quoteArgument(const std::string &arg) {
+    if (!arg.empty() && arg.find_first_of(" \t\"") == std::string::npos)
+        return arg;
+    std::string out = "\"";
+    size_t backslashes = 0;
+    for (const char c : arg) {
+        if (c == '\\') {
+            ++backslashes;
+            continue;
+        }
+        out.append(c == '"' ? backslashes * 2 + 1 : backslashes, '\\');
+        out += c;
+        backslashes = 0;
+    }
+    out.append(backslashes * 2, '\\');
+    out += '"';
+    return out;
+}
+
+// True while a generator holds the work folder's lock. The generator takes byte 0 of the lock file
+// and keeps it for its whole run. This probe takes the same byte for an instant and lets it go, so
+// it never holds the lock for long.
+bool lockHeld(const std::filesystem::path &lockFile) {
+#if defined(_WIN32)
+    HANDLE handle = CreateFileW(lockFile.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return false; // no lock file: no generator has taken it
+    OVERLAPPED overlapped{};
+    const BOOL locked =
+        LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped);
+    if (locked)
+        UnlockFileEx(handle, 0, 1, 0, &overlapped);
+    CloseHandle(handle);
+    return locked == FALSE;
+#else
+    (void)lockFile;
+    return false;
+#endif
+}
+
+// The files a generator inherits: NUL for its input, and the log for its output and its errors.
+struct GeneratorFiles {
+#if defined(_WIN32)
+    HANDLE input = INVALID_HANDLE_VALUE;
+    HANDLE output = INVALID_HANDLE_VALUE;
+#endif
+};
+
+enum class LogOpen : uint8_t { Opened, Busy, Failed };
+
+// Closes the files; the generator keeps its own copies.
+void closeGeneratorFiles(GeneratorFiles &files) {
+#if defined(_WIN32)
+    if (files.input != INVALID_HANDLE_VALUE)
+        CloseHandle(files.input);
+    if (files.output != INVALID_HANDLE_VALUE)
+        CloseHandle(files.output);
+    files.input = INVALID_HANDLE_VALUE;
+    files.output = INVALID_HANDLE_VALUE;
+#else
+    (void)files;
+#endif
+}
+
+// Opens the files for a new generator. The log is opened for writing without write sharing, so a
+// generator that still holds it from a start a moment ago makes this fail with a sharing violation:
+// Busy. That generator is starting, and it is followed instead of duplicated.
+LogOpen openGeneratorFiles(const std::string &logPath, GeneratorFiles &files, std::string &error) {
+#if defined(_WIN32)
+    SECURITY_ATTRIBUTES inherit{};
+    inherit.nLength = sizeof(inherit);
+    inherit.bInheritHandle = TRUE;
+    files.input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (files.input == INVALID_HANDLE_VALUE) {
+        error = "Could not open NUL (error " + std::to_string(GetLastError()) + ").";
+        return LogOpen::Failed;
+    }
+    const std::wstring logW = utf8ToWide(logPath);
+    files.output = CreateFileW(logW.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, &inherit,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (files.output == INVALID_HANDLE_VALUE) {
+        const DWORD code = GetLastError();
+        closeGeneratorFiles(files);
+        if (code == ERROR_SHARING_VIOLATION)
+            return LogOpen::Busy;
+        error = "Could not open " + logPath + " (error " + std::to_string(code) + ").";
+        return LogOpen::Failed;
+    }
+    return LogOpen::Opened;
+#else
+    (void)logPath;
+    (void)files;
+    error = "The HD art generator runs on Windows only.";
+    return LogOpen::Failed;
+#endif
+}
+
+// Writes the cancel request into the work folder. The generator answers it within a few seconds.
+bool writeCancelRequest(const std::filesystem::path &work) {
+    std::ofstream request(work / kCancelFile, std::ios::binary | std::ios::trunc);
+    return static_cast<bool>(request);
+}
+
+// Starts the generator with `command` in `workDir`: no console, no input, its output in the log, at
+// below normal priority. Only the two files it needs are inherited, and nothing waits for it, so it
+// runs on when this process ends. Returns its process handle, which the caller closes. The files are
+// closed here whatever happens. The program is checked first: a file that is not a Windows program makes
+// Windows show a dialog, instead of CreateProcessW failing.
+void *launchGenerator(const std::string &program, const std::string &command, const std::string &workDir,
+                      GeneratorFiles &files, std::string &error) {
+#if defined(_WIN32)
+    error = executableProblem(program);
+    if (!error.empty()) {
+        closeGeneratorFiles(files);
+        return nullptr;
+    }
+    // Only these two handles are inherited, so the generator keeps nothing else of ours open.
+    HANDLE inherited[] = {files.input, files.output};
+    SIZE_T listSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &listSize);
+    std::vector<unsigned char> storage(listSize);
+    auto *attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+    const bool initialized = InitializeProcThreadAttributeList(attributes, 1, 0, &listSize) != FALSE;
+    const bool listed =
+        initialized && UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited,
+                                                 sizeof(inherited), nullptr, nullptr) != FALSE;
+    if (!listed) {
+        error = "Could not set the generator's handles (error " + std::to_string(GetLastError()) + ").";
+        if (initialized)
+            DeleteProcThreadAttributeList(attributes);
+        closeGeneratorFiles(files);
+        return nullptr;
+    }
+
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = files.input;
+    startup.StartupInfo.hStdOutput = files.output;
+    startup.StartupInfo.hStdError = files.output;
+    startup.lpAttributeList = attributes;
+    const DWORD flags =
+        CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT;
+    const std::wstring dirW = utf8ToWide(workDir);
+    // Breaking away from a job object lets the generator outlive this process. A job that forbids
+    // it refuses the flag, so the second try starts the generator without it.
+    const DWORD breakaway[] = {CREATE_BREAKAWAY_FROM_JOB, 0};
+    PROCESS_INFORMATION process{};
+    BOOL started = FALSE;
+    for (const DWORD extra : breakaway) {
+        std::wstring commandW = utf8ToWide(command); // CreateProcessW may write to its command line
+        started = CreateProcessW(nullptr, commandW.data(), nullptr, nullptr, TRUE, flags | extra, nullptr,
+                                 dirW.c_str(), &startup.StartupInfo, &process);
+        if (started)
+            break;
+    }
+    const DWORD startError = GetLastError();
+    DeleteProcThreadAttributeList(attributes);
+    closeGeneratorFiles(files);
+    if (!started) {
+        error = "Could not start the generator (error " + std::to_string(startError) + ").";
+        return nullptr;
+    }
+    CloseHandle(process.hThread);
+    return process.hProcess;
+#else
+    (void)program;
+    (void)command;
+    (void)workDir;
+    (void)files;
+    error = "The HD art generator runs on Windows only.";
+    return nullptr;
+#endif
+}
+
+// True once the process has exited. Its handle is then closed, and code holds its exit code.
+bool processExited(void *process, uint32_t &code) {
+#if defined(_WIN32)
+    HANDLE handle = static_cast<HANDLE>(process);
+    if (WaitForSingleObject(handle, 0) != WAIT_OBJECT_0)
+        return false;
+    DWORD exitCode = 0;
+    GetExitCodeProcess(handle, &exitCode);
+    CloseHandle(handle);
+    code = static_cast<uint32_t>(exitCode);
+    return true;
+#else
+    (void)process;
+    (void)code;
+    return false;
+#endif
+}
+
+// Closing the handle does not stop the process.
+void closeProcess(void *process) {
+#if defined(_WIN32)
+    if (process)
+        CloseHandle(static_cast<HANDLE>(process));
+#else
+    (void)process;
+#endif
+}
+
+#if defined(_WIN32)
+// The image file of a process. False when Windows does not say.
+bool imageOf(HANDLE process, std::filesystem::path &image) {
+    std::vector<wchar_t> buffer(32768);
+    DWORD size = static_cast<DWORD>(buffer.size());
+    if (!QueryFullProcessImageNameW(process, 0, buffer.data(), &size))
+        return false;
+    image = std::filesystem::path(std::wstring(buffer.data(), size));
+    return true;
+}
+
+// True for a file named python.exe or pythonw.exe, whatever its folder. A python started through a launcher
+// or a virtual environment may run as a child process, which is then the one with the id in the status.
+bool isPythonImage(const std::filesystem::path &image) {
+    std::wstring name = image.filename().wstring();
+    for (wchar_t &c : name)
+        c = static_cast<wchar_t>(std::towlower(c));
+    return name == L"python.exe" || name == L"pythonw.exe";
+}
+
+// The status and the time it was written, both taken from one handle: a status replaced by a rename cannot pair
+// the text of one file with the date of another.
+bool readStatusAndTime(const std::filesystem::path &file, Status &status, FILETIME &written) {
+    HANDLE handle = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return false;
+    std::string text(16384, '\0'); // a status is a few hundred bytes
+    DWORD size = 0, got = 0;
+    BOOL ok = TRUE;
+    do {
+        ok = ReadFile(handle, text.data() + size, static_cast<DWORD>(text.size()) - size, &got, nullptr);
+        size += ok ? got : 0;
+    } while (ok && got > 0 && size < text.size());
+    ok = ok && GetFileTime(handle, nullptr, nullptr, &written);
+    CloseHandle(handle);
+    if (!ok)
+        return false;
+    text.resize(size);
+    status = parseStatus(text);
+    return true;
+}
+
+// True when the process began no later than `written`. The generator that wrote a status began before it, so a
+// process that took the same id after the generator ended does not pass.
+bool startedNoLaterThan(HANDLE process, const FILETIME &written) {
+    FILETIME started{}, exited{}, kernel{}, user{};
+    return GetProcessTimes(process, &started, &exited, &kernel, &user) && CompareFileTime(&started, &written) <= 0;
+}
+#endif
+} // namespace
+
+std::filesystem::path pathFromUtf8(const std::string &text) {
+#if defined(_WIN32)
+    return std::filesystem::path(utf8ToWide(text));
+#else
+    return std::filesystem::path(text);
+#endif
+}
+
+std::string pathToUtf8(const std::filesystem::path &path) {
+#if defined(_WIN32)
+    return wideToUtf8(path.wstring());
+#else
+    return path.string();
+#endif
+}
+
+Tools locateTools(const std::string &settingsPath, const std::string &envPath) {
+    Tools tools;
+    std::filesystem::path file;
+    std::error_code ec;
+    if (!envPath.empty()) {
+        file = absoluteOf(envPath);
+        if (std::filesystem::is_directory(file, ec))
+            file /= kToolsFile;
+    } else if (!settingsPath.empty()) {
+        file = absoluteOf(settingsPath).parent_path() / kToolsFile;
+    }
+    std::string text;
+    if (file.empty() || !readFile(file, text))
+        return tools;
+    tools.found = true;
+    tools.file = pathToUtf8(file);
+    const std::filesystem::path base = file.parent_path();
+    for (const auto &[key, value] : keyValues(text)) {
+        if (key == "python")
+            tools.python = resolvePath(base, value);
+        else if (key == "script")
+            tools.script = resolvePath(base, value);
+        else if (key == "upscaler")
+            tools.upscaler = resolvePath(base, value);
+        else if (key == "models")
+            tools.models = resolvePath(base, value);
+        else if (key == "version")
+            tools.version = value;
+    }
+    return tools;
+}
+
+std::string toolsProblem(const Tools &tools) {
+#if !defined(_WIN32)
+    (void)tools;
+    return "The HD art generator runs on Windows only.";
+#else
+    if (!tools.found)
+        return "hdart-tools.txt was not found beside settings.ini, and DQ8_HDART_TOOLS names none.";
+    struct Part {
+        const char *name;
+        const std::string *path;
+        bool folder;
+    };
+    const Part parts[] = {{"python", &tools.python, false},
+                          {"script", &tools.script, false},
+                          {"upscaler", &tools.upscaler, false},
+                          {"models", &tools.models, true}};
+    for (const Part &part : parts) {
+        std::error_code ec;
+        const std::filesystem::path path = pathFromUtf8(*part.path);
+        const bool usable = !part.path->empty() && (part.folder ? std::filesystem::is_directory(path, ec)
+                                                                : std::filesystem::is_regular_file(path, ec));
+        if (!usable)
+            return std::string("hdart-tools.txt does not give a usable ") + part.name + ": " + *part.path;
+    }
+    return std::string();
+#endif
+}
+
+std::string executableProblem(const std::string &path) {
+#if !defined(_WIN32)
+    (void)path;
+    return "The HD art generator runs on Windows only.";
+#else
+    DWORD type = 0;
+    if (!GetBinaryTypeW(utf8ToWide(path).c_str(), &type)) {
+        const DWORD code = GetLastError();
+        if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND)
+            return "The generator's python is missing: " + path;
+        return "The generator's python is damaged or is not a Windows program (error " + std::to_string(code) +
+               "): " + path;
+    }
+    if (type == SCS_32BIT_BINARY || type == SCS_64BIT_BINARY)
+        return std::string();
+    return "The generator's python is a 16-bit or DOS program, not a Windows one: " + path;
+#endif
+}
+
+std::vector<std::string> generatorArguments(const Tools &tools, const std::string &dataDir,
+                                            const std::string &packageDir, uint64_t id) {
+    return {tools.python, "-I",     "-X",          "utf8",    tools.script,  "--dados",
+            dataDir,      "--saida", packageDir,   "--upscaler", tools.upscaler, "--modelos",
+            tools.models, "--id",    std::to_string(id)};
+}
+
+std::string commandLine(const std::vector<std::string> &args) {
+    std::string line;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i > 0)
+            line += ' ';
+        line += quoteArgument(args[i]);
+    }
+    return line;
+}
+
+bool isWorking(State state) {
+    return state == State::Starting || state == State::Running || state == State::Cancelling;
+}
+
+Status parseStatus(const std::string &text) {
+    Status status;
+    for (const auto &[key, value] : keyValues(text)) {
+        if (key == "state") {
+            State state = State::None;
+            if (parseState(value, state)) {
+                status.state = state;
+                status.hasState = true;
+            }
+        } else if (key == "version") {
+            status.version = value;
+        } else if (key == "id") {
+            parseNumber(value, status.id);
+        } else if (key == "stage") {
+            status.stage = value;
+        } else if (key == "stage_index") {
+            parseNumber(value, status.stageIndex);
+        } else if (key == "stage_count") {
+            parseNumber(value, status.stageCount);
+        } else if (key == "done") {
+            parseNumber(value, status.done);
+        } else if (key == "total") {
+            parseNumber(value, status.total);
+        } else if (key == "units_done") {
+            parseNumber(value, status.unitsDone);
+        } else if (key == "units_total") {
+            parseNumber(value, status.unitsTotal);
+        } else if (key == "elapsed_ms") {
+            parseNumber(value, status.elapsedMs);
+        } else if (key == "eta_ms") {
+            if (parseNumber(value, status.etaMs))
+                status.hasEta = true;
+        } else if (key == "beat") {
+            parseNumber(value, status.beat);
+        } else if (key == "pid") {
+            parseNumber(value, status.pid);
+        } else if (key == "recipe") {
+            parseNumber(value, status.recipe);
+        } else if (key == "failed") {
+            parseNumber(value, status.failed);
+        } else if (key == "error") {
+            status.error = value;
+        }
+    }
+    return status;
+}
+
+void Heartbeat::observe(uint64_t beat, uint64_t nowMs) {
+    if (!seen_ || beat != beat_) {
+        seen_ = true;
+        beat_ = beat;
+        changedAt_ = nowMs;
+    }
+}
+
+bool Heartbeat::stalled(uint64_t nowMs) const {
+    return seen_ && nowMs >= changedAt_ && nowMs - changedAt_ >= kStallMs;
+}
+
+Snapshot makeSnapshot(const Status &status, const Heartbeat &heartbeat, uint64_t nowMs) {
+    Snapshot shown;
+    shown.state = status.state;
+    shown.interrupted = isWorking(status.state) && heartbeat.stalled(nowMs);
+    shown.outdated = status.state == State::Done && status.recipe < kRecipe;
+    shown.id = status.id;
+    shown.stage = status.stage;
+    shown.stageIndex = status.stageIndex;
+    shown.stageCount = status.stageCount;
+    if (status.unitsTotal > 0)
+        shown.percent = status.unitsDone >= status.unitsTotal
+                            ? 100
+                            : static_cast<int>(status.unitsDone * 100 / status.unitsTotal);
+    if (status.total > 0)
+        shown.detail = std::to_string(status.done) + "/" + std::to_string(status.total);
+    shown.hasEta = status.hasEta;
+    shown.etaMs = status.etaMs;
+    shown.elapsedMs = status.elapsedMs;
+    shown.failed = status.failed;
+    shown.error = status.error;
+    return shown;
+}
+
+HdArtJob::HdArtJob(const std::string &settingsPath)
+    : tools_(locateTools(settingsPath, environmentTools())), problem_(toolsProblem(tools_)) {
+    reader_ = std::thread([this] { watch(); });
+}
+
+HdArtJob::~HdArtJob() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_ = true;
+    }
+    wake_.notify_all();
+    if (reader_.joinable())
+        reader_.join();
+    closeProcess(process_); // the generator, if this process started it, carries on
+    process_ = nullptr;
+}
+
+bool HdArtJob::start(const std::string &dataDir, const std::string &packageDir, std::string &error) {
+    if (!available()) {
+        error = problem_;
+        return false;
+    }
+    if (dataDir.empty() || packageDir.empty()) {
+        error = "The game data folder and the package folder are both needed.";
+        return false;
+    }
+    // Relative folders are made absolute here: the generator runs in the work folder, and the watch
+    // may later be asked from another folder.
+    const std::filesystem::path data = absoluteOf(dataDir);
+    const std::filesystem::path package = absoluteOf(packageDir);
+    std::error_code ec;
+    if (!std::filesystem::is_directory(data, ec)) {
+        error = "The game data folder is missing: " + pathToUtf8(data);
+        return false;
+    }
+    const std::filesystem::path work = package / kWorkFolder;
+    std::filesystem::create_directories(work, ec);
+    if (ec) {
+        error = "Could not create " + pathToUtf8(work) + ": " + ec.message();
+        return false;
+    }
+    const std::string workUtf8 = pathToUtf8(work);
+    const uint64_t now = clockMs();
+
+    // A job this process already follows, and that is alive, is not started again.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (workUtf8 == work_ && (process_ || snapshot_.alive))
+            return true;
+    }
+    // A generator that holds the folder's lock is working: it is followed, not duplicated.
+    if (lockHeld(work / kLockFile)) {
+        Status starting;
+        starting.hasState = true;
+        starting.state = State::Starting;
+        follow(workUtf8, starting, now);
+        return true;
+    }
+    // Otherwise the log is opened before anything is removed. A generator started a moment ago holds
+    // it, and is followed instead.
+    GeneratorFiles files;
+    switch (openGeneratorFiles(pathToUtf8(work / kLogFile), files, error)) {
+    case LogOpen::Busy: {
+        Status starting;
+        starting.hasState = true;
+        starting.state = State::Starting;
+        follow(workUtf8, starting, now);
+        return true;
+    }
+    case LogOpen::Failed:
+        return false;
+    case LogOpen::Opened:
+        break;
+    }
+
+    // Nothing is working: clear what the last job left, then start a new one.
+    std::filesystem::remove(work / kStatusFile, ec);
+    std::filesystem::remove(work / kCancelFile, ec);
+    const uint64_t id = newId();
+    const std::string command =
+        commandLine(generatorArguments(tools_, pathToUtf8(data), pathToUtf8(package), id));
+    void *process = launchGenerator(tools_.python, command, workUtf8, files, error);
+    if (!process)
+        return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    closeProcess(process_);
+    process_ = process;
+    ownId_ = id;
+    exitError_.clear();
+    cancelWanted_ = false;
+    stopForced_ = false;
+    work_ = workUtf8;
+    ++generation_;
+    last_ = Status();
+    last_.hasState = true;
+    last_.state = State::Starting;
+    last_.id = id;
+    heartbeat_ = Heartbeat();
+    heartbeat_.observe(0, now);
+    snapshot_ = makeSnapshot(last_, heartbeat_, now);
+    return true;
+}
+
+void HdArtJob::watchPackage(const std::string &packageDir) {
+    if (packageDir.empty())
+        return;
+    const std::string folder = pathToUtf8(absoluteOf(packageDir) / kWorkFolder);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (folder == work_)
+            return;
+    }
+    const uint64_t now = clockMs();
+    Status first;
+    const bool read = readStatus(pathFromUtf8(folder), first);
+    follow(folder, read && first.hasState ? first : Status(), now);
+}
+
+void HdArtJob::follow(const std::string &folder, const Status &first, uint64_t now) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    closeProcess(process_); // a generator this process started, if any, carries on unwatched
+    process_ = nullptr;
+    ownId_ = 0;
+    cancelWanted_ = false;
+    stopForced_ = false;
+    exitError_.clear();
+    work_ = folder;
+    ++generation_;
+    last_ = first;
+    heartbeat_ = Heartbeat();
+    heartbeat_.observe(first.beat, now);
+    snapshot_ = makeSnapshot(last_, heartbeat_, now);
+}
+
+bool HdArtJob::cancel() {
+    std::string folder;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!isWorking(snapshot_.state))
+            return false;
+        folder = work_;
+        cancelWanted_ = true;
+    }
+    if (folder.empty())
+        return false;
+    return writeCancelRequest(pathFromUtf8(folder));
+}
+
+bool HdArtJob::forceStop(std::string &error) {
+#if !defined(_WIN32)
+    error = "The HD art generator runs on Windows only.";
+    return false;
+#else
+    // The job as the client shows it, read under the lock. Nothing is ended unless it is still this job.
+    std::string folder;
+    Status last;
+    uint64_t generation = 0;
+    bool stalled = false;
+    DWORD ownPid = 0;
+    std::unique_ptr<void, decltype(&CloseHandle)> target(nullptr, &CloseHandle);
+    // This client's own generator, hung before its status named a process: its handle is all that is needed.
+    bool silentOwn = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        folder = work_;
+        last = last_;
+        generation = generation_;
+        stalled = heartbeat_.stalled(clockMs());
+        if (process_) {
+            ownPid = GetProcessId(static_cast<HANDLE>(process_));
+            HANDLE copy = nullptr;
+            // Copied under the lock: the reader thread closes process_ when the generator exits.
+            if (last_.pid == 0 && ownId_ != 0 && last_.id == ownId_ &&
+                DuplicateHandle(GetCurrentProcess(), static_cast<HANDLE>(process_), GetCurrentProcess(), &copy, 0,
+                                FALSE, DUPLICATE_SAME_ACCESS)) {
+                target.reset(copy);
+                silentOwn = true;
+            }
+        }
+    }
+    const std::string byHand =
+        " To stop it by hand, end python.exe in Task Manager; the images already made are kept.";
+    if (folder.empty() || !isWorking(last.state)) {
+        error = "No job is working, so there is nothing to stop.";
+        return false;
+    }
+    if (!stalled) {
+        error = "The generator is still reporting, so it is left running.";
+        return false;
+    }
+    const std::filesystem::path work = pathFromUtf8(folder);
+    DWORD pid = ownPid;
+    if (!silentOwn) {
+        if (!lockHeld(work / kLockFile)) {
+            error = "The generator is not running: its lock is free.";
+            return false;
+        }
+        if (last.pid == 0 || last.pid > 0xFFFFFFFFu) {
+            error = "The generator does not say which process it is." + byHand;
+            return false;
+        }
+        pid = static_cast<DWORD>(last.pid);
+        target.reset(OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
+        if (!target) {
+            error = "Could not open process " + std::to_string(pid) + " (error " + std::to_string(GetLastError()) +
+                    ")." + byHand;
+            return false;
+        }
+        // Ended only when it is confirmed: this client's own generator, the configured python, or a python.exe
+        // or pythonw.exe.
+        std::filesystem::path image;
+        bool confirmed = pid == ownPid;
+        if (!confirmed && imageOf(target.get(), image)) {
+            std::error_code ec;
+            confirmed =
+                std::filesystem::equivalent(image, pathFromUtf8(tools_.python), ec) || isPythonImage(image);
+        }
+        if (!confirmed) {
+            error = "Process " + std::to_string(pid) + " is not the generator's python, so it is left running.";
+            return false;
+        }
+    }
+    // The reading above may be a second old. The status is read again, and it must still be the one that
+    // stalled: the same job, process and beat, in a working state.
+    Status fresh;
+    FILETIME written{};
+    const bool read = readStatusAndTime(work / kStatusFile, fresh, written);
+    if (read) {
+        if (!fresh.hasState || !isWorking(fresh.state) || fresh.id != last.id || fresh.pid != last.pid) {
+            error = "The job changed while it was being stopped, so it is left running.";
+            return false;
+        }
+        if (fresh.beat != last.beat) {
+            error = "The generator is still reporting, so it is left running.";
+            return false;
+        }
+    } else if (!silentOwn) {
+        error = "The generator's status could not be read, so it is left running." + byHand;
+        return false;
+    }
+    // The process must have begun before that same status was written.
+    if (!silentOwn && !startedNoLaterThan(target.get(), written)) {
+        error = "Process " + std::to_string(pid) + " began after the generator's last status, so it is left running.";
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // The job must still be the one checked: a job started or changed meanwhile is left running.
+        if (generation != generation_ || last_.id != last.id || last_.pid != last.pid || last_.beat != last.beat) {
+            error = "The job changed while it was being stopped, so it is left running.";
+            return false;
+        }
+        stopForced_ = true;
+    }
+    if (!TerminateProcess(target.get(), 1)) {
+        const DWORD code = GetLastError();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopForced_ = false;
+        }
+        error = "Windows did not end process " + std::to_string(pid) + " (error " + std::to_string(code) + ")." + byHand;
+        return false;
+    }
+    // The process ends at once; waiting here means the lock is free when this returns.
+    WaitForSingleObject(target.get(), 3000);
+    return true;
+#endif
+}
+
+Snapshot HdArtJob::snapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return snapshot_;
+}
+
+// The reader thread: once a second it works out what to show. The disk is read without the lock, so
+// snapshot() never waits for it. A reading is dropped when the watched folder changed while it was
+// made.
+void HdArtJob::watch() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (!stop_) {
+        const std::string folder = work_;
+        if (!folder.empty()) {
+            const uint64_t generation = generation_;
+            // This process's generator is checked for an exit first: a status read after the exit is
+            // the last one it wrote.
+            uint32_t code = 0;
+            if (process_ && processExited(process_, code)) {
+                process_ = nullptr;
+                // An exit that forceStop() caused is not an error: the job is interrupted, and Continue
+                // resumes it.
+                if (code != 0 && code != kAlreadyRunning && !stopForced_)
+                    exitError_ = "The generator stopped with code " + std::to_string(code) + ". See " +
+                                 kLogFile + ".";
+            }
+            const bool owned = process_ != nullptr;
+            const bool wantCancel = cancelWanted_ && isWorking(last_.state) && last_.state != State::Cancelling;
+            lock.unlock();
+
+            const std::filesystem::path work = pathFromUtf8(folder);
+            std::error_code ec;
+            // A request still wanted is written again while its file is missing.
+            if (wantCancel && !std::filesystem::exists(work / kCancelFile, ec))
+                writeCancelRequest(work);
+            Status status;
+            bool read = readStatus(work, status);
+            // Without a generator of this process, the lock tells whether another one runs. A status that
+            // shows working with a free lock is read again: the generator that wrote it has ended, so the
+            // second reading is its final one.
+            bool held = false;
+            if (!owned) {
+                held = lockHeld(work / kLockFile);
+                if (read && isWorking(status.state) && !held)
+                    read = readStatus(work, status);
+            }
+            lock.lock();
+            if (stop_)
+                break;
+            if (folder == work_ && generation == generation_) {
+                const uint64_t now = clockMs();
+                const bool alive = owned || held;
+                const bool statusRead = read && status.hasState;
+                // A generator that holds the lock is working, so a final status it has not replaced yet is stale.
+                const bool statusUsed = statusRead && !(held && !isWorking(status.state));
+                if (statusUsed) {
+                    // Another job took this one's place: its beat and a cancel asked of the old one are not its own.
+                    if (last_.id != 0 && status.id != last_.id) {
+                        heartbeat_ = Heartbeat();
+                        cancelWanted_ = false;
+                    }
+                    last_ = status;
+                    heartbeat_.observe(status.beat, now);
+                } else if (alive && !isWorking(last_.state)) {
+                    // A generator runs but has not written its status yet.
+                    last_ = Status();
+                    last_.hasState = true;
+                    last_.state = State::Starting;
+                    last_.id = ownId_;
+                } else if (!alive && !isWorking(last_.state)) {
+                    last_ = Status(); // no status and no generator: there is no job
+                }
+                // An exit error belongs to the generator this process started. Another job's status, or
+                // another generator's lock, means it is no longer the one shown.
+                if (!exitError_.empty() && ((statusRead && status.id != ownId_) || held))
+                    exitError_.clear();
+
+                Snapshot next = makeSnapshot(last_, heartbeat_, now);
+                next.alive = alive;
+                // A job shown as working, with no generator behind it, is gone: it need not wait out the stall.
+                if (isWorking(next.state) && !alive && statusRead)
+                    next.interrupted = true;
+                if (!exitError_.empty() && next.state != State::Done && next.state != State::Cancelled) {
+                    next.state = State::Error;
+                    next.interrupted = false;
+                    if (next.error.empty())
+                        next.error = exitError_;
+                }
+                // A cancel is no longer wanted once the job is over, or once its generator is gone.
+                if (!isWorking(last_.state) || (statusRead && !alive))
+                    cancelWanted_ = false;
+                snapshot_ = next;
+            }
+        }
+        wake_.wait_for(lock, std::chrono::seconds(1), [this] { return stop_; });
+    }
+}
+
+} // namespace dq8::hdart

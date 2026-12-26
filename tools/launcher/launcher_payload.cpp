@@ -120,6 +120,12 @@ std::optional<Payload> loadPayload(const std::filesystem::path &root, std::strin
     std::error_code recompilerError;
     if (!paths["recompiler"].string.empty() && std::filesystem::is_regular_file(path("recompiler"), recompilerError))
         payload.recompiler = path("recompiler");
+    // Optional, like the recompiler: without it the HD art is unavailable, and the payload loads.
+    std::error_code upscalerError;
+    if (!paths["upscaler"].string.empty() && std::filesystem::is_regular_file(path("upscaler"), upscalerError)) {
+        payload.upscaler = path("upscaler");
+        payload.models = payload.upscaler.parent_path() / "models";
+    }
     for (const char *name : kToolOrder) {
         const JsonValue &version = manifest["versions"][name];
         if (version.kind == JsonValue::Kind::String)

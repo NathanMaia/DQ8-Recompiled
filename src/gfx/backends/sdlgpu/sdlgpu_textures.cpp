@@ -2,6 +2,7 @@
 
 #include "gfx/backends/sdlgpu/sdlgpu_device.h"
 #include "gfx/backends/sdlgpu/sdlgpu_targets.h"
+#include "gfx/gs/gs_texture_pack.h"
 #include "runtime/gs/ps2_gs_memory.h"
 
 #include <algorithm>
@@ -277,47 +278,17 @@ constexpr uint32_t kTileSize = 16u;
 
 uint32_t tilesAcross(uint32_t width) { return (width + kTileSize - 1u) / kTileSize; }
 
-// hashBytes, with each word folded back into the low bits after the multiply.
-// A multiply by an odd constant never moves bit 63 of its input anywhere lower,
-// so a change in one texel's alpha (bit 63 of its word) cancelled against the
-// same change in another row and left the tile hash equal: a stale GPU copy.
-// hashBytes itself stays as it is; it hashes whole textures for identity.
-uint64_t hashTileBytes(uint64_t hash, const uint8_t *data, size_t size) {
-    size_t i = 0;
-    for (; i + 8u <= size; i += 8u) {
-        uint64_t word;
-        std::memcpy(&word, data + i, sizeof(word));
-        hash = (hash ^ word) * 1099511628211ull;
-        hash ^= hash >> 32u;
-    }
-    for (; i < size; ++i)
-        hash = (hash ^ data[i]) * 1099511628211ull;
-    return hash;
-}
-
-// Hash of the tile whose top-left texel is (tx, ty), read from `rgba`, which holds
-// `rect` (tile-aligned) row by row. The tile must lie inside `rect`.
-uint64_t hashTile(const uint8_t *rgba, const GsRegion &rect, uint32_t tx, uint32_t ty) {
-    const uint32_t endX = std::min(tx + kTileSize, rect.x1);
-    const uint32_t endY = std::min(ty + kTileSize, rect.y1);
-    const size_t rowBytes = static_cast<size_t>(endX - tx) * 4u;
-    uint64_t hash = kHashSeed;
-    for (uint32_t y = ty; y < endY; ++y)
-        hash = hashTileBytes(hash, rgba + (static_cast<size_t>(y - rect.y0) * rect.width() + (tx - rect.x0)) * 4u,
-                             rowBytes);
-    return hash;
-}
-
+// Tile hashes are gsTexturePackTileHash (gs_texture_pack.h), the function the HD
+// texture pack keys its regions by, so a region's key comes from these values.
 // Replaces `tiles` with the hashes of a whole texture of `width` x `height`
 // held in `rgba`, one row of width texels after another.
 void hashWholeTiles(uint32_t width, uint32_t height, const uint8_t *rgba, std::vector<uint64_t> &tiles) {
-    const GsRegion whole{0u, 0u, width, height};
     const uint32_t across = tilesAcross(width);
     tiles.assign(static_cast<size_t>(across) * tilesAcross(height), 0u);
     for (uint32_t ty = 0u; ty < height; ty += kTileSize)
         for (uint32_t tx = 0u; tx < width; tx += kTileSize)
             tiles[static_cast<size_t>(ty / kTileSize) * across + tx / kTileSize] =
-                hashTile(rgba, whole, tx, ty);
+                gsTexturePackTileHash(rgba, width, height, tx, ty);
 }
 } // namespace
 
@@ -326,6 +297,7 @@ GsTextureCache::GsTextureCache(SdlGpuDevice &device, GsVram &vram, GsTargetCache
 
 GsTextureCache::~GsTextureCache() {
     reset();
+    releaseButtonIconBuffer();
 }
 
 void GsTextureCache::reset() {
@@ -334,6 +306,7 @@ void GsTextureCache::reset() {
     m_pendingUploadBytes.clear();
     m_pendingIndex8.clear();
     m_pendingIndex8SourcePages.reset();
+    m_pendingIcons.clear();
     for (auto &vec : m_texelPageEntries)
         vec.clear();
     for (auto &vec : m_clutPageEntries)
@@ -612,6 +585,7 @@ SDL_GPUTexture *GsTextureCache::acquire(const GSDrawState &state, std::string &e
         if (outDeferredDirty)
             *outDeferredDirty = found->second.dirty;
         m_lastSerial = found->second.serial;
+        applyButtonIcons(key, found->second);
         return found->second.texture;
     }
 
@@ -632,6 +606,7 @@ SDL_GPUTexture *GsTextureCache::acquire(const GSDrawState &state, std::string &e
     if (entry.serial == 0u)
         entry.serial = ++m_serialClock;
     m_lastSerial = entry.serial;
+    applyButtonIcons(key, entry);
     SDL_GPUTexture *texture = entry.texture;
     auto [inserted, ok] = m_entries.emplace(key, std::move(entry));
     if (ok) {
@@ -651,6 +626,122 @@ SDL_GPUTexture *GsTextureCache::acquire(const GSDrawState &state, std::string &e
         m_activeClutPages |= ptr->clutPages;
     }
     return texture;
+}
+
+bool GsTextureCache::readFourBitAtlas(const GSDrawState &state, uint32_t rows,
+                                      std::vector<uint8_t> &indices,
+                                      std::array<uint32_t, 16> &colours, std::string &error) {
+    const GsTextureKey key = keyFor(state);
+    const uint32_t psm = key.psm & 0x3fu;
+    if (psm != GS_PSM_T4HH && psm != GS_PSM_T4HL) {
+        error = "hd font: texture is not PSMT4HH or PSMT4HL";
+        return false;
+    }
+    const uint32_t width = key.width;
+    const uint32_t height = std::min(rows, key.height);
+    if (height == 0u) {
+        error = "hd font: no rows to read";
+        return false;
+    }
+    GsRegion region;
+    region.x0 = 0u;
+    region.y0 = 0u;
+    region.x1 = width;
+    region.y1 = height;
+    if (!resolveSource(key, region, error))
+        return false;
+
+    // The index is the top (HH) or the bits 24 to 27 (HL) of each CT32 word,
+    // as expandInto reads it.
+    const uint32_t shift = psm == GS_PSM_T4HH ? 28u : 24u;
+    m_rawRow.resize(static_cast<size_t>(width) * 4u);
+    auto *const words = reinterpret_cast<uint32_t *>(m_rawRow.data());
+    indices.resize(static_cast<size_t>(width) * height);
+    for (uint32_t y = 0u; y < height; ++y) {
+        GSMem::ReadRowCT32(m_vram.data(), key.tbp0, key.tbw, 0u, y, width, m_rawRow.data());
+        for (uint32_t x = 0u; x < width; ++x)
+            indices[static_cast<size_t>(y) * width + x] =
+                static_cast<uint8_t>((words[x] >> shift) & 0x0fu);
+    }
+    buildPalette(key);
+    for (uint32_t i = 0u; i < 16u; ++i)
+        colours[i] = m_clutRgba[i];
+    return true;
+}
+
+bool GsTextureCache::readRgbaTexture(const GSDrawState &state, uint32_t width, uint32_t height,
+                                     std::vector<uint8_t> &rgba, std::string &error) {
+    const GsTextureKey key = keyFor(state);
+    if ((key.psm & 0x3fu) != GS_PSM_T8 || key.width != width || key.height != height) {
+        error = "hd hud: texture is not an 8-bit atlas of the expected size";
+        return false;
+    }
+    GsRegion region;
+    region.x0 = 0u;
+    region.y0 = 0u;
+    region.x1 = width;
+    region.y1 = height;
+    if (!resolveSource(key, region, error))
+        return false;
+    // The texel hash is not wanted here: the HUD keys its textures by its own
+    // cell hash, so expand() only has to produce the texels.
+    expand(key, region, false);
+    rgba.assign(m_staging.begin(), m_staging.end());
+    return true;
+}
+
+bool GsTextureCache::readRgbaRegion(const GSDrawState &state, const GsRegion &rect,
+                                    std::vector<uint8_t> &rgba, std::string &error) {
+    const GsTextureKey key = keyFor(state);
+    if (rect.empty() || rect.x1 > key.width || rect.y1 > key.height) {
+        error = "hd texture: region lies outside its texture";
+        return false;
+    }
+    if (!resolveSource(key, rect, error))
+        return false;
+    expand(key, rect, false);
+    rgba.assign(m_staging.begin(), m_staging.end());
+    return true;
+}
+
+GsTextureCache::TileHashes GsTextureCache::tileHashesFor(const GSDrawState &state, const GsRegion &rect,
+                                                         std::vector<uint64_t> &hashes) const {
+    const GsTextureKey key = keyFor(state);
+    const auto found = m_entries.find(key);
+    if (found == m_entries.end() || rect.empty() || rect.x1 > key.width || rect.y1 > key.height)
+        return TileHashes::Dirty;
+    const Entry &entry = found->second;
+    if (entry.dirty.intersects(rect))
+        return TileHashes::Dirty;
+    // The tile hashes cover whole tiles of the texture's grid, clipped only at its right and
+    // bottom edges. A rect that starts inside a tile, or ends inside one short of the edge,
+    // cannot be keyed from them: its texels are read instead (readRgbaRegion).
+    const bool wholeTiles = rect.x0 % kTileSize == 0u && rect.y0 % kTileSize == 0u &&
+                            (rect.x1 % kTileSize == 0u || rect.x1 == key.width) &&
+                            (rect.y1 % kTileSize == 0u || rect.y1 == key.height);
+    if (!wholeTiles || entry.tiles.empty())
+        return TileHashes::Unknown;
+    const uint32_t across = tilesAcross(key.width);
+    hashes.clear();
+    for (uint32_t ty = rect.y0; ty < rect.y1; ty += kTileSize)
+        for (uint32_t tx = rect.x0; tx < rect.x1; tx += kTileSize)
+            hashes.push_back(entry.tiles[static_cast<size_t>(ty / kTileSize) * across + tx / kTileSize]);
+    return TileHashes::Known;
+}
+
+bool GsTextureCache::buttonIconsOverlap(const GSDrawState &state, const GsRegion &rect) const {
+    if (m_buttonIcons == GsButtonIcons::Original || m_iconRegions.empty() || rect.empty())
+        return false;
+    const auto found = m_entries.find(keyFor(state));
+    // The icons are on the texels only once they were queued for the current serial.
+    if (found == m_entries.end() || found->second.iconSerial != found->second.serial)
+        return false;
+    for (const IconRegion &icon : m_iconRegions) {
+        if (rect.x0 < icon.x + icon.width && icon.x < rect.x1 && rect.y0 < icon.y + icon.height &&
+            icon.y < rect.y1)
+            return true;
+    }
+    return false;
 }
 
 // Expands one texel rectangle into m_staging as tightly packed RGBA8 rows of
@@ -980,11 +1071,91 @@ bool GsTextureCache::hasPendingCpuFor(SDL_GPUTexture *texture) const {
     for (const PendingUpload &item : m_pendingUploads)
         if (item.texture == texture)
             return true;
+    return hasPendingIconFor(texture);
+}
+
+bool GsTextureCache::hasPendingIconFor(SDL_GPUTexture *texture) const {
+    for (const PendingIcon &item : m_pendingIcons)
+        if (item.texture == texture)
+            return true;
     return false;
 }
 
+void GsTextureCache::setButtonIcons(GsButtonIcons style) {
+    if (style == m_buttonIcons)
+        return;
+    m_pendingIcons.clear();
+    releaseButtonIconBuffer();
+    m_buttonIcons = style;
+    if (style == GsButtonIcons::Original || !m_device.valid())
+        return;
+
+    // Each cell starts on a 256-byte boundary, as the texel uploads do.
+    const std::vector<GsButtonIcon> icons = gsButtonIcons(style);
+    size_t total = 0u;
+    for (const GsButtonIcon &icon : icons) {
+        const size_t offset = (total + 255u) & ~size_t(255u);
+        m_iconRegions.push_back({icon.x, icon.y, icon.width, icon.height, static_cast<uint32_t>(offset)});
+        total = offset + icon.rgba.size();
+    }
+
+    SDL_GPUDevice *device = m_device.handle();
+    SDL_GPUTransferBufferCreateInfo info{};
+    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    info.size = static_cast<uint32_t>(total);
+    m_iconBuffer = SDL_CreateGPUTransferBuffer(device, &info);
+    if (!m_iconBuffer) {
+        std::fprintf(stderr, "[gfx] button icons unavailable: SDL_CreateGPUTransferBuffer: %s\n",
+                     SDL_GetError());
+        m_iconRegions.clear();
+        return;
+    }
+    void *mapped = SDL_MapGPUTransferBuffer(device, m_iconBuffer, false);
+    if (!mapped) {
+        std::fprintf(stderr, "[gfx] button icons unavailable: SDL_MapGPUTransferBuffer: %s\n",
+                     SDL_GetError());
+        releaseButtonIconBuffer();
+        return;
+    }
+    for (size_t i = 0u; i < icons.size(); ++i)
+        std::memcpy(static_cast<uint8_t *>(mapped) + m_iconRegions[i].offset, icons[i].rgba.data(),
+                    icons[i].rgba.size());
+    SDL_UnmapGPUTransferBuffer(device, m_iconBuffer);
+}
+
+void GsTextureCache::releaseButtonIconBuffer() {
+    if (m_iconBuffer && m_device.valid())
+        SDL_ReleaseGPUTransferBuffer(m_device.handle(), m_iconBuffer);
+    m_iconBuffer = nullptr;
+    m_iconRegions.clear();
+}
+
+void GsTextureCache::applyButtonIcons(const GsTextureKey &key, Entry &entry) {
+    if (m_buttonIcons == GsButtonIcons::Original || !m_iconBuffer || !entry.texture)
+        return;
+    if (entry.iconSerial == entry.serial)
+        return;
+    if ((key.psm & 0x3fu) != GS_PSM_T8 || key.width != kButtonAtlasWidth ||
+        key.height != kButtonAtlasHeight)
+        return;
+    if (!m_buttonIconsAnyAtlas) {
+        if (entry.identity.clut != kButtonAtlasClutIdentity)
+            return;
+        if (entry.identity.texels != 0u && entry.identity.texels != kButtonAtlasTexelIdentity)
+            return;
+    }
+    // Zero when the texels came from a render target, or after a partial update
+    // cleared the whole-texture hash. Then the palette alone does not identify
+    // the atlas, so it must also sit at its own base address.
+    if (entry.identity.texels == 0u && key.tbp0 != kButtonAtlasTbp0)
+        return;
+    for (uint32_t i = 0u; i < m_iconRegions.size(); ++i)
+        m_pendingIcons.push_back({entry.texture, i});
+    entry.iconSerial = entry.serial;
+}
+
 bool GsTextureCache::recordUploads(SDL_GPUCommandBuffer *commands, std::string &error) {
-    if (m_pendingUploads.empty() && m_pendingIndex8.empty())
+    if (m_pendingUploads.empty() && m_pendingIndex8.empty() && m_pendingIcons.empty())
         return true;
     if (!m_pendingUploads.empty()) {
         SDL_GPUDevice *device = m_device.handle();
@@ -1042,11 +1213,37 @@ bool GsTextureCache::recordUploads(SDL_GPUCommandBuffer *commands, std::string &
         m_pendingIndex8.clear();
         m_pendingIndex8SourcePages.reset();
     }
+    // Last, so the icon cells survive whatever texels were written before them.
+    if (!m_pendingIcons.empty()) {
+        SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
+        if (!copy) {
+            error = std::string("SDL_BeginGPUCopyPass(button icons): ") + SDL_GetError();
+            return false;
+        }
+        for (const PendingIcon &item : m_pendingIcons) {
+            const IconRegion &icon = m_iconRegions[item.region];
+            SDL_GPUTextureTransferInfo source{};
+            source.transfer_buffer = m_iconBuffer;
+            source.offset = icon.offset;
+            source.pixels_per_row = icon.width;
+            source.rows_per_layer = icon.height;
+            SDL_GPUTextureRegion destination{};
+            destination.texture = item.texture;
+            destination.x = icon.x;
+            destination.y = icon.y;
+            destination.w = icon.width;
+            destination.h = icon.height;
+            destination.d = 1u;
+            SDL_UploadToGPUTexture(copy, &source, &destination, false);
+        }
+        SDL_EndGPUCopyPass(copy);
+        m_pendingIcons.clear();
+    }
     return true;
 }
 
 bool GsTextureCache::flushUploads(std::string &error, bool forceStandalone) {
-    if (m_pendingUploads.empty() && m_pendingIndex8.empty())
+    if (m_pendingUploads.empty() && m_pendingIndex8.empty() && m_pendingIcons.empty())
         return true;
     SDL_GPUDevice *device = m_device.handle();
     if (!device)
@@ -1636,7 +1833,8 @@ bool GsTextureCache::updateTiles(const GsTextureKey &key, Entry &entry, const Gs
     for (uint32_t ty = tiles.y0; ty < tiles.y1; ty += kTileSize) {
         for (uint32_t tx = tiles.x0; tx < tiles.x1; tx += kTileSize) {
             uint64_t &slot = entry.tiles[static_cast<size_t>(ty / kTileSize) * across + tx / kTileSize];
-            const uint64_t hash = hashTile(m_staging.data(), tiles, tx, ty);
+            const uint64_t hash = gsTexturePackTileHash(m_staging.data(), tiles.width(), tiles.height(),
+                                                        tx - tiles.x0, ty - tiles.y0);
             if (hash != slot) {
                 slot = hash;
                 changed = true;

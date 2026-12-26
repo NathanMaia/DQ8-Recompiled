@@ -11,6 +11,7 @@
 
 #include "gfx/backends/sdlgpu/sdlgpu_device.h"
 #include "gfx/backends/sdlgpu/sdlgpu_targets.h"
+#include "gfx/gs/gs_button_icons.h"
 #include "gfx/gs/gs_vram.h"
 
 #include "runtime/gs/gs_types.h"
@@ -132,7 +133,18 @@ public:
 
     void setDeferredUploads(bool enabled) { m_deferredUploads = enabled; }
     void setTimingEnabled(bool enabled) { m_timingEnabled = enabled; }
-    bool hasPendingUploads() const { return !m_pendingUploads.empty() || !m_pendingIndex8.empty(); }
+    // Replacement art for the button atlas. Changing the style releases the
+    // icon upload buffer and drops queued icon writes, so callers reset() the
+    // cache first; textures built afterwards get the new art.
+    void setButtonIcons(GsButtonIcons style);
+    GsButtonIcons buttonIcons() const { return m_buttonIcons; }
+    // Tests only: skips the palette and texel hashes, so any 256x256 8-bit
+    // texture counts as the button atlas. A texture with no texel hash still
+    // has to sit at the atlas's base address.
+    void setButtonIconsAnyAtlasForTests(bool any) { m_buttonIconsAnyAtlas = any; }
+    bool hasPendingUploads() const {
+        return !m_pendingUploads.empty() || !m_pendingIndex8.empty() || !m_pendingIcons.empty();
+    }
     bool hasPendingIndex8() const { return !m_pendingIndex8.empty(); }
     bool pendingIndex8Touches(const GsPageSet &pages) const {
         return (m_pendingIndex8SourcePages & pages).any();
@@ -158,6 +170,45 @@ public:
     // Pages a draw state's texture would be built from, so a caller can tell
     // whether queued work still owes it content.
     GsPageSet sourcePagesFor(const GSDrawState &state) const;
+
+    // For the HD text font: the top `rows` rows of the PSMT4HH or PSMT4HL
+    // texture the draw state reads, one 4-bit index per byte, and the 16
+    // colours its CLUT resolves to (RGBA8, alpha on the GS scale). Read from
+    // local memory, so it does not depend on the texture's serial. False with
+    // `error` set when the read cannot be made.
+    bool readFourBitAtlas(const GSDrawState &state, uint32_t rows, std::vector<uint8_t> &indices,
+                          std::array<uint32_t, 16> &colours, std::string &error);
+
+    // For the HD HUD: the whole width x height 8-bit texture the draw state reads,
+    // as RGBA8 rows from the top, expanded through its CLUT with alpha as the CLUT
+    // gives it. Read from local memory, as readFourBitAtlas is. False with `error`
+    // set when the texture is not that size and format, or the read cannot be made.
+    bool readRgbaTexture(const GSDrawState &state, uint32_t width, uint32_t height,
+                         std::vector<uint8_t> &rgba, std::string &error);
+
+    // For the HD texture pack: the texels of `rect` of the texture the draw state
+    // reads, as RGBA8 rows, expanded as the cache builds them (alpha on the GS scale).
+    // Read from local memory. False with `error` set when the read cannot be made.
+    bool readRgbaRegion(const GSDrawState &state, const GsRegion &rect,
+                        std::vector<uint8_t> &rgba, std::string &error);
+
+    // For the HD texture pack: the tile hashes (see Entry::tiles) of the 16-aligned
+    // `rect` of the texture the draw state reads, in row order, as the texture the last
+    // acquire() returned holds them. Known fills `hashes`; Unknown means the texture has
+    // no tile hashes (expanded from a target, or a partial build), so the texels must be
+    // read; Dirty means the rect, or the texture, is not current yet (a deferred upload
+    // touches it), so it must not be keyed at all. Unknown also covers a rect that
+    // does not start on a tile, or ends inside one short of the texture's edge: the
+    // tile hashes cannot key it, so its texels are read.
+    enum class TileHashes : uint8_t { Known, Unknown, Dirty };
+    TileHashes tileHashesFor(const GSDrawState &state, const GsRegion &rect,
+                             std::vector<uint64_t> &hashes) const;
+
+    // For the HD texture pack: true when `rect` of the texture the draw state reads crosses
+    // a button icon cell that is drawn over the texels the texture holds now. Only the
+    // button atlas carries icons, with a style other than Original. A replacement there
+    // would replace the icon with the PS2 art, so the caller keeps the PS2 texels.
+    bool buttonIconsOverlap(const GSDrawState &state, const GsRegion &rect) const;
 
 private:
     struct Entry {
@@ -191,6 +242,9 @@ private:
         bool renderable = false;
         // See lastSerial(). Assigned by acquire() and update(), never reused.
         uint64_t serial = 0u;
+        // The serial the button icons were last queued for. Equal to serial
+        // when the cells already hold the icons for the current texels.
+        uint64_t iconSerial = 0u;
         // Hash of each 16x16 tile of the converted RGBA the GPU texture holds,
         // in tile raster order. A partial update converts only the tiles its
         // region touches and compares them here, so the serial moves only when
@@ -246,7 +300,12 @@ private:
     bool uploadRegion(SDL_GPUTexture *texture, const GsRegion &region, std::string &error);
     bool queueOrUploadRegion(SDL_GPUTexture *texture, const GsRegion &region, std::string &error);
     bool hasPendingIndex8For(SDL_GPUTexture *texture) const;
+    bool hasPendingIconFor(SDL_GPUTexture *texture) const;
     bool hasPendingCpuFor(SDL_GPUTexture *texture) const;
+    // Queues the button icon cells over `entry` when it is the button atlas
+    // and its texels changed since the icons were last queued.
+    void applyButtonIcons(const GsTextureKey &key, Entry &entry);
+    void releaseButtonIconBuffer();
     bool ensureBatchUploadBuffer(size_t bytes, std::string &error);
     // Transfer buffers come from a fence-guarded pool: the movie path uploads
     // dozens of regions a frame, and creating a fresh buffer per region spent
@@ -301,6 +360,26 @@ private:
     std::vector<PendingIndex8> m_pendingIndex8;
     std::vector<SdlGpuDevice::Index8Expand> m_index8Batch;
     GsPageSet m_pendingIndex8SourcePages{};
+    // Icon cells to copy over a texture. Recorded after every other write, so
+    // the cells end up showing the icons whatever was uploaded before them.
+    struct IconRegion {
+        uint32_t x = 0u;
+        uint32_t y = 0u;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint32_t offset = 0u;
+    };
+    struct PendingIcon {
+        SDL_GPUTexture *texture = nullptr;
+        uint32_t region = 0u;
+    };
+    std::vector<PendingIcon> m_pendingIcons;
+    std::vector<IconRegion> m_iconRegions;
+    // Holds every icon's texels for the current style. Written once per style
+    // and never remapped, so no fence guards it.
+    SDL_GPUTransferBuffer *m_iconBuffer = nullptr;
+    GsButtonIcons m_buttonIcons = GsButtonIcons::Original;
+    bool m_buttonIconsAnyAtlas = false;
     SDL_GPUTransferBuffer *m_batchUpload = nullptr;
     uint32_t m_batchUploadCapacity = 0u;
     uint32_t m_batchUploadCursor = 0u;

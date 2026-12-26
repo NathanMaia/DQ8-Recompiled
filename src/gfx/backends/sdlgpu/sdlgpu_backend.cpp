@@ -2,10 +2,14 @@
 
 #include "gfx/backends/sdlgpu/sdlgpu_device.h"
 #include "gfx/backends/sdlgpu/sdlgpu_input.h"
+#include "gfx/backends/sdlgpu/sdlgpu_hdfont.h"
+#include "gfx/backends/sdlgpu/sdlgpu_hdicons.h"
 #include "gfx/backends/sdlgpu/sdlgpu_scalefx.h"
 #include "gfx/backends/sdlgpu/sdlgpu_targets.h"
+#include "gfx/backends/sdlgpu/sdlgpu_texpack.h"
 #include "gfx/backends/sdlgpu/sdlgpu_textures.h"
 #include "gfx/backends/sdlgpu/sdlgpu_video.h"
+#include "gfx/gs/gs_anisotropy.h"
 #include "gfx/gs/gs_sprite_map.h"
 #include "gfx/gs/gs_state.h"
 #include "gfx/gs/gs_transfer.h"
@@ -30,6 +34,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 // Debug accounting published by ps2xRuntime's GIF frontend (gs_frontend.cpp).
@@ -498,12 +503,11 @@ bool fastFeedbackEnabled() {
     return enabled;
 }
 
+// Read on every call, as DQ8_GFX_DISABLE_GPU_COMPOSE is, so a test can take the
+// unfused path and the fused one in turn within one process.
 bool fusedBlurDisabled() {
-    static const bool disabled = [] {
-        const char *value = std::getenv("DQ8_GFX_DISABLE_FUSED_BLUR");
-        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
-    }();
-    return disabled;
+    const char *value = std::getenv("DQ8_GFX_DISABLE_FUSED_BLUR");
+    return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
 }
 
 // The kernel goes to bits 8-9 of control[0], which gs_draw.frag reads as
@@ -515,6 +519,18 @@ uint32_t smooth2dKernel(SdlGpuSmooth2d mode) {
     case SdlGpuSmooth2d::Mmpx: return 2u;
     case SdlGpuSmooth2d::ScaleFx: return 3u;
     default: return 1u;
+    }
+}
+
+// The anisotropic tap count as log2, for bits 13-15 of control[0]: 2x takes 2
+// taps and 16x takes 16. gs_draw.frag clamps it to 1..4.
+uint32_t anisotropyLog2(SdlGpuAnisotropy level) {
+    switch (level) {
+    case SdlGpuAnisotropy::X2: return 1u;
+    case SdlGpuAnisotropy::X4: return 2u;
+    case SdlGpuAnisotropy::X8: return 3u;
+    case SdlGpuAnisotropy::X16: return 4u;
+    default: return 0u;
     }
 }
 
@@ -653,6 +669,35 @@ bool sampledTextureBounds(const GSPrimitiveBatch &batch, GsRegion &outRegion) {
                  static_cast<uint32_t>(hiU) + 1u, static_cast<uint32_t>(hiV) + 1u};
     return !outRegion.empty();
 }
+
+// The text of an environment variable, empty when it is unset.
+std::string envText(const char *name) {
+    const char *value = std::getenv(name);
+    return value ? std::string(value) : std::string();
+}
+
+// One sprite drawn from an HD texture pack replacement (sdlgpu_texpack.h). `texture` is
+// null when the sprite keeps the PS2's texels.
+struct HdTexDraw {
+    SDL_GPUTexture *texture = nullptr;
+    // Texel density of the replacement, and its texel grid: the region plus its border.
+    uint32_t scale = 1u;
+    uint32_t gridWidth = 1u;
+    uint32_t gridHeight = 1u;
+    // Moves the sprite's texels onto that grid: one texel before the region, on both axes.
+    float shiftU = 0.0f;
+    float shiftV = 0.0f;
+    bool linear = false;
+    // True for an HD button icon (sdlgpu_hdicons.h), not a pack texture.
+    bool icon = false;
+    // True for a part read of a parcial region: the sprite samples only the grid texels
+    // [clampMin, clampMax] (inclusive) it reads, and the taps clamp to them.
+    bool partial = false;
+    uint32_t clampMinU = 0u;
+    uint32_t clampMaxU = 0u;
+    uint32_t clampMinV = 0u;
+    uint32_t clampMaxV = 0u;
+};
 
 } // namespace
 
@@ -855,6 +900,63 @@ struct SdlGpuBackend::Impl {
     uint32_t scaleFxRendersThisFrame = 0u;
     static constexpr uint32_t kScaleFxMaxRendersPerFrame = 2u;
 
+    // HD text font (sdlgpu_hdfont.h). Created on first use, after the device;
+    // released where ScaleFX is. At most one texture is built a frame.
+    std::unique_ptr<SdlGpuHdFont> hdFont;
+    uint32_t hdFontBuildsThisFrame = 0u;
+    static constexpr uint32_t kHdFontMaxBuildsPerFrame = 1u;
+    // Serials whose build waited for the frame's limit: their draws keep the
+    // PS2 atlas without re-reading it, and the next frame tries again.
+    std::vector<uint64_t> hdFontDeferredSerials;
+    bool hdFontFailureReported = false;
+    // Hashes of unknown atlases already reported, so each is named once.
+    std::vector<uint64_t> hdFontReportedAtlases;
+
+    // HD HUD (sdlgpu_hdfont.h): the menu's 256 x 256 8-bit atlas. Created on first
+    // use, released where the HD font is. At most one texture is built a frame.
+    std::unique_ptr<SdlGpuHdHud> hdHud;
+    uint32_t hdHudBuildsThisFrame = 0u;
+    static constexpr uint32_t kHdHudMaxBuildsPerFrame = 1u;
+    std::vector<uint64_t> hdHudDeferredSerials;
+    bool hdHudFailureReported = false;
+    bool hdHudFontReported = false;
+
+    // HD button icons (sdlgpu_hdicons.h): made per style and scale on first use, released
+    // where the HD HUD is.
+    std::unique_ptr<SdlGpuHdIcons> hdIcons;
+    bool hdIconsFailureReported = false;
+
+    // HD texture pack (sdlgpu_texpack.h). Made on first use, when the option is on or a
+    // capture folder is set. Until then the folder, capture folder and loading mode wait
+    // here. The memo answers, per texture serial and cell, the key of a region whose tile
+    // hashes the cache does not hold; a region is read at most kHdTexMaxReadsPerFrame times a
+    // frame. A cell past that limit keeps its PS2 texels for the frame.
+    std::unique_ptr<SdlGpuTexturePack> hdTexPack;
+    std::atomic<bool> hdTexturesEnabled{false};
+    // Set when the option turns on. The next use makes the pack again if its regions file
+    // failed to load (ensureHdTexPack); a pack that loaded is kept.
+    std::atomic<bool> hdTexReloadRequested{false};
+    // Set by requestHdTexturePackRefresh; taken at the start of the next frame (refreshHdTexturePack).
+    std::atomic<bool> hdTexRefreshRequested{false};
+    // Set by requestHdTexturePackReload; taken at the start of the next frame (dropHdTexturePack), so
+    // the pack is read again from its folder with no texture kept.
+    std::atomic<bool> hdTexFullReloadRequested{false};
+    // Counts the calls of requestHdTexturePackReload, for the tests (hdTextureReloadRequestsForTests).
+    std::atomic<uint64_t> hdTexReloadRequests{0};
+    std::string hdTexFolder;
+    std::string hdTexCaptureFolder = envText("DQ8_HD_TEXTURES_CAPTURE");
+    bool hdTexSynchronous = false;
+    // The pack's budgets: the defaults, or what a test set (setHdTextureLimitsForTests).
+    SdlGpuTexturePackLimits hdTexLimits;
+    // Tests only: the loader thread takes no request while this is set (setHdTextureLoaderPausedForTests).
+    bool hdTexLoaderPaused = false;
+    uint32_t hdTexReadsThisFrame = 0u;
+    // A frame reads one region for each cell it draws from a render target (no tile hashes).
+    // The limit is above the cells a HUD frame draws. A cell past it keeps its PS2 texels for
+    // that frame, which shows as flicker.
+    static constexpr uint32_t kHdTexMaxReadsPerFrame = 256u;
+    std::unordered_map<uint64_t, uint64_t> hdTexKeyMemo;
+
     // Runs the video enhancer on a detected frame. Returns false on an error
     // (lastError is set). On success `out` is the enhanced texture, or nullptr
     // to draw the source unfiltered.
@@ -930,7 +1032,495 @@ struct SdlGpuBackend::Impl {
         return true;
     }
 
+    // HD text font for a 4-bit text atlas that a sprite draws. `out` is the
+    // re-rendered texture, or nullptr to draw the atlas as the PS2 made it. The
+    // memo answers every later draw that reads the same serial. A build first
+    // records the queued draws, and only one is made a frame: a frame that finds
+    // the limit reached draws the PS2 atlas and tries again next frame. False on
+    // an error (lastError is set).
+    bool hdFontTexture(const GSDrawState &state, uint64_t serial, SDL_GPUTexture *&out) {
+        out = nullptr;
+        if (!hdFont)
+            hdFont = std::make_unique<SdlGpuHdFont>(device);
+        if (hdFont->failed() || hdFont->remembered(serial, out))
+            return true;
+        if (std::find(hdFontDeferredSerials.begin(), hdFontDeferredSerials.end(), serial) !=
+            hdFontDeferredSerials.end())
+            return true;
+
+        std::vector<uint8_t> indices;
+        std::array<uint32_t, 16> colours{};
+        std::string error;
+        if (!textures->readFourBitAtlas(state, kHdFontRegionH, indices, colours, error))
+            return setError(std::move(error));
+        HdFontPalette palette{};
+        for (size_t i = 0u; i < palette.size(); ++i) {
+            palette[i].r = static_cast<uint8_t>(colours[i]);
+            palette[i].g = static_cast<uint8_t>(colours[i] >> 8u);
+            palette[i].b = static_cast<uint8_t>(colours[i] >> 16u);
+            palette[i].a = static_cast<uint8_t>(colours[i] >> 24u);
+        }
+        HdFontSource source;
+        source.atlas = indices;
+        source.atlasWidth = kHdFontAtlasSide;
+        source.format = HdFontIndexFormat::Byte;
+        const uint64_t regionHash = hdFontRegionHash(source, palette);
+        const uint64_t palHash = SdlGpuHdFont::paletteHash(palette);
+        if (SDL_GPUTexture *known = hdFont->find(regionHash, palHash)) {
+            hdFont->remember(serial, known);
+            out = known;
+            return true;
+        }
+        if (!hdFont->recognised(regionHash)) {
+            if (std::find(hdFontReportedAtlases.begin(), hdFontReportedAtlases.end(), regionHash) ==
+                hdFontReportedAtlases.end()) {
+                hdFontReportedAtlases.push_back(regionHash);
+                std::fprintf(stderr,
+                             "[hdfont] unknown text atlas %016llx (psm %02x, cbp %04x): not replaced\n",
+                             static_cast<unsigned long long>(regionHash), state.context.tex0.psm,
+                             state.context.tex0.cbp);
+            }
+            hdFont->remember(serial, nullptr);
+            return true;
+        }
+        if (hdFontBuildsThisFrame >= kHdFontMaxBuildsPerFrame) {
+            hdFontDeferredSerials.push_back(serial);
+            return true;
+        }
+
+        const HdFontResult result = hdFontUpscale(source, palette, hdFont->faces());
+        if (result.status != HdFontStatus::Ok) {
+            // A palette with more than one colour is not single-colour text, so
+            // the atlas keeps the PS2 art. That is not a failure to report.
+            if (result.status == HdFontStatus::BadSource && !hdFontFailureReported) {
+                hdFontFailureReported = true;
+                std::fprintf(stderr, "[gfx] HD font unavailable: the text atlas does not fit its region\n");
+            }
+            hdFont->remember(serial, nullptr);
+            return true;
+        }
+
+        // Draws already queued may sample the textures a full cache drops.
+        if (!batches.empty() && !flushDraws())
+            return false;
+        if (hdFont->full())
+            hdFont->release();
+        SDL_GPUCommandBuffer *commands = ensureStagedCommands(error);
+        if (!commands)
+            return setError(std::move(error));
+        SDL_GPUTexture *texture = hdFont->create(commands, result, regionHash, palHash, error);
+        if (!texture) {
+            hdFont->markFailed();
+            if (!hdFontFailureReported) {
+                hdFontFailureReported = true;
+                std::fprintf(stderr, "[gfx] HD font unavailable, drawing the PS2 atlas: %s\n",
+                             error.c_str());
+            }
+            return true;
+        }
+        ++hdFontBuildsThisFrame;
+        ++stats.hdFontBuilds;
+        hdFont->remember(serial, texture);
+        out = texture;
+        return true;
+    }
+
+    // HD HUD for the 256 x 256 8-bit atlas a sprite draws (sdlgpu_hdfont.h). When
+    // the atlas is a HUD content, `set` and `out` are its set and HD texture; `out`
+    // is nullptr to draw the atlas as the PS2 made it. The memo answers every later
+    // draw that reads the same serial, so the texels are read once per serial, and
+    // a content that comes back at another serial keeps its texture. A build first
+    // records the queued draws, and only one is made a frame, as for the HD text
+    // font. False on an error (lastError is set).
+    bool hdHudTexture(const GSDrawState &state, uint64_t serial, HdHudSet &set, SDL_GPUTexture *&out) {
+        out = nullptr;
+        if (!hdHud)
+            hdHud = std::make_unique<SdlGpuHdHud>(device);
+        if (hdHud->failed())
+            return true;
+        SdlGpuHdHud::Entry entry;
+        if (hdHud->remembered(serial, entry)) {
+            set = entry.set;
+            out = entry.texture;
+            return true;
+        }
+        if (std::find(hdHudDeferredSerials.begin(), hdHudDeferredSerials.end(), serial) !=
+            hdHudDeferredSerials.end())
+            return true;
+
+        // The atlas is 256 wide and as tall as its texture: 256 for Menu and Text18, 512 for
+        // Titles (hdHudAtlasHeight). The height is what hdHudRecognise picks the set by, so it
+        // is read from the texture, which the draw only lets be one of those two.
+        const uint32_t atlasHeight = state.textureHeight;
+        std::vector<uint8_t> rgba;
+        std::string error;
+        if (!textures->readRgbaTexture(state, kHdHudAtlasSize, atlasHeight, rgba, error))
+            return setError(std::move(error));
+        ++stats.hdHudReads;
+        // An empty or short read is no atlas: it is not recognised or hashed.
+        if (rgba.size() < static_cast<size_t>(kHdHudAtlasSize) * atlasHeight * 4u) {
+            hdHud->remember(serial, SdlGpuHdHud::Entry{});
+            return true;
+        }
+        HdHudSource source;
+        source.rgba = rgba;
+        source.height = atlasHeight;
+        HdHudSet found = HdHudSet::Menu;
+        uint64_t cellHash = 0u;
+        if (!hdHud->recognise(source, found, cellHash)) {
+            hdHud->remember(serial, SdlGpuHdHud::Entry{});
+            return true;
+        }
+        if (SDL_GPUTexture *known = hdHud->find(found, cellHash)) {
+            hdHud->remember(serial, SdlGpuHdHud::Entry{found, known});
+            set = found;
+            out = known;
+            return true;
+        }
+        if (hdHudBuildsThisFrame >= kHdHudMaxBuildsPerFrame) {
+            hdHudDeferredSerials.push_back(serial);
+            return true;
+        }
+
+        const HdHudResult result = hdHudUpscale(found, source, hdHud->font(found));
+        if (result.status != HdHudStatus::Ok) {
+            // No usable font: the HUD keeps the PS2 art, which is named once.
+            if (result.status == HdHudStatus::NoFont && !hdHudFontReported) {
+                hdHudFontReported = true;
+                std::fprintf(stderr, "[gfx] HD HUD unavailable: no usable font in %%SystemRoot%%\\Fonts\n");
+            }
+            hdHud->remember(serial, SdlGpuHdHud::Entry{});
+            return true;
+        }
+
+        // Draws already queued may sample the textures a full cache drops.
+        if (!batches.empty() && !flushDraws())
+            return false;
+        if (hdHud->full())
+            hdHud->release();
+        SDL_GPUCommandBuffer *commands = ensureStagedCommands(error);
+        if (!commands)
+            return setError(std::move(error));
+        SDL_GPUTexture *texture = hdHud->create(commands, result, found, cellHash, error);
+        if (!texture) {
+            hdHud->markFailed();
+            if (!hdHudFailureReported) {
+                hdHudFailureReported = true;
+                std::fprintf(stderr, "[gfx] HD HUD unavailable, drawing the PS2 atlas: %s\n",
+                             error.c_str());
+            }
+            return true;
+        }
+        ++hdHudBuildsThisFrame;
+        ++stats.hdHudBuilds;
+        hdHud->remember(serial, SdlGpuHdHud::Entry{found, texture});
+        set = found;
+        out = texture;
+        return true;
+    }
+
+    // The HD texture pack, made on first use with what was set: its folder, its
+    // capture folder (or DQ8_HD_TEXTURES_CAPTURE), its regions file (or
+    // DQ8_HD_TEXTURES_REGIONS) and its loading mode. Null when the device is gone.
+    // A pack whose regions file failed holds no textures, nor queued work, so the option
+    // turning on again drops it here, with no flush, and it is made anew below.
+    SdlGpuTexturePack *ensureHdTexPack() {
+        const bool reload = hdTexReloadRequested.exchange(false, std::memory_order_relaxed);
+        if (hdTexPack && reload && !hdTexPack->hasIndex()) {
+            releaseHdTexturePack();
+            hdTexPack.reset();
+        }
+        if (hdTexPack)
+            return hdTexPack.get();
+        if (!device.valid())
+            return nullptr;
+        hdTexPack = std::make_unique<SdlGpuTexturePack>(device);
+        hdTexPack->setHooks(
+            [this](std::string &error) { return ensureStagedCommands(error); },
+            [this]() { return batches.empty() || flushDraws(); });
+        hdTexPack->setSynchronous(hdTexSynchronous);
+        hdTexPack->setLimits(hdTexLimits);
+        hdTexPack->setLoaderPaused(hdTexLoaderPaused);
+        if (!hdTexCaptureFolder.empty())
+            hdTexPack->setCaptureFolder(hdTexCaptureFolder);
+        std::string error;
+        bool loaded = true;
+        if (const std::string regions = envText("DQ8_HD_TEXTURES_REGIONS"); !regions.empty())
+            loaded = hdTexPack->setRegionsFile(regions, error);
+        if (!hdTexFolder.empty())
+            loaded = hdTexPack->setFolder(hdTexFolder, error) && loaded;
+        for (const std::string &warning : hdTexPack->warnings())
+            std::fprintf(stderr, "[hdtex] %s\n", warning.c_str());
+        if (!loaded && !error.empty())
+            std::fprintf(stderr, "[hdtex] texture pack not loaded, the PS2 textures are drawn: %s\n",
+                         error.c_str());
+        return hdTexPack.get();
+    }
+
+    // Frees the pack's textures and the key memo. Callers have flushed any queued draw
+    // that samples them, or have cancelled the staged commands that made them.
+    void releaseHdTexturePack() {
+        if (hdTexPack)
+            hdTexPack->release();
+        hdTexKeyMemo.clear();
+    }
+
+    // Drops the pack altogether, flushing queued draws first; it is made again on next use.
+    void dropHdTexturePack() {
+        if (!hdTexPack)
+            return;
+        if (!batches.empty())
+            flushDraws();
+        releaseHdTexturePack();
+        hdTexPack.reset();
+    }
+
+    // The refresh a frame starts with. A pack whose regions file changed, or was refused, is
+    // dropped and made anew on its next use, so its index is read again. Otherwise the PNGs
+    // that were missing or refused are looked for again, and the textures on the GPU stay.
+    void refreshHdTexturePack() {
+        if (!hdTexPack)
+            return;
+        if (!hdTexPack->hasIndex() || hdTexPack->regionsChanged()) {
+            dropHdTexturePack();
+            return;
+        }
+        hdTexPack->retryMissing();
+    }
+
+    enum class HdTexKey : uint8_t { Keyed, Skip, Failed };
+
+    // The content key of a declared region at `serial`. Known from the cache's tile hashes
+    // when it holds them. Otherwise the region is read (`rgba` then holds it), once per
+    // serial and at most kHdTexMaxReadsPerFrame times a frame (past that, Skip for the frame).
+    // Skip when the region, or
+    // the texture, has a deferred upload in it: its texels are not the ones drawn.
+    HdTexKey hdTexRegionKey(const GSDrawState &state, const GsTexturePackCell &cell, uint64_t serial,
+                            uint64_t &key, std::vector<uint8_t> &rgba) {
+        rgba.clear();
+        const GsRegion rect{cell.rect.x0, cell.rect.y0, cell.rect.x1, cell.rect.y1};
+        std::vector<uint64_t> hashes;
+        switch (textures->tileHashesFor(state, rect, hashes)) {
+        case GsTextureCache::TileHashes::Known:
+            key = gsTexturePackRegionKeyFromTiles(rect.width(), rect.height(), hashes.data());
+            return HdTexKey::Keyed;
+        case GsTextureCache::TileHashes::Dirty:
+            return HdTexKey::Skip;
+        case GsTextureCache::TileHashes::Unknown:
+            break;
+        }
+        const uint64_t cellIndex = static_cast<uint64_t>(&cell - hdTexPack->index().cells().data());
+        const uint64_t memoKey = (serial << 13u) | cellIndex;
+        if (const auto found = hdTexKeyMemo.find(memoKey); found != hdTexKeyMemo.end()) {
+            key = found->second;
+            return HdTexKey::Keyed;
+        }
+        if (hdTexReadsThisFrame >= kHdTexMaxReadsPerFrame)
+            return HdTexKey::Skip;
+        ++hdTexReadsThisFrame;
+        ++stats.hdTextureReads;
+        std::string error;
+        if (!textures->readRgbaRegion(state, rect, rgba, error)) {
+            setError(std::move(error));
+            return HdTexKey::Failed;
+        }
+        if (rgba.size() != static_cast<size_t>(rect.width()) * rect.height() * 4u) {
+            rgba.clear();
+            return HdTexKey::Skip;
+        }
+        key = gsTexturePackRegionKey(rgba.data(), rect.width(), rect.height());
+        if (hdTexKeyMemo.size() >= 65536u)
+            hdTexKeyMemo.clear();
+        hdTexKeyMemo[memoKey] = key;
+        return HdTexKey::Keyed;
+    }
+
+    // The HD button icon of the slot that holds the sprite's texels, for `style` at `scale`,
+    // clamped to the scales the icons are made at (gsButtonIconsHd). Its grid is the slot with
+    // its one-texel border, as a pack replacement's is, and `out.icon` marks it. The set of
+    // the style and scale is made on first use: queued draws are flushed first, and a full
+    // cache is emptied. False with lastError set when the frame cannot go on.
+    bool hdIconTexture(GsButtonIcons style, uint32_t scale, const GsRegion &rect, bool linear,
+                       HdTexDraw &out) {
+        out = HdTexDraw{};
+        if (style == GsButtonIcons::Original)
+            return true;
+        const uint32_t iconScale =
+            std::clamp<uint32_t>(scale, kButtonIconHdMinScale, kButtonIconHdMaxScale);
+        if (!hdIcons)
+            hdIcons = std::make_unique<SdlGpuHdIcons>(device);
+        if (hdIcons->failed())
+            return true;
+        if (!hdIcons->built(style, iconScale)) {
+            // Draws already queued may sample the textures a full cache drops.
+            if (!batches.empty() && !flushDraws())
+                return false;
+            if (hdIcons->full())
+                hdIcons->release();
+            std::string error;
+            SDL_GPUCommandBuffer *commands = ensureStagedCommands(error);
+            if (!commands)
+                return setError(std::move(error));
+            if (!hdIcons->create(commands, style, iconScale, error)) {
+                hdIcons->markFailed();
+                if (!hdIconsFailureReported) {
+                    hdIconsFailureReported = true;
+                    std::fprintf(stderr, "[gfx] HD button icons unavailable, drawing the PS2 icons: %s\n",
+                                 error.c_str());
+                }
+                return true;
+            }
+        }
+        const SdlGpuHdIcons::Cell *cell =
+            hdIcons->find(style, iconScale, rect.x0, rect.y0, rect.x1, rect.y1);
+        if (!cell)
+            return true;
+        out.texture = cell->texture;
+        out.scale = iconScale;
+        out.gridWidth = cell->width + 2u;
+        out.gridHeight = cell->height + 2u;
+        out.shiftU = 1.0f - static_cast<float>(cell->x);
+        out.shiftV = 1.0f - static_cast<float>(cell->y);
+        out.linear = linear;
+        out.icon = true;
+        return true;
+    }
+
+    // The replacement a sprite draws from, in `out`, when it reads a whole declared region
+    // with replacement art, or part of a region marked parcial in an indexed texture. `replace`
+    // is false when the pack only captures. The texels a sprite reads are the ones its corners
+    // span, widened to whole texels; a part read takes gsSpriteMap's range where it has one (a
+    // mirrored sprite reads one texel further on). A sprite whose span is neither one region's
+    // rect nor a part of a parcial one neither replaces nor captures that region. When a
+    // declared region has exactly the span the sprite reads, a parcial region that only holds
+    // that span is passed over: the whole region takes the sprite, and of the whole regions
+    // the first one with art. A sprite that reads a button icon cell takes the HD icon of its
+    // slot instead, with or without a pack. False with lastError set when the frame cannot go on.
+    bool hdTexturePackSprite(const GSPrimitiveBatch &batch, bool replace, uint32_t scale,
+                             HdTexDraw &out) {
+        out = HdTexDraw{};
+        const GSDrawState &state = batch.state;
+        SdlGpuTexturePack *pack = ensureHdTexPack();
+        // UV is in 1/16 texel units.
+        const uint32_t u0 = std::min<uint32_t>(batch.vertices[0].u, batch.vertices[1].u);
+        const uint32_t u1 = std::max<uint32_t>(batch.vertices[0].u, batch.vertices[1].u);
+        const uint32_t v0 = std::min<uint32_t>(batch.vertices[0].v, batch.vertices[1].v);
+        const uint32_t v1 = std::max<uint32_t>(batch.vertices[0].v, batch.vertices[1].v);
+        const GsTexturePackRect used{u0 / 16u, v0 / 16u, (u1 + 15u) / 16u, (v1 + 15u) / 16u};
+        if (used.empty())
+            return true;
+        const uint32_t texW = std::max<uint32_t>(state.textureWidth, 1u);
+        const uint32_t texH = std::max<uint32_t>(state.textureHeight, 1u);
+        const uint64_t serial = textures->lastSerial();
+        // The button icons drawn over this texture would be covered by a replacement, which is
+        // the PS2 art: a sprite that reads one of their cells takes the HD icon of its slot, or
+        // keeps its PS2 texels when no slot holds it. The capture of its regions goes on.
+        const GsRegion usedRegion{used.x0, used.y0, used.x1, used.y1};
+        const bool iconsOver = textures->buttonIconsOverlap(state, usedRegion);
+        // A pack that captures keeps the sprite to its capture below, as before.
+        if (replace && iconsOver && pack && !pack->capturing()) {
+            if (!hdIconTexture(textures->buttonIcons(), scale, usedRegion, state.linearFilter, out))
+                return false;
+            if (out.texture)
+                return true;
+        }
+        if (!pack || !pack->hasIndex())
+            return true;
+        // A part read is taken only from an indexed texture, and only for a cell marked parcial.
+        const bool indexed = gsIsIndexedPsm(state.context.tex0.psm);
+        const std::vector<const GsTexturePackCell *> candidates =
+            pack->index().candidates(texW, texH, used);
+        // anyWhole: a declared region has exactly the span the sprite reads. Then no parcial
+        // region takes a part read of that span, whatever the order of the file.
+        bool anyWhole = false;
+        for (const GsTexturePackCell *cell : candidates)
+            anyWhole = anyWhole || (cell->rect.x0 == used.x0 && cell->rect.y0 == used.y0 &&
+                                    cell->rect.x1 == used.x1 && cell->rect.y1 == used.y1);
+        for (const GsTexturePackCell *cell : candidates) {
+            // A sprite that reads the whole region replaces or captures it. A part read keeps
+            // the PS2 texels, unless the region is parcial (indexed texture) and no whole region
+            // has the span: then it replaces and captures the region as a whole, and samples only
+            // the texels it reads. This is checked before the key, so it costs no VRAM read.
+            const GsTexturePackRect &cellRect = cell->rect;
+            const bool whole = cellRect.x0 == used.x0 && cellRect.y0 == used.y0 &&
+                               cellRect.x1 == used.x1 && cellRect.y1 == used.y1;
+            // The texels the GS reads: gsSpriteMap's inclusive range, which for a mirrored
+            // sprite is one texel further on than the corners span (the GS takes the texel on
+            // the far side of each pixel's edge). Without a map (linear, or a stretch that
+            // gsSpriteMap does not take) the corners' span stands. A part read must lie inside
+            // the region, or the sprite keeps its PS2 texels.
+            GsTexturePackRect read = used;
+            if (!whole && cell->partial && indexed) {
+                const GsSpriteMap readMap = gsSpriteMap(batch, scale);
+                if (readMap.valid)
+                    read = GsTexturePackRect{readMap.minU, readMap.minV, readMap.maxU + 1u,
+                                             readMap.maxV + 1u};
+            }
+            const bool inside = cellRect.x0 <= read.x0 && cellRect.y0 <= read.y0 &&
+                                read.x1 <= cellRect.x1 && read.y1 <= cellRect.y1;
+            const bool part = !whole && cell->partial && indexed && inside;
+            if (!whole && !part)
+                continue;
+            // A part read gives way to a whole region with the same span (see anyWhole).
+            if (!whole && anyWhole)
+                continue;
+            uint64_t key = 0u;
+            std::vector<uint8_t> rgba;
+            const HdTexKey keyed = hdTexRegionKey(state, *cell, serial, key, rgba);
+            if (keyed == HdTexKey::Failed)
+                return false;
+            if (keyed == HdTexKey::Skip)
+                continue;
+            if (pack->capturing() && pack->capturePending(cell->group, key)) {
+                if (rgba.empty()) {
+                    if (hdTexReadsThisFrame >= kHdTexMaxReadsPerFrame)
+                        continue;
+                    ++hdTexReadsThisFrame;
+                    ++stats.hdTextureReads;
+                    std::string readError;
+                    const GsRegion rect{cell->rect.x0, cell->rect.y0, cell->rect.x1, cell->rect.y1};
+                    if (!textures->readRgbaRegion(state, rect, rgba, readError))
+                        return setError(std::move(readError));
+                }
+                std::string captureError;
+                if (!pack->capture(*cell, key, rgba, captureError))
+                    std::fprintf(stderr, "[hdtex] %s\n", captureError.c_str());
+            }
+            if (!replace || iconsOver)
+                continue;
+            SDL_GPUTexture *texture = nullptr;
+            uint32_t scale = 0u;
+            std::string error;
+            if (!pack->find(*cell, key, texture, scale, error))
+                return setError(std::move(error));
+            if (!texture)
+                continue;
+            out.texture = texture;
+            out.scale = scale;
+            out.gridWidth = cell->rect.width() + 2u;
+            out.gridHeight = cell->rect.height() + 2u;
+            out.shiftU = 1.0f - static_cast<float>(cell->rect.x0);
+            out.shiftV = 1.0f - static_cast<float>(cell->rect.y0);
+            out.linear = state.linearFilter;
+            out.partial = part;
+            if (part) {
+                // The grid holds the region from texel 1 on, so texel x of the texture is grid
+                // texel x - x0 + 1, and the read texels [read.x0, read.x1) are the grid texels
+                // [read.x0 - x0 + 1, read.x1 - x0] (inclusive). read lies inside the region.
+                out.clampMinU = read.x0 - cellRect.x0 + 1u;
+                out.clampMaxU = read.x1 - cellRect.x0;
+                out.clampMinV = read.y0 - cellRect.y0 + 1u;
+                out.clampMaxV = read.y1 - cellRect.y0;
+            }
+            return true;
+        }
+        return true;
+    }
+
     std::vector<GsGpuVertex> vertices;
+    // First vertex of each edge strip appendPrimitive emitted, ascending. The fused blur
+    // absorbs those quads into the sprite that owns them. Cleared with vertices.
+    std::vector<uint32_t> edgeStripQuads;
     std::vector<DrawBatch> batches;
     // The pages the queued batches write, in total and per target: every
     // primitive asks whether queued draws touch what it reads or writes, and
@@ -1036,6 +1626,8 @@ struct SdlGpuBackend::Impl {
     float lastSubmitOffsetX = 0.0f;
     float lastSubmitOffsetY = 0.0f;
     float lastSubmitDepthScale = 0.0f;
+    bool lastSubmitAniso = false;
+    SdlGpuAnisotropy lastSubmitAnisoLevel = SdlGpuAnisotropy::Off;
 
     CommandBuffer stagedCommands;
     bool stagedHasTargetUpload = false;
@@ -1052,6 +1644,14 @@ struct SdlGpuBackend::Impl {
         if (stagedCommands) {
             if (scaleFx)
                 scaleFx->release();
+            if (hdFont)
+                hdFont->release();
+            if (hdHud)
+                hdHud->release();
+            if (hdIcons)
+                hdIcons->release();
+            // Replacement textures uploaded into the cancelled commands hold no texels.
+            releaseHdTexturePack();
             if (videoEnhancer)
                 videoEnhancer->release();
             videoSource = nullptr;
@@ -1214,6 +1814,8 @@ struct SdlGpuBackend::Impl {
     struct PresentationSlot {
         SDL_GPUTexture *texture = nullptr;
         uint32_t width = 0u, height = 0u;
+        // The internal scale the picture was composed at: its native frame is width / scale.
+        uint32_t scale = 1u;
         SDL_GPUFence *prepared = nullptr, *displayed = nullptr;
         bool leased = false;
     };
@@ -1265,6 +1867,9 @@ struct SdlGpuBackend::Impl {
     ScratchTexture sharpTexture, compositeTexture, captureTexture;
     ScratchTexture resampleTexture;
     bool resampleFailureReported = false;
+    // The picture without its edge border, for hideEdgeBorder.
+    ScratchTexture borderTexture;
+    bool borderFailureReported = false;
     SDL_GPUTexture *ct16TailCt32 = nullptr;
     uint32_t ct16TailCt32W = 0u, ct16TailCt32H = 0u;
     SDL_GPUTexture *ct16TailCt16 = nullptr;
@@ -1277,13 +1882,17 @@ struct SdlGpuBackend::Impl {
     std::string lastWindowError;
     std::atomic<uint32_t> requestedScale{0u};
     std::atomic<uint32_t> activeScale{1u};
+    // The button icon style plus one, so zero means no request is waiting.
+    std::atomic<uint32_t> requestedButtonIcons{0u};
     // Removes the PS2's one-line display blend; read by the composing thread.
     // DQ8_GFX_REMOVE_LINE_BLEND sets it for the trace replay, which has no menu.
     std::atomic<bool> removeLineBlend{std::getenv("DQ8_GFX_REMOVE_LINE_BLEND") != nullptr};
     // Menu options for the 2D filter and the video enhancer.
     std::atomic<SdlGpuSmooth2d> smooth2d{SdlGpuSmooth2d::Off};
+    std::atomic<SdlGpuAnisotropy> anisotropy{SdlGpuAnisotropy::Off};
     std::atomic<SdlGpuVideoQuality> videoQuality{SdlGpuVideoQuality::Off};
     std::atomic<bool> hdMovies{true};
+    std::atomic<bool> hdFontEnabled{false};
     uint64_t previousPresentDraws = 0u;
     uint64_t previousPresentTransfers = 0u;
     uint64_t titlePresents = 0u;
@@ -1707,14 +2316,39 @@ struct SdlGpuBackend::Impl {
         return out;
     }
 
+    // Texel limits of the anisotropic triangles appended from `first` on. Each
+    // takes the rectangle sampledTextureBounds gives its batch, maximum inclusive
+    // and packed as u + v * 1024, so no tap leaves the texels the texture cache
+    // updated for it. Without one, the sentinel (minimum above maximum) means no
+    // limit. gs_draw.frag reads them with kFragFlagAnisotropic.
+    void setAnisoTexelLimits(const GSPrimitiveBatch &batch, uint32_t first) {
+        float minTexel = 1025.0f;
+        float maxTexel = 0.0f;
+        GsRegion bounds;
+        if (sampledTextureBounds(batch, bounds)) {
+            minTexel = static_cast<float>(bounds.x0 + bounds.y0 * 1024u);
+            maxTexel = static_cast<float>((bounds.x1 - 1u) + (bounds.y1 - 1u) * 1024u);
+        }
+        for (size_t index = first; index < vertices.size(); ++index) {
+            vertices[index].texelMin = minTexel;
+            vertices[index].texelMax = maxTexel;
+        }
+    }
+
     // Expands one GS primitive into triangles. Points and lines become thin
     // quads rather than host points and lines, whose rasterisation rules and
     // width limits vary by driver.
+    // texelShiftU/V move a sprite's texels (in texels, after the map) onto an HD
+    // replacement's grid. Zero for everything else. scale is the target's resolution
+    // scale: the edge strips need it to find the device pixels the quad leaves out.
     void appendPrimitive(const GSPrimitiveBatch &batch,
                          float offsetX,
                          float offsetY,
                          float depthScale,
-                         const GsSpriteMap *spriteMap = nullptr) {
+                         const GsSpriteMap *spriteMap = nullptr,
+                         float texelShiftU = 0.0f,
+                         float texelShiftV = 0.0f,
+                         uint32_t scale = 1u) {
         const GSDrawState &state = batch.state;
         auto convert = [&](const GSVertex &vertex) {
             return makeVertex(vertex, state, offsetX, offsetY, depthScale);
@@ -1794,6 +2428,12 @@ struct SdlGpuBackend::Impl {
                 v1.s += spriteMap->deltaU1;
                 v1.t += spriteMap->deltaV1;
             }
+            if (texelShiftU != 0.0f || texelShiftV != 0.0f) {
+                v0.s += texelShiftU;
+                v1.s += texelShiftU;
+                v0.t += texelShiftV;
+                v1.t += texelShiftV;
+            }
             // A sprite takes its colour, depth and fog from the second vertex;
             // only position and texture coordinates come from both.
             GsGpuVertex corner = v1;
@@ -1817,6 +2457,47 @@ struct SdlGpuBackend::Impl {
             c.x = x1; c.y = y1; c.s = s1; c.t = t1;
             d.x = x0; d.y = y1; d.s = s0; d.t = t1;
             quad(a, b, c, d);
+            // Scissor ends are inclusive, so its last column and row are target pixels. When the
+            // sprite ends inside one of them, the quad stops short of that pixel's far edge, and
+            // the GS still fills the pixel. The quad covers device pixels [ceil(x0 * k), ceil(x1 * k))
+            // (see drawnPixels), so a strip is needed only if device pixels are left over before the
+            // scissor's far edge at scale k. Strips cover those, each with the texel the GS samples
+            // at the scissor's edge (constant across the strip). They do not overlap the quad or
+            // each other.
+            const float k = static_cast<float>(std::max<uint32_t>(scale, 1u));
+            const float sx = static_cast<float>(state.context.scissor.x1);
+            const float sy = static_cast<float>(state.context.scissor.y1);
+            const bool stripX = x1 > sx && x0 <= sx && std::ceil(x1 * k) < (sx + 1.0f) * k;
+            const bool stripY = y1 > sy && y0 <= sy && std::ceil(y1 * k) < (sy + 1.0f) * k;
+            const float sEdge = stripX ? s0 + (s1 - s0) * (sx - x0) / (x1 - x0) : 0.0f;
+            const float tEdge = stripY ? t0 + (t1 - t0) * (sy - y0) / (y1 - y0) : 0.0f;
+            if (stripX) {
+                GsGpuVertex e = corner, f = corner, g = corner, h = corner;
+                e.x = x1; e.y = y0; e.s = sEdge; e.t = t0;
+                f.x = sx + 1.0f; f.y = y0; f.s = sEdge; f.t = t0;
+                g.x = sx + 1.0f; g.y = y1; g.s = sEdge; g.t = t1;
+                h.x = x1; h.y = y1; h.s = sEdge; h.t = t1;
+                edgeStripQuads.push_back(static_cast<uint32_t>(vertices.size()));
+                quad(e, f, g, h);
+            }
+            if (stripY) {
+                GsGpuVertex e = corner, f = corner, g = corner, h = corner;
+                e.x = x0; e.y = y1; e.s = s0; e.t = tEdge;
+                f.x = x1; f.y = y1; f.s = s1; f.t = tEdge;
+                g.x = x1; g.y = sy + 1.0f; g.s = s1; g.t = tEdge;
+                h.x = x0; h.y = sy + 1.0f; h.s = s0; h.t = tEdge;
+                edgeStripQuads.push_back(static_cast<uint32_t>(vertices.size()));
+                quad(e, f, g, h);
+            }
+            if (stripX && stripY) {
+                GsGpuVertex e = corner, f = corner, g = corner, h = corner;
+                e.x = x1; e.y = y1; e.s = sEdge; e.t = tEdge;
+                f.x = sx + 1.0f; f.y = y1; f.s = sEdge; f.t = tEdge;
+                g.x = sx + 1.0f; g.y = sy + 1.0f; g.s = sEdge; g.t = tEdge;
+                h.x = x1; h.y = sy + 1.0f; h.s = sEdge; h.t = tEdge;
+                edgeStripQuads.push_back(static_cast<uint32_t>(vertices.size()));
+                quad(e, f, g, h);
+            }
             break;
         }
         default:
@@ -2476,8 +3157,12 @@ struct SdlGpuBackend::Impl {
             midtoneClearColor = nullptr;
         }
 
+        // Read once, here, so the fast path and the draw below use the same level.
+        // A level change must not extend an open batch built at the old one.
+        const SdlGpuAnisotropy anisoLevel = anisotropy.load(std::memory_order_relaxed);
         if (lastSubmitValid && !batches.empty() &&
-            sameDrawState(state, lastSubmitState, !device.framebufferFetch())) {
+            sameDrawState(state, lastSubmitState, !device.framebufferFetch()) &&
+            anisoLevel == lastSubmitAnisoLevel) {
             const size_t open = batches.size();
             const size_t minBatches = lastSubmitAlphaPass ? 2u : 1u;
             bool canFastPath = open >= minBatches;
@@ -2515,11 +3200,17 @@ struct SdlGpuBackend::Impl {
                 if (lastSubmitSource != nullptr)
                     ++stats.texturesFromLiveTargets;
                 const uint32_t firstVertex = static_cast<uint32_t>(vertices.size());
-                appendPrimitive(batch, lastSubmitOffsetX, lastSubmitOffsetY, lastSubmitDepthScale);
+                appendPrimitive(batch, lastSubmitOffsetX, lastSubmitOffsetY, lastSubmitDepthScale,
+                                nullptr, 0.0f, 0.0f, lastSubmitColor->scale);
+                // The open batch decides the filter, so the new triangles follow it.
+                if (lastSubmitAniso)
+                    setAnisoTexelLimits(batch, firstVertex);
                 const uint32_t addedVertices = static_cast<uint32_t>(vertices.size()) - firstVertex;
                 if (addedVertices == 0u)
                     return;
                 ++stats.primitivesDrawn;
+                if (lastSubmitAniso)
+                    ++stats.anisotropicDraws;
                 stats.trianglesDrawn += addedVertices / 3u;
                 const size_t startIdx = open - minBatches;
                 for (size_t index = startIdx; index < open; ++index)
@@ -2737,6 +3428,8 @@ struct SdlGpuBackend::Impl {
         // The texture was built from local memory by textures->acquire: no live
         // target, snapshot or copy stood in for it.
         bool fromCache = false;
+        // Set below when this draw takes the anisotropic filter.
+        bool anisoDraw = false;
         // Video: decided before the texture is acquired, so the cache is
         // told to read the whole frame (see the acquire call below).
         bool isVideo = false;
@@ -2747,6 +3440,7 @@ struct SdlGpuBackend::Impl {
         GsClampState clampState{};
         draw.texture = dummyTexture;
         float textureScale = 1.0f;
+        HdTexDraw hdTex;
         GsPageSet readPages;
         GsPageSet sampledSourcePages;
         GsRegion deferredTexDirty{};
@@ -3094,6 +3788,103 @@ struct SdlGpuBackend::Impl {
                     (wrap.wrapU == kWrapRepeat || wrap.wrapU == kWrapClamp) &&
                     (wrap.wrapV == kWrapRepeat || wrap.wrapV == kWrapClamp) &&
                     color->scale >= 2u;
+                // HD text font: a point-sampled sprite of a known 4-bit text atlas
+                // drawn at 2x or more. The HD texture re-renders the glyphs at
+                // kHdFontScale times the texel density. gsSpriteMap puts each host
+                // pixel on the centre of its HD texel, so the linear fetch at
+                // textureScale reads that texel exactly. It never takes the 2D
+                // filter or ScaleFX, and sprites outside the glyph grid keep the PS2 path.
+                bool hdFontDraw = false;
+                if (texture && fromCache && !isVideo && hdFontEnabled.load(std::memory_order_relaxed) &&
+                    state.prim.type == GS_PRIM_SPRITE && state.prim.fst && !state.linearFilter &&
+                    ((context.tex0.psm & 0x3fu) == GS_PSM_T4HH || (context.tex0.psm & 0x3fu) == GS_PSM_T4HL) &&
+                    state.textureWidth == kHdFontAtlasSide && state.textureHeight == kHdFontAtlasSide &&
+                    context.tex0.tcc != 0u && color->scale >= 2u) {
+                    const GsSpriteMap hdMap = gsSpriteMap(batch, color->scale);
+                    if (hdMap.valid && hdMap.maxU < kHdFontRegionW && hdMap.maxV < kHdFontRegionH) {
+                        SDL_GPUTexture *hdTexture = nullptr;
+                        if (!hdFontTexture(state, textures->lastSerial(), hdTexture))
+                            return;
+                        if (hdTexture) {
+                            texture = hdTexture;
+                            spriteMap = hdMap;
+                            textureScale = static_cast<float>(kHdFontScale);
+                            hdFontDraw = true;
+                        }
+                    }
+                }
+                // HD HUD: a point-sampled 8-bit sprite of the 256 x 256 menu atlas,
+                // drawn at 2x or more, whose texels lie in a declared digit or label
+                // cell (gs_hd_hud.h) and whose wrap is REPEAT or CLAMP. Its texture is
+                // four times the texel density. The sprite filters bilinearly over the
+                // HD texels, through textureScale, at the texels gsSpriteMap maps each
+                // host pixel to, with its taps clamped to the HD texels of its texel
+                // rectangle (FLAG_HD_HUD_CLAMP). Like the HD text font, it takes neither
+                // the 2D filter nor ScaleFX. Other sprites keep the PS2 path.
+                bool hudDraw = false;
+                if (texture && fromCache && !isVideo && !hdFontDraw &&
+                    hdFontEnabled.load(std::memory_order_relaxed) &&
+                    state.prim.type == GS_PRIM_SPRITE && state.prim.fst && !state.linearFilter &&
+                    (context.tex0.psm & 0x3fu) == GS_PSM_T8 &&
+                    state.textureWidth == kHdHudAtlasSize &&
+                    (state.textureHeight == hdHudAtlasHeight(HdHudSet::Menu) ||
+                     state.textureHeight == hdHudAtlasHeight(HdHudSet::Titles)) &&
+                    context.tex0.tcc != 0u && color->scale >= 2u &&
+                    (wrap.wrapU == kWrapRepeat || wrap.wrapU == kWrapClamp) &&
+                    (wrap.wrapV == kWrapRepeat || wrap.wrapV == kWrapClamp)) {
+                    const GsSpriteMap hudMap = gsSpriteMap(batch, color->scale);
+                    const bool inCell =
+                        hudMap.valid &&
+                        (hdHudRectInsideCell(HdHudSet::Menu, hudMap.minU, hudMap.maxU, hudMap.minV,
+                                             hudMap.maxV) ||
+                         hdHudRectInsideCell(HdHudSet::Text18, hudMap.minU, hudMap.maxU, hudMap.minV,
+                                             hudMap.maxV) ||
+                         hdHudRectInsideCell(HdHudSet::Titles, hudMap.minU, hudMap.maxU, hudMap.minV,
+                                             hudMap.maxV));
+                    if (inCell) {
+                        HdHudSet hudSet = HdHudSet::Menu;
+                        SDL_GPUTexture *hudTexture = nullptr;
+                        if (!hdHudTexture(state, textures->lastSerial(), hudSet, hudTexture))
+                            return;
+                        if (hudTexture && hdHudRectInsideCell(hudSet, hudMap.minU, hudMap.maxU,
+                                                              hudMap.minV, hudMap.maxV)) {
+                            texture = hudTexture;
+                            spriteMap = hudMap;
+                            textureScale = static_cast<float>(kHdHudScale);
+                            hudDraw = true;
+                            ++stats.hdHudDraws;
+                        }
+                    }
+                }
+                // HD texture pack (sdlgpu_texpack.h): a sprite of a cached texture that reads
+                // a whole declared region, or part of a parcial one. With the option on
+                // and drawn at 2x or more, its replacement is drawn at textureScale times
+                // the texel density, point sampled or, for a linear sprite, bilinear. It takes
+                // neither the 2D filter nor ScaleFX, and the HD font and HUD keep their
+                // precedence. At any scale, a capture folder set makes the pack capture the
+                // regions drawn.
+                const bool hdTexOption = hdTexturesEnabled.load(std::memory_order_relaxed);
+                if (texture && fromCache && !isVideo && !hdFontDraw && !hudDraw &&
+                    (hdTexOption || !hdTexCaptureFolder.empty()) &&
+                    state.prim.type == GS_PRIM_SPRITE && batch.vertexCount == 2u && state.prim.fst &&
+                    (wrap.wrapU == kWrapRepeat || wrap.wrapU == kWrapClamp) &&
+                    (wrap.wrapV == kWrapRepeat || wrap.wrapV == kWrapClamp)) {
+                    // A replacement is drawn at 2x or more; a capture is taken at any scale.
+                    const bool hdTexReplace = hdTexOption && color->scale >= 2u;
+                    const GsSpriteMap texMap = gsSpriteMap(batch, color->scale);
+                    if (!hdTexturePackSprite(batch, hdTexReplace, color->scale, hdTex))
+                        return;
+                    if (hdTex.texture) {
+                        texture = hdTex.texture;
+                        if (!state.linearFilter)
+                            spriteMap = texMap;
+                        textureScale = static_cast<float>(hdTex.scale);
+                        if (hdTex.icon)
+                            ++stats.hdIconDraws;
+                        else
+                            ++stats.hdTextureDraws;
+                    }
+                }
                 if (smoothCandidate)
                     spriteMap = gsSpriteMap(batch, color->scale);
                 if (useHdVideo) {
@@ -3105,6 +3896,25 @@ struct SdlGpuBackend::Impl {
                     texture = videoTexture;
                     textureScale = static_cast<float>(videoScale);
                     control |= kFragFlagLinear;
+                } else if (hdFontDraw) {
+                    // Bilinear over the HD texels, which the shader reaches through
+                    // textureScale. The native grid and the scale bits stay off.
+                    control |= kFragFlagLinear;
+                } else if (hudDraw) {
+                    // Bilinear over the HD texels, as the HD font: at 4x each host
+                    // pixel lands on one HD texel, so the filter returns it as it
+                    // is; at 2x and 3x it blends the HD texels under the pixel, so
+                    // none is skipped. The taps are clamped to the sprite's HD texels
+                    // (clampState below). The native grid and the 2D filter stay off.
+                    control |= kFragFlagLinear;
+                } else if (hdTex.texture) {
+                    // Point sampled over the replacement's texels (textureScale reads
+                    // them). Bilinear over them for a linear sprite, and also when the frame
+                    // is coarser than the replacement: each host pixel then covers several
+                    // HD texels, and a point sample would keep one and drop the rest. The
+                    // native grid and the 2D filter stay off.
+                    if (hdTex.linear || color->scale < hdTex.scale)
+                        control |= kFragFlagLinear;
                 } else if (spriteMap.valid) {
                     uint32_t kernel = smooth2dKernel(smooth2dMode);
                     if (smooth2dMode == SdlGpuSmooth2d::ScaleFx) {
@@ -3129,6 +3939,48 @@ struct SdlGpuBackend::Impl {
                 textureWidth = static_cast<float>(std::max<uint16_t>(state.textureWidth, 1u));
                 textureHeight = static_cast<float>(std::max<uint16_t>(state.textureHeight, 1u));
                 clampState = wrap;
+                if (hdTex.texture) {
+                    // The replacement's grid is the region with its border, so the sprite
+                    // reads it as a clamped texture: the region's own edges are inside it.
+                    textureWidth = static_cast<float>(hdTex.gridWidth);
+                    textureHeight = static_cast<float>(hdTex.gridHeight);
+                    clampState.wrapU = kWrapClamp;
+                    clampState.wrapV = kWrapClamp;
+                    if (hdTex.partial) {
+                        // A part read samples only the texels it reads: the taps clamp to them
+                        // (REGION_CLAMP, with FLAG_HD_HUD_CLAMP in gs_draw.frag), as the HD HUD
+                        // does. Inside those texels nothing changes.
+                        control |= kFragFlagHdHudClamp;
+                        clampState.wrapU = kWrapRegionClamp;
+                        clampState.wrapV = kWrapRegionClamp;
+                        clampState.minU = hdTex.clampMinU;
+                        clampState.maxU = hdTex.clampMaxU;
+                        clampState.minV = hdTex.clampMinV;
+                        clampState.maxV = hdTex.clampMaxV;
+                    }
+                }
+                if (hudDraw) {
+                    // The sprite reads only its cell's texels. Its bilinear taps clamp
+                    // to the HD texels of its GS texel range (REGION_CLAMP, with
+                    // FLAG_HD_HUD_CLAMP in gs_draw.frag): a tap past the sprite takes the
+                    // edge HD texel, never the neighbouring cell or the far quarter of
+                    // the edge texel. Inside the range nothing changes.
+                    control |= kFragFlagHdHudClamp;
+                    clampState.wrapU = kWrapRegionClamp;
+                    clampState.wrapV = kWrapRegionClamp;
+                    clampState.minU = spriteMap.minU;
+                    clampState.maxU = spriteMap.maxU;
+                    clampState.minV = spriteMap.minV;
+                    clampState.maxV = spriteMap.maxV;
+                }
+                // Anisotropic filter (gs_anisotropy.h): a triangle that reads a texture from
+                // the cache, not a video. Live targets, snapshots and feedback copies are not
+                // fromCache, so they never take it.
+                if (anisoLevel != SdlGpuAnisotropy::Off && fromCache && !isVideo &&
+                    gsIsAnisotropicCandidate(state)) {
+                    control |= kFragFlagAnisotropic | (anisotropyLog2(anisoLevel) << kFragAnisoLog2Shift);
+                    anisoDraw = true;
+                }
                 draw.texture = texture;
             } else {
                 // A texture that cannot be built leaves the primitive drawing
@@ -3140,6 +3992,7 @@ struct SdlGpuBackend::Impl {
         }
 
         draw.pipeline.smooth2d = (control & kFragFlagSmooth2d) != 0u ? 1u : 0u;
+        draw.pipeline.anisotropic = (control & kFragFlagAnisotropic) != 0u ? 1u : 0u;
         draw.fragmentUniforms.control[0] = control;
         draw.fragmentUniforms.control[1] = static_cast<uint32_t>(test.alphaTest);
         draw.fragmentUniforms.control[2] = context.tex0.tfx;
@@ -3177,12 +4030,17 @@ struct SdlGpuBackend::Impl {
 
         const uint32_t firstVertex = static_cast<uint32_t>(vertices.size());
         appendPrimitive(batch, offsetX, offsetY, depthScale,
-                        spriteMap.valid ? &spriteMap : nullptr);
+                        spriteMap.valid ? &spriteMap : nullptr, hdTex.shiftU, hdTex.shiftV,
+                        color->scale);
+        if (anisoDraw)
+            setAnisoTexelLimits(batch, firstVertex);
         const uint32_t addedVertices = static_cast<uint32_t>(vertices.size()) - firstVertex;
         if (addedVertices == 0u)
             return;
 
         ++stats.primitivesDrawn;
+        if (anisoDraw)
+            ++stats.anisotropicDraws;
         stats.trianglesDrawn += addedVertices / 3u;
 
         // The alpha half of a source-alpha blend: the same primitives with
@@ -3195,6 +4053,10 @@ struct SdlGpuBackend::Impl {
         bool widenedAlpha = false;
         if (alphaPass) {
             alphaDraw = draw;
+            // Its alpha is the centre bilinear's with or without the filter, so the
+            // alpha-only pass takes the plain shader.
+            alphaDraw.pipeline.anisotropic = 0u;
+            alphaDraw.fragmentUniforms.control[0] &= ~(kFragFlagAnisotropic | kFragAnisoLog2Mask);
             alphaDraw.pipeline.blendEnabled = 0u;
             alphaDraw.pipeline.colorWriteMask = SDL_GPU_COLORCOMPONENT_A;
             alphaDraw.pipeline.depthWrite = 0u;
@@ -3357,6 +4219,8 @@ struct SdlGpuBackend::Impl {
                 lastSubmitOffsetX = offsetX;
                 lastSubmitOffsetY = offsetY;
                 lastSubmitDepthScale = depthScale;
+                lastSubmitAniso = anisoDraw;
+                lastSubmitAnisoLevel = anisoLevel;
             }
         }
     }
@@ -3433,6 +4297,7 @@ struct SdlGpuBackend::Impl {
         std::string error;
         if (batches.empty()) {
             vertices.clear();
+            edgeStripQuads.clear();
             if (textures && textures->hasPendingUploads()) {
                 SDL_GPUCommandBuffer *commands = ensureStagedCommands(error);
                 if (!commands)
@@ -3560,7 +4425,8 @@ struct SdlGpuBackend::Impl {
             if (!validSrcFactor)
                 return false;
             const uint32_t ctrl = b.fragmentUniforms.control[0];
-            if ((ctrl & (kFragFlagTme | kFragFlagLinear | kFragFlagAte | kFragFlagFge | kFragFlagNativeGrid)) !=
+            if ((ctrl & (kFragFlagTme | kFragFlagLinear | kFragFlagAte | kFragFlagFge | kFragFlagNativeGrid |
+                         kFragFlagAnisotropic | kFragAnisoLog2Mask)) !=
                 (kFragFlagTme | kFragFlagLinear))
                 return false;
             if (((ctrl & kFragFlagTcc) != 0u) != requireTcc ||
@@ -3673,6 +4539,23 @@ struct SdlGpuBackend::Impl {
                             if (!extractBlurQuad(cur, cur.firstVertex + q * 6u, runTcc, runFst, curSpan)) {
                                 validRun = false;
                                 break;
+                            }
+                            // The edge strips that finish this sprite's last column or row
+                            // (appendPrimitive) follow its quad. Their pixels belong to the same
+                            // blur, so they join the span, and each is skipped as it is absorbed.
+                            bool absorbedStrip = false;
+                            while (q + 1u < quads &&
+                                   std::binary_search(edgeStripQuads.begin(), edgeStripQuads.end(),
+                                                      cur.firstVertex + (q + 1u) * 6u)) {
+                                const GsGpuVertex &farEdge = vertices[cur.firstVertex + (q + 1u) * 6u + 2u];
+                                curSpan.pass.x1 = std::max(curSpan.pass.x1, farEdge.x);
+                                curSpan.pass.y1 = std::max(curSpan.pass.y1, farEdge.y);
+                                ++q;
+                                absorbedStrip = true;
+                            }
+                            if (absorbedStrip) {
+                                curSpan.s1 = curSpan.s0 + curSpan.pass.scaleX * (curSpan.pass.x1 - curSpan.pass.x0);
+                                curSpan.t1 = curSpan.t0 + curSpan.pass.scaleY * (curSpan.pass.y1 - curSpan.pass.y0);
                             }
                             bool merged = false;
                             if (!spans.empty()) {
@@ -3880,6 +4763,7 @@ struct SdlGpuBackend::Impl {
         ++stagedSubFlushes;
         clearBatches();
         vertices.clear();
+        edgeStripQuads.clear();
 
         // Drawing into a render target changes what a texture built from that
         // region should contain. Without this the cache keeps serving the copy
@@ -4649,6 +5533,24 @@ struct SdlGpuBackend::Impl {
         SDL_GPUTexture *source = slot.texture;
         uint32_t width = slot.width;
         uint32_t height = slot.height;
+        // The game's native frame has a one-pixel black border, slot.scale texels wide at
+        // this internal scale. It is cut into a texture of its own, so the filters below
+        // cannot sample past the crop; `rect` stays the one the whole picture would get.
+        if (displayOptions.hideEdgeBorder && width > 2u * slot.scale && height > 2u * slot.scale) {
+            const uint32_t border = slot.scale;
+            const uint32_t cropWidth = width - 2u * border;
+            const uint32_t cropHeight = height - 2u * border;
+            if (ensureScratch(borderTexture, cropWidth, cropHeight, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM)) {
+                blitRegion(commands, source, {border, border, cropWidth, cropHeight}, borderTexture.texture,
+                           {0u, 0u, cropWidth, cropHeight}, SDL_GPU_FILTER_NEAREST, SDL_GPU_LOADOP_DONT_CARE);
+                source = borderTexture.texture;
+                width = cropWidth;
+                height = cropHeight;
+            } else if (!borderFailureReported) {
+                borderFailureReported = true;
+                std::fprintf(stderr, "[gfx] edge border not hidden: the crop texture could not be made\n");
+            }
+        }
         if (displayOptions.areaDownscale && displayOptions.filter != SdlGpuFilter::Nearest &&
             rect.width != 0u && rect.height != 0u && (width > rect.width || height > rect.height)) {
             std::string error;
@@ -4881,6 +5783,29 @@ struct SdlGpuBackend::Impl {
         scale = targets->scale();
         activeScale.store(scale, std::memory_order_release);
         std::fprintf(stderr, "[gfx] internal resolution %ux\n", scale);
+    }
+
+    // The same point in the stream as applyRequestedScale. A change drops the
+    // texture cache, so the atlas is rebuilt with the new cells on next use.
+    void applyRequestedButtonIcons() {
+        const uint32_t requested = requestedButtonIcons.exchange(0u, std::memory_order_acq_rel);
+        if (requested == 0u || !textures)
+            return;
+        const auto style = static_cast<GsButtonIcons>(requested - 1u);
+        if (style == textures->buttonIcons())
+            return;
+        if (!flushDraws(true)) {
+            // Keep the request for the next presentation rather than drop it. A
+            // newer request that arrived meanwhile takes the slot and wins.
+            uint32_t expected = 0u;
+            requestedButtonIcons.compare_exchange_strong(expected, requested, std::memory_order_acq_rel,
+                                                         std::memory_order_acquire);
+            return;
+        }
+        lastSubmitValid = false;
+        textures->reset();
+        textures->setButtonIcons(style);
+        std::fprintf(stderr, "[gfx] button icons: %s\n", gsButtonIconsName(style));
     }
 
     // Uploads a CPU-composed frame into the present source. Only used when the
@@ -5365,6 +6290,13 @@ SdlGpuBackend::~SdlGpuBackend() {
             m_impl->videoEnhancer->release();
         if (m_impl->scaleFx)
             m_impl->scaleFx->release();
+        if (m_impl->hdFont)
+            m_impl->hdFont->release();
+        if (m_impl->hdHud)
+            m_impl->hdHud->release();
+        if (m_impl->hdIcons)
+            m_impl->hdIcons->release();
+        m_impl->releaseHdTexturePack();
         for (auto &slot : m_impl->presentationPool->slots) {
             for (auto *fence : {slot.prepared, slot.displayed}) {
                 if (!fence) continue;
@@ -5389,7 +6321,7 @@ SdlGpuBackend::~SdlGpuBackend() {
             SDL_ReleaseGPUTexture(m_impl->device.handle(), feedback.texture);
         if (m_impl->presentUpload)
             SDL_ReleaseGPUTexture(m_impl->device.handle(), m_impl->presentUpload);
-        for (auto *scratch : {&m_impl->sharpTexture, &m_impl->resampleTexture, &m_impl->compositeTexture, &m_impl->captureTexture})
+        for (auto *scratch : {&m_impl->sharpTexture, &m_impl->resampleTexture, &m_impl->borderTexture, &m_impl->compositeTexture, &m_impl->captureTexture})
             m_impl->releaseScratch(*scratch);
         if (m_impl->cpuLocalSource)
             SDL_ReleaseGPUTexture(m_impl->device.handle(), m_impl->cpuLocalSource);
@@ -5410,6 +6342,9 @@ SdlGpuBackend::~SdlGpuBackend() {
 
 void SdlGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize) {
     std::lock_guard lock(m_impl->mutex);
+    // Queued draws may sample the HD texture pack's textures, which are released below.
+    if (m_impl->hdTexPack && !m_impl->batches.empty())
+        m_impl->flushDraws();
     if (m_impl->device.valid())
         m_impl->retireAllSubmitFences();
     if (m_impl->scaleFx)
@@ -5420,6 +6355,17 @@ void SdlGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize) {
     m_impl->videoGeneration = 0u;
     m_impl->videoLastQuality = SdlGpuVideoQuality::Off;
     m_impl->scaleFxRendersThisFrame = 0u;
+    if (m_impl->hdFont)
+        m_impl->hdFont->release();
+    m_impl->hdFontBuildsThisFrame = 0u;
+    m_impl->hdFontDeferredSerials.clear();
+    if (m_impl->hdHud)
+        m_impl->hdHud->release();
+    if (m_impl->hdIcons)
+        m_impl->hdIcons->release();
+    m_impl->hdHudBuildsThisFrame = 0u;
+    m_impl->hdHudDeferredSerials.clear();
+    m_impl->releaseHdTexturePack();
     m_impl->vram.attach(vram, vramSize);
     m_impl->transferCommand = {};
     m_impl->patchingHostWrite = false;
@@ -5476,6 +6422,7 @@ void SdlGpuBackend::Reset() {
     m_impl->retireAllSubmitFences();
     m_impl->clearBatches();
     m_impl->vertices.clear();
+    m_impl->edgeStripQuads.clear();
     m_impl->localCopyCache.clear();
     m_impl->transferCommand = {};
     m_impl->patchingHostWrite = false;
@@ -5495,6 +6442,19 @@ void SdlGpuBackend::Reset() {
     m_impl->videoGeneration = 0u;
     m_impl->videoLastQuality = SdlGpuVideoQuality::Off;
     m_impl->scaleFxRendersThisFrame = 0u;
+    if (m_impl->hdFont)
+        m_impl->hdFont->release();
+    m_impl->hdFontBuildsThisFrame = 0u;
+    m_impl->hdFontDeferredSerials.clear();
+    if (m_impl->hdHud)
+        m_impl->hdHud->release();
+    if (m_impl->hdIcons)
+        m_impl->hdIcons->release();
+    m_impl->hdHudBuildsThisFrame = 0u;
+    m_impl->hdHudDeferredSerials.clear();
+    if (m_impl->hdTexPack && !m_impl->batches.empty())
+        m_impl->flushDraws();
+    m_impl->releaseHdTexturePack();
     if (m_impl->transfer)
         m_impl->transfer->reset();
     if (m_impl->textures)
@@ -5708,8 +6668,26 @@ GSPresentationTicket SdlGpuBackend::PreparePresentation(const GSPresentationRequ
         m_impl->presentSourceHeight = slot.height;
         m_impl->reportStats();
         m_impl->scaleFxRendersThisFrame = 0u;
+        m_impl->hdFontBuildsThisFrame = 0u;
+        m_impl->hdFontDeferredSerials.clear();
+        m_impl->hdHudBuildsThisFrame = 0u;
+        m_impl->hdHudDeferredSerials.clear();
+        m_impl->hdTexReadsThisFrame = 0u;
+        // Both requests are taken here, so a refresh that comes with a reload does not wait for the
+        // next frame. A reload drops the pack, which makes a refresh needless.
+        const bool hdTexReload = m_impl->hdTexFullReloadRequested.exchange(false, std::memory_order_relaxed);
+        const bool hdTexRefresh = m_impl->hdTexRefreshRequested.exchange(false, std::memory_order_relaxed);
+        if (hdTexReload)
+            m_impl->dropHdTexturePack();
+        else if (hdTexRefresh)
+            m_impl->refreshHdTexturePack();
+        if (m_impl->hdTexPack)
+            m_impl->hdTexPack->beginFrame();
         m_impl->lastError.clear();
         m_impl->applyRequestedScale();
+        m_impl->applyRequestedButtonIcons();
+        // Every composition path below sizes the frame at this scale (acquirePresentation).
+        slot.scale = std::max<uint32_t>(m_impl->scale, 1u);
         {
             Impl::ScopedTimer composeTimer(m_impl->presentComposeNanos);
             m_impl->acquirePresentation(request, stage);
@@ -5859,6 +6837,44 @@ uint32_t SdlGpuBackend::activeResolutionScale() const {
     return m_impl->activeScale.load(std::memory_order_acquire);
 }
 
+void SdlGpuBackend::requestButtonIcons(GsButtonIcons style) {
+    m_impl->requestedButtonIcons.store(static_cast<uint32_t>(style) + 1u, std::memory_order_release);
+}
+
+void SdlGpuBackend::setHdFontAnyAtlasForTests(bool any) {
+    std::lock_guard lock(m_impl->mutex);
+    if (!m_impl->hdFont)
+        m_impl->hdFont = std::make_unique<SdlGpuHdFont>(m_impl->device);
+    m_impl->hdFont->setAnyAtlasForTests(any);
+}
+
+void SdlGpuBackend::setHdFontFontsForTests(std::vector<uint8_t> primary, std::vector<uint8_t> symbols) {
+    std::lock_guard lock(m_impl->mutex);
+    if (!m_impl->hdFont)
+        m_impl->hdFont = std::make_unique<SdlGpuHdFont>(m_impl->device);
+    m_impl->hdFont->setFontsForTests(std::move(primary), std::move(symbols));
+}
+
+void SdlGpuBackend::setHdHudAnyAtlasForTests(bool any, HdHudSet set) {
+    std::lock_guard lock(m_impl->mutex);
+    if (!m_impl->hdHud)
+        m_impl->hdHud = std::make_unique<SdlGpuHdHud>(m_impl->device);
+    m_impl->hdHud->setAnyAtlasForTests(any, set);
+}
+
+void SdlGpuBackend::setHdHudFontForTests(std::vector<uint8_t> bytes) {
+    std::lock_guard lock(m_impl->mutex);
+    if (!m_impl->hdHud)
+        m_impl->hdHud = std::make_unique<SdlGpuHdHud>(m_impl->device);
+    m_impl->hdHud->setFontForTests(std::move(bytes));
+}
+
+void SdlGpuBackend::setButtonIconsAnyAtlasForTests(bool any) {
+    std::lock_guard lock(m_impl->mutex);
+    if (m_impl->textures)
+        m_impl->textures->setButtonIconsAnyAtlasForTests(any);
+}
+
 void SdlGpuBackend::setGameWidescreenQuery(GameWidescreenQuery query) {
     m_impl->widescreenQuery = query;
 }
@@ -5876,8 +6892,74 @@ void SdlGpuBackend::setDisplayOptions(const SdlGpuDisplayOptions &options) {
     m_impl->displayOptions = options;
     m_impl->removeLineBlend.store(options.removeLineBlend, std::memory_order_relaxed);
     m_impl->smooth2d.store(options.smooth2d, std::memory_order_relaxed);
+    m_impl->anisotropy.store(options.anisotropy, std::memory_order_relaxed);
     m_impl->videoQuality.store(options.videoQuality, std::memory_order_relaxed);
     m_impl->hdMovies.store(options.hdMovies, std::memory_order_relaxed);
+    m_impl->hdFontEnabled.store(options.hdFont, std::memory_order_relaxed);
+    // Turning the option on asks for a regions file that failed to load to be read again (see
+    // ensureHdTexPack).
+    const bool hdTexturesWereOn =
+        m_impl->hdTexturesEnabled.exchange(options.hdTextures, std::memory_order_relaxed);
+    if (options.hdTextures && !hdTexturesWereOn)
+        m_impl->hdTexReloadRequested.store(true, std::memory_order_relaxed);
+}
+
+void SdlGpuBackend::setHdTexturePackFolder(const std::string &folder) {
+    std::lock_guard lock(m_impl->mutex);
+    if (m_impl->hdTexFolder == folder)
+        return;
+    m_impl->dropHdTexturePack();
+    m_impl->hdTexFolder = folder;
+}
+
+void SdlGpuBackend::setHdTextureCaptureFolder(const std::string &folder) {
+    std::lock_guard lock(m_impl->mutex);
+    if (m_impl->hdTexCaptureFolder == folder)
+        return;
+    m_impl->dropHdTexturePack();
+    m_impl->hdTexCaptureFolder = folder;
+}
+
+void SdlGpuBackend::setHdTextureSynchronous(bool synchronous) {
+    std::lock_guard lock(m_impl->mutex);
+    if (m_impl->hdTexSynchronous == synchronous)
+        return;
+    m_impl->dropHdTexturePack();
+    m_impl->hdTexSynchronous = synchronous;
+}
+
+void SdlGpuBackend::requestHdTexturePackRefresh() {
+    m_impl->hdTexRefreshRequested.store(true, std::memory_order_relaxed);
+}
+
+void SdlGpuBackend::requestHdTexturePackReload() {
+    m_impl->hdTexFullReloadRequested.store(true, std::memory_order_relaxed);
+    m_impl->hdTexReloadRequests.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t SdlGpuBackend::hdTextureReloadRequestsForTests() const {
+    return m_impl->hdTexReloadRequests.load(std::memory_order_relaxed);
+}
+
+void SdlGpuBackend::setHdTextureLimitsForTests(uint64_t decodeBytes, uint64_t uploadBytesPerFrame,
+                                               uint64_t cacheBytes) {
+    std::lock_guard lock(m_impl->mutex);
+    m_impl->hdTexLimits = SdlGpuTexturePackLimits{decodeBytes, uploadBytesPerFrame, cacheBytes};
+    if (m_impl->hdTexPack)
+        m_impl->hdTexPack->setLimits(m_impl->hdTexLimits);
+}
+
+void SdlGpuBackend::setHdTextureLoaderPausedForTests(bool paused) {
+    std::lock_guard lock(m_impl->mutex);
+    m_impl->hdTexLoaderPaused = paused;
+    if (m_impl->hdTexPack)
+        m_impl->hdTexPack->setLoaderPaused(paused);
+}
+
+void SdlGpuBackend::waitHdTextureLoaderForTests() {
+    std::lock_guard lock(m_impl->mutex);
+    if (m_impl->hdTexPack)
+        m_impl->hdTexPack->waitForLoader();
 }
 
 void SdlGpuBackend::submitHdVideoFrame(const uint8_t *rgba, uint32_t width, uint32_t height,
@@ -6039,6 +7121,12 @@ SdlGpuStats SdlGpuBackend::stats() const {
         result.textureEvictions = cache.evictions;
         result.texelsExpanded = cache.texelsExpanded;
         result.texturesFromRenderTargets = cache.renderTargetSources;
+    }
+    if (m_impl->hdTexPack) {
+        result.hdTextureUploads = m_impl->hdTexPack->stats().uploads;
+        result.hdTextureCaptures = m_impl->hdTexPack->stats().captures;
+        result.hdTextureEvictions = m_impl->hdTexPack->stats().evictions;
+        result.hdTextureDecodeFailures = m_impl->hdTexPack->stats().decodeFailures;
     }
     result.pipelinesCreated = m_impl->device.pipelineCount();
     return result;

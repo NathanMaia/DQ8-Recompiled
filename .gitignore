@@ -34,6 +34,12 @@ assets-extracted/
 mc0/
 mc1/
 
+# HD texture packs, in-game captures and tools/hdtex output (game-derived, never committed)
+mods/textures/
+_captura/
+tools/hdtex/**/*.png
+*.partial
+
 # Ghidra projects
 *.gpr
 *.rep/

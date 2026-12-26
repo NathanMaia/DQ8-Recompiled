@@ -1,0 +1,22 @@
+7767517
+20 27
+Input input 0 1 data
+Split split_data 1 2 data data_a data_b
+Convolution conv0 1 1 data_a c0 0=16 1=3 4=1 5=1 6=432 9=1
+Split split_c0 1 2 c0 c0_a c0_b
+Convolution conv1 1 1 c0_a c1 0=16 1=3 4=1 5=1 6=2304 9=1
+Split split_c1 1 2 c1 c1_a c1_b
+Convolution conv2 1 1 c1_a c2 0=16 1=3 4=1 5=1 6=2304 9=1
+Split split_c2 1 2 c2 c2_a c2_b
+Convolution conv3 1 1 c2_a c3 0=16 1=3 4=1 5=1 6=2304 9=1
+Split split_c3 1 2 c3 c3_a c3_b
+Convolution conv4 1 1 c3_a c4 0=16 1=3 4=1 5=1 6=2304 9=1
+Split split_c4 1 2 c4 c4_a c4_b
+Convolution conv5 1 1 c4_a c5 0=16 1=3 4=1 5=1 6=2304 9=1
+Split split_c5 1 2 c5 c5_a c5_b
+Convolution conv6 1 1 c5_a c6 0=16 1=3 4=1 5=1 6=2304 9=1
+Concat cat 7 1 c0_b c1_b c2_b c3_b c4_b c5_b c6 cat 0=0
+Convolution last 1 1 cat last 0=12 1=1 5=1 6=1344
+PixelShuffle shuffle 1 1 last shuffle 0=2
+Interp interp 1 1 data_b up 0=2 1=2.000000e+00 2=2.000000e+00
+BinaryOp add 2 1 shuffle up output 0=0

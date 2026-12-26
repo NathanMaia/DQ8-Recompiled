@@ -24,8 +24,8 @@ constexpr const char *kQuitShortcut = "Cmd+Q";
 #else
 constexpr const char *kQuitShortcut = "Alt+F4";
 #endif
-constexpr const char *kProjectUrl = "https://github.com/Sinan-Karakaya/DQ8-Recompiled";
-constexpr const char *kIssuesUrl = "https://github.com/Sinan-Karakaya/DQ8-Recompiled/issues";
+constexpr const char *kProjectUrl = "https://github.com/NathanMaia/DQ8-Recompiled";
+constexpr const char *kIssuesUrl = "https://github.com/NathanMaia/DQ8-Recompiled/issues";
 
 // Function keys the menu owns; binding one would fight the shortcut.
 bool reservedKey(SDL_Scancode scancode) {
@@ -49,7 +49,14 @@ Overlay::Overlay(gfx::SdlGpuBackend &backend, Settings settings, std::string set
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
       , m_initialDebugHotkeys(m_settings.debugHotkeys)
 #endif
-{}
+{
+    // A host that gives its own reading of the generator (the previews) needs no job of its own.
+    if (!m_host.hdArtReading) {
+        m_hdArt = std::make_unique<hdart::HdArtJob>(m_settingsPath);
+        // A generator the launcher started, or one still running, shows its progress here too.
+        m_hdArt->watchPackage(m_host.hdArtPackageDir);
+    }
+}
 
 Overlay::~Overlay() {
     for (auto &saver : m_savers)
@@ -120,8 +127,13 @@ bool Overlay::wantsFrames() {
     // Queued input has to be consumed by a frame, or it replays later.
     const bool scriptWaiting = std::any_of(m_script.begin(), m_script.end(),
                                            [](const ScriptStep &step) { return !step.done && step.seconds >= 0.0; });
+    // A job working in the background keeps frames coming, so its progress shows with the menu shut.
+    // An interrupted job does not: nothing about it changes between frames.
+    const hdart::Snapshot job = readHdArt().snapshot;
+    const bool hdArtWorking = hdart::isWorking(job.state) && !job.interrupted;
     return m_menuOpen || m_capture.active || !m_toasts.empty() || m_settings.showFps || m_statsOpen ||
-           pausing() || scriptWaiting || !m_context->InputEventsQueue.empty();
+           pausing() || scriptWaiting || !m_context->InputEventsQueue.empty() || m_hdArtRefresh.wasWorking ||
+           hdArtWorking || m_hdArtRefresh.owed;
 }
 
 void Overlay::setMenuOpen(bool open) {
@@ -217,6 +229,10 @@ void Overlay::setFastForward(bool on) {
 }
 
 bool Overlay::handleEvent(const SDL_Event &event) {
+    // Before the context check, and before the menu takes the event: the Auto
+    // art follows the controller in use whether or not the menu is open.
+    m_lastUsedController = noteControllerUse(m_lastUsedController, event, m_settings.pad.stickDeadZone,
+                                             m_settings.pad.triggerThreshold);
     if (!m_context)
         return false;
     ImGui::SetCurrentContext(m_context);
@@ -438,6 +454,14 @@ void Overlay::render(SDL_GPUCommandBuffer *commands, SDL_GPUTexture *target, uin
     ++m_presents;
     runScript();
     updateScale();
+    m_controllers = m_backend.padInput().controllers();
+    // The art follows the controller in use, so it is resolved every frame and
+    // sent to the backend only when it changes.
+    const gfx::GsButtonIcons icons = resolvedButtonIcons();
+    if (icons != m_requestedButtonIcons) {
+        m_backend.requestButtonIcons(icons);
+        m_requestedButtonIcons = icons;
+    }
     updateNavigation();
     ImGui_ImplSDLGPU3_NewFrame();
     ImGui_ImplSDL3_NewFrame();
@@ -482,7 +506,7 @@ void Overlay::updateNavigation() {
         // The button that opened the menu or ended a capture is still down;
         // navigation waits for its release so it does not activate anything.
         bool down = false;
-        for (const auto &controller : m_backend.padInput().controllers())
+        for (const auto &controller : m_controllers)
             if (SDL_Gamepad *gamepad = SDL_GetGamepadFromID(controller.id))
                 for (int button = 0; button < SDL_GAMEPAD_BUTTON_COUNT && !down; ++button)
                     down = SDL_GetGamepadButton(gamepad, static_cast<SDL_GamepadButton>(button));
@@ -515,6 +539,8 @@ void Overlay::drawFrame() {
             m_pendingScale = 0u;
         }
     }
+    // Before the menu, so a refresh the job asks for is not held a frame back.
+    updateHdArt();
     if (m_menuOpen)
         drawMenuBar();
     if (m_settingsOpen)
@@ -674,7 +700,7 @@ void Overlay::drawMenuBar() {
 
 // The bar's right end: pause state, frame rate, what is playing, the way out.
 void Overlay::drawStatus() {
-    const auto controllers = m_backend.padInput().controllers();
+    const auto &controllers = m_controllers;
     const auto active = std::find_if(controllers.begin(), controllers.end(),
                                      [](const gfx::ControllerInfo &info) { return info.active; });
     std::string device = active != controllers.end() ? controllerFamilyName(active->type)
@@ -1101,11 +1127,14 @@ void Overlay::requestScale(uint32_t scale) {
 }
 
 SDL_GamepadType Overlay::displayedControllerType() const {
-    const auto controllers = m_backend.padInput().controllers();
-    for (const auto &controller : controllers)
-        if (controller.active)
-            return controller.type;
-    return controllers.empty() ? SDL_GAMEPAD_TYPE_STANDARD : controllers.front().type;
+    if (const gfx::ControllerInfo *inUse = controllerInUse(m_controllers, m_lastUsedController))
+        return inUse->type;
+    return m_controllers.empty() ? SDL_GAMEPAD_TYPE_STANDARD : m_controllers.front().type;
+}
+
+gfx::GsButtonIcons Overlay::resolvedButtonIcons() const {
+    return resolveButtonIcons(m_settings.buttonIcons, m_settings.pad.controllers, m_controllers,
+                              m_lastUsedController);
 }
 
 } // namespace dq8::ui

@@ -132,6 +132,9 @@ private:
     std::atomic<bool> m_running{false}, m_succeeded{false}, m_cancel{false};
     std::atomic<uint64_t> m_logVersion{0};
     ChildEnvironment m_environment;
+    // The CMake and Ninja this build runs: full paths on Windows, found before the
+    // steps start; the names themselves elsewhere.
+    std::string m_cmake = "cmake", m_ninja = "ninja";
     std::filesystem::path m_logFile;
 };
 
@@ -143,6 +146,14 @@ bool parseNinjaProgress(const std::string &line, uint64_t &done, uint64_t &total
 std::filesystem::path recompilerPath(const std::filesystem::path &repo);
 std::filesystem::path gamePath(const std::filesystem::path &repo);
 std::filesystem::path extractedDisc(const std::filesystem::path &workspace);
+
+// The longest path a ninja build in `build` reads or writes, from its build.ninja
+// text, with the build folder itself: each output and input, implicit ones too, but
+// not phony aliases or order-only inputs, which name no file. `build` must be
+// absolute. over is 0 when every one of them fits `limit`.
+PathOverflow buildPathOverflow(const std::string &ninjaText, const std::filesystem::path &build, size_t limit);
+// The longest of `files`, which must be absolute; over is 0 when all of them fit `limit`.
+PathOverflow filesOverflow(const std::vector<std::filesystem::path> &files, size_t limit);
 
 // What a finished build was made from: the game files' folder, the release
 // (empty from a checkout) and the disc it checked.
@@ -173,6 +184,23 @@ bool configuredWith(const std::filesystem::path &build, const std::string &compi
 // Whether the cache in `build` was made in another folder: the build was moved,
 // and CMake refuses that cache until it configures fresh.
 bool cmakeCacheMoved(const std::filesystem::path &build);
+
+// Whether the cache in `build` names `cmake` and `ninja` as the tools it was
+// configured with. A build made with others, such as a Cygwin CMake, must start
+// over. Without a cache there is nothing to name.
+bool cacheUsesTools(const std::filesystem::path &build, const std::string &cmake, const std::string &ninja);
+
+// What every CMake configure of the build gets after `args`: on Windows, the
+// Visual Studio compiler, the CMake and Ninja named by full path, and a fresh
+// configure when the cache names other tools; then the payload's libraries.
+std::vector<std::string> configureArguments(const std::filesystem::path &build, std::vector<std::string> args,
+                                            const std::vector<std::string> &payloadArgs, const std::string &cmake,
+                                            const std::string &ninja);
+
+// What a checkout's game build gets so that it finds the SDL3 that payload.py
+// puts in build/deps, as a release's game does: CMAKE_PREFIX_PATH naming that
+// folder when it exists, nothing otherwise (CMake then looks in the system).
+std::vector<std::string> checkoutLibraryArguments(const std::filesystem::path &repo);
 
 #if defined(_WIN32)
 // What runs args after Visual Studio's vcvars64.bat, from a batch file it

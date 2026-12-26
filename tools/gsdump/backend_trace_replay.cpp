@@ -60,6 +60,41 @@ int main(int argc, char **argv) try {
             if (s >= 1 && s <= 8)
                 gpu->setResolutionScale(static_cast<uint32_t>(s));
         }
+        // Replay-only switches for the HD text font and the 2D filter, the same
+        // settings the menu sends. Other display options keep their defaults.
+        SdlGpuDisplayOptions replayOptions = gpu->displayOptions();
+        const char *hdFont = std::getenv("DQ8_GFX_REPLAY_HD_FONT");
+        replayOptions.hdFont = hdFont && std::strcmp(hdFont, "1") == 0;
+        // DQ8_GFX_REPLAY_HD_TEXTURES names an HD texture pack folder. Its PNGs are loaded
+        // and uploaded at once, so the frames do not depend on the loader thread's timing.
+        if (const char *hdTextures = std::getenv("DQ8_GFX_REPLAY_HD_TEXTURES"); hdTextures && *hdTextures) {
+            replayOptions.hdTextures = true;
+            gpu->setHdTextureSynchronous(true);
+            gpu->setHdTexturePackFolder(hdTextures);
+        }
+        if (const char *smooth = std::getenv("DQ8_GFX_REPLAY_SMOOTH2D")) {
+            if (std::strcmp(smooth, "off") == 0) replayOptions.smooth2d = SdlGpuSmooth2d::Off;
+            else if (std::strcmp(smooth, "sharp") == 0) replayOptions.smooth2d = SdlGpuSmooth2d::BicubicSharp;
+            else if (std::strcmp(smooth, "scalefx") == 0) replayOptions.smooth2d = SdlGpuSmooth2d::ScaleFx;
+        }
+        // DQ8_GFX_REPLAY_ANISO=2, 4, 8 or 16 asks for that anisotropic filter level. Unset, 0 or off is off.
+        if (const char *aniso = std::getenv("DQ8_GFX_REPLAY_ANISO"); aniso && *aniso) {
+            if (std::strcmp(aniso, "0") == 0 || std::strcmp(aniso, "off") == 0) replayOptions.anisotropy = SdlGpuAnisotropy::Off;
+            else if (std::strcmp(aniso, "2") == 0) replayOptions.anisotropy = SdlGpuAnisotropy::X2;
+            else if (std::strcmp(aniso, "4") == 0) replayOptions.anisotropy = SdlGpuAnisotropy::X4;
+            else if (std::strcmp(aniso, "8") == 0) replayOptions.anisotropy = SdlGpuAnisotropy::X8;
+            else if (std::strcmp(aniso, "16") == 0) replayOptions.anisotropy = SdlGpuAnisotropy::X16;
+            else throw std::runtime_error("Unknown anisotropy (2, 4, 8 or 16)");
+        }
+        // DQ8_GFX_REPLAY_BUTTON_ICONS=xbox|nintendo asks for those button icons. The HD interface
+        // art option is turned on for them, with no pack, so their HD icons are drawn.
+        if (const char *icons = std::getenv("DQ8_GFX_REPLAY_BUTTON_ICONS"); icons && *icons) {
+            if (std::strcmp(icons, "xbox") == 0) gpu->requestButtonIcons(GsButtonIcons::Xbox);
+            else if (std::strcmp(icons, "nintendo") == 0) gpu->requestButtonIcons(GsButtonIcons::Nintendo);
+            else throw std::runtime_error("Unknown button icons (xbox or nintendo)");
+            replayOptions.hdTextures = true;
+        }
+        gpu->setDisplayOptions(replayOptions);
         backend = std::move(hardware);
     }
     const char *workerValue = std::getenv("DQ8_GS_WORKER");
@@ -342,6 +377,22 @@ int main(int argc, char **argv) try {
             static_cast<unsigned long long>(s.nativePresents),
             static_cast<unsigned long long>(s.composedPresents),
             static_cast<unsigned long long>(s.gpuComposedPresents));
+        std::printf("hd: font-builds=%llu hud-reads=%llu hud-builds=%llu hud-draws=%llu\n",
+            static_cast<unsigned long long>(s.hdFontBuilds), static_cast<unsigned long long>(s.hdHudReads),
+            static_cast<unsigned long long>(s.hdHudBuilds), static_cast<unsigned long long>(s.hdHudDraws));
+        // Printed only when HD button icons were drawn, so a replay without them reads as before.
+        if (s.hdIconDraws != 0u)
+            std::printf("hd-icons: draws=%llu\n", static_cast<unsigned long long>(s.hdIconDraws));
+        // Printed only when the anisotropic filter drew something, so a replay without it reads as before.
+        if (s.anisotropicDraws != 0u)
+            std::printf("anisotropic: draws=%llu\n", static_cast<unsigned long long>(s.anisotropicDraws));
+        // Printed only when the texture pack is in use, so a replay without it reads as before.
+        const char *hdTexturesEnv = std::getenv("DQ8_GFX_REPLAY_HD_TEXTURES");
+        const char *captureEnv = std::getenv("DQ8_HD_TEXTURES_CAPTURE");
+        if ((hdTexturesEnv && *hdTexturesEnv) || (captureEnv && *captureEnv))
+            std::printf("hd-textures: draws=%llu reads=%llu uploads=%llu captures=%llu\n",
+                static_cast<unsigned long long>(s.hdTextureDraws), static_cast<unsigned long long>(s.hdTextureReads),
+                static_cast<unsigned long long>(s.hdTextureUploads), static_cast<unsigned long long>(s.hdTextureCaptures));
         std::printf("approximations: blends=%llu saturated=%llu destination-alpha-factor=%llu "
                     "bit-masks=%llu destination-alpha-test=%llu alpha-fail=%llu "
                     "color-wrap=%llu untranslated-textures=%llu widened-alpha-replays=%llu "

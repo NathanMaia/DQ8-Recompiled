@@ -1,0 +1,42 @@
+version 1
+retratos 256 128 0 0 96 96 48 48 nearest
+paineis 256 512 0 0 256 128 32 32 nearest
+paineis 256 512 60 128 98 90 98 30 nearest
+paineis 256 512 158 158 98 30 98 30 nearest
+paineis 256 512 0 182 40 18 40 18 nearest
+paineis 256 512 0 200 50 18 50 18 nearest
+paineis 256 512 0 272 128 18 128 18 nearest
+paineis 256 128 0 0 128 128 32 32 nearest
+paineis 256 128 224 0 32 12 16 6 nearest parcial
+paineis 256 128 128 0 56 60 56 60 nearest
+paineis 256 128 96 0 48 48 48 48 nearest
+paineis 256 128 144 48 48 48 48 48 nearest
+paineis 256 128 132 96 48 16 24 8 nearest
+paineis 256 128 208 56 48 24 24 24 nearest parcial
+paineis 256 128 0 98 56 30 28 30 nearest parcial
+paineis 256 128 56 102 36 24 36 24 nearest parcial
+paineis 256 128 208 104 24 24 24 24 nearest parcial
+paineis 256 128 180 108 26 8 26 8 nearest parcial
+paineis 256 128 220 22 10 14 10 14 nearest parcial
+paineis 512 256 256 128 256 128 256 128 nearest
+paineis 256 256 0 0 256 48 64 48 linear
+paineis 256 256 0 48 256 208 256 208 linear
+icones 256 256 0 0 256 256 32 32 linear
+moedas 256 256 80 68 16 40 16 20 linear
+glifos 256 256 0 112 154 48 22 24 linear
+glifos 256 256 0 160 242 96 22 24 linear
+paineis 256 256 0 128 128 128 32 32 nearest parcial
+botoes 256 256 0 20 88 22 22 22 linear
+mapas 512 512 0 0 512 448 512 448 linear parcial
+mapaicones 128 128 0 0 40 32 40 32 nearest parcial
+mapaicones 128 128 0 32 96 96 32 32 nearest parcial
+marcador 64 64 0 0 64 64 32 32 linear parcial
+paineis 256 256 0 0 128 128 32 32 nearest parcial
+paineis 128 128 0 0 128 128 32 32 nearest parcial
+paineis 256 128 0 0 256 128 256 128 nearest parcial
+paineis 256 256 0 0 256 256 256 256 nearest parcial
+paineis 256 512 0 0 256 384 256 384 nearest parcial
+paineis 512 256 0 128 256 128 256 128 nearest parcial
+mapaicones 128 128 0 0 128 128 128 128 nearest parcial
+mapaicones 128 64 0 0 128 64 128 64 nearest parcial
+mapaicones 512 256 0 0 512 256 512 256 linear parcial

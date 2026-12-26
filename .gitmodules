@@ -3,7 +3,7 @@
 	url = https://github.com/NathanMaia/PS2Recomp.git
 [submodule "thirdparty/simde"]
 	path = thirdparty/simde
-	url = https://github.com/simd-everywhere/simde.git
+	url = https://github.com/NathanMaia/simde.git
 [submodule "thirdparty/imgui"]
 	path = thirdparty/imgui
-	url = https://github.com/ocornut/imgui.git
+	url = https://github.com/NathanMaia/imgui.git

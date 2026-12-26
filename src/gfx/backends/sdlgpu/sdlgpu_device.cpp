@@ -2,6 +2,7 @@
 
 #include "gs_draw.frag.spv.h"
 #include "gs_draw.frag.smooth2d.spv.h"
+#include "gs_draw.frag.aniso.spv.h"
 #include "gs_draw.vert.spv.h"
 #include "gs_feedback_blur.frag.spv.h"
 #include "gs_index8.frag.spv.h"
@@ -11,6 +12,7 @@
 #ifdef DQ8_GFX_HAS_MSL
 #include "gs_draw.frag.msl.h"
 #include "gs_draw.frag.smooth2d.msl.h"
+#include "gs_draw.frag.aniso.msl.h"
 #include "gs_draw.frag.fetch.msl.h"
 #include "gs_draw.vert.msl.h"
 #include "gs_feedback_blur.frag.msl.h"
@@ -167,6 +169,7 @@ size_t GsPipelineKeyHash::operator()(const GsPipelineKey &key) const {
         (static_cast<uint64_t>(key.destinationFactor) << 48u) |
         (static_cast<uint64_t>(key.blendOperation) << 56u));
     mix(key.smooth2d);
+    mix(key.anisotropic);
     return static_cast<size_t>(hash);
 }
 
@@ -264,6 +267,22 @@ bool SdlGpuDevice::create(std::string &error) {
             destroy();
             return false;
         }
+
+        SDL_GPUShaderCreateInfo anisoInfo = fragmentInfo;
+        anisoInfo.code = reinterpret_cast<const uint8_t *>(kGsDrawAnisoFragSpirv);
+        anisoInfo.code_size = sizeof(kGsDrawAnisoFragSpirv);
+#ifdef DQ8_GFX_HAS_MSL
+        if (metal) {
+            anisoInfo.code = reinterpret_cast<const uint8_t *>(kGsDrawAnisoFragSpirvMsl);
+            anisoInfo.code_size = sizeof(kGsDrawAnisoFragSpirvMsl);
+        }
+#endif
+        m_anisoFragmentShader = SDL_CreateGPUShader(m_device, &anisoInfo);
+        if (!m_anisoFragmentShader) {
+            error = std::string("SDL_CreateGPUShader(aniso fragment): ") + SDL_GetError();
+            destroy();
+            return false;
+        }
     }
 
     SDL_GPUSamplerCreateInfo samplerInfo{};
@@ -320,6 +339,8 @@ void SdlGpuDevice::destroy() {
         SDL_ReleaseGPUSampler(m_device, m_linearSampler);
     if (m_sampler)
         SDL_ReleaseGPUSampler(m_device, m_sampler);
+    if (m_anisoFragmentShader)
+        SDL_ReleaseGPUShader(m_device, m_anisoFragmentShader);
     if (m_smooth2dFragmentShader)
         SDL_ReleaseGPUShader(m_device, m_smooth2dFragmentShader);
     if (m_fragmentShader)
@@ -329,6 +350,7 @@ void SdlGpuDevice::destroy() {
     m_linearSampler = nullptr;
     m_sampler = nullptr;
     m_smooth2dFragmentShader = nullptr;
+    m_anisoFragmentShader = nullptr;
     m_fragmentShader = nullptr;
     m_vertexShader = nullptr;
     SDL_DestroyGPUDevice(m_device);
@@ -1156,10 +1178,13 @@ SDL_GPUGraphicsPipeline *SdlGpuDevice::pipeline(const GsPipelineKey &key, std::s
 
     SDL_GPUGraphicsPipelineCreateInfo info{};
     info.vertex_shader = m_vertexShader;
-    info.fragment_shader =
-        (key.smooth2d != 0u && m_smooth2dFragmentShader != nullptr)
-            ? m_smooth2dFragmentShader
-            : m_fragmentShader;
+    // smooth2d takes precedence over anisotropic. Without a separate shader (the
+    // framebuffer-fetch path) both fall back to the plain fragment shader.
+    info.fragment_shader = m_fragmentShader;
+    if (key.smooth2d != 0u && m_smooth2dFragmentShader != nullptr)
+        info.fragment_shader = m_smooth2dFragmentShader;
+    else if (key.anisotropic != 0u && m_anisoFragmentShader != nullptr)
+        info.fragment_shader = m_anisoFragmentShader;
     info.vertex_input_state.vertex_buffer_descriptions = &bufferDescription;
     info.vertex_input_state.num_vertex_buffers = 1u;
     info.vertex_input_state.vertex_attributes = kAttributes.data();

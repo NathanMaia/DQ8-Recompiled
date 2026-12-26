@@ -1,4 +1,6 @@
 include_guard(GLOBAL)
+# Before the sse2neon declaration below, so the archive is the one that counts.
+include("${CMAKE_CURRENT_LIST_DIR}/Dq8Archives.cmake")
 add_library(dq8_host_simd INTERFACE)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$")
     include(FetchContent)

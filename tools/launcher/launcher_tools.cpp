@@ -10,6 +10,18 @@
 
 namespace dq8::launcher {
 namespace {
+#if defined(_WIN32)
+constexpr char kSearchSeparator = ';';
+constexpr const char *kPythonProgram = "python.exe";
+#else
+constexpr char kSearchSeparator = ':';
+constexpr const char *kPythonProgram = "python3";
+#endif
+// A checkout's upscaler, where the developer puts it: the release's own path.
+constexpr const char *kCheckoutUpscaler = "tools/upscaler/realesrgan-ncnn-vulkan.exe";
+// The HD art locator, beside the game's settings.ini; src/ui/hdart_job.cpp reads it.
+constexpr const char *kLocatorFile = "hdart-tools.txt";
+
 std::string home() {
     if (const char *value = SDL_getenv("HOME"))
         return value;
@@ -91,6 +103,20 @@ bool versionAtLeast(const std::vector<int> &version, std::initializer_list<int> 
         ++i;
     }
     return true;
+}
+
+FoundProgram firstWorkingProgram(const std::vector<std::pair<std::string, std::filesystem::path>> &candidates,
+                                 const std::function<std::string(const std::filesystem::path &)> &works) {
+    for (const auto &[origin, path] : candidates) {
+        std::error_code ec;
+        if (path.empty() || !std::filesystem::is_regular_file(path, ec) ||
+            posixRuntimeDir(pathUtf8(path.parent_path())))
+            continue;
+        const std::string version = works(path);
+        if (!version.empty())
+            return FoundProgram{path, origin, version};
+    }
+    return {};
 }
 
 bool ToolReport::ready() const {
@@ -357,6 +383,86 @@ std::string visualStudioInstallPath(const ChildEnvironment &environment) {
                         "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"},
                        environment);
 }
+
+namespace {
+// The folders of a PATH-style list, in order; empty entries left out.
+std::vector<std::filesystem::path> searchFolders(const std::string &searchPath) {
+    std::vector<std::filesystem::path> folders;
+    for (size_t start = 0; start <= searchPath.size();) {
+        size_t end = searchPath.find(';', start);
+        if (end == std::string::npos)
+            end = searchPath.size();
+        const std::string dir = searchPath.substr(start, end - start);
+        start = end + 1u;
+        if (!dir.empty())
+            folders.push_back(utf8Path(dir));
+    }
+    return folders;
+}
+
+// Every line a command prints, or empty when it fails.
+std::string outputText(const std::vector<std::string> &args, const ChildEnvironment &environment) {
+    std::string text, error;
+    const std::atomic<bool> never{false};
+    const int code = runProcess(args, environment, [&](const std::string &line) { text += line + "\n"; }, never, error);
+    return code == 0 ? text : std::string();
+}
+
+// The Tools row for a program found by its full path, or a missing one.
+ToolCheck foundTool(const char *name, const char *purpose, const FoundProgram &program) {
+    ToolCheck check{name, purpose};
+    if (program.path.empty())
+        return check;
+    check.found = true;
+    check.version = program.version;
+    check.path = pathUtf8(program.path);
+    check.purpose += " (" + program.origin + ")";
+    return check;
+}
+} // namespace
+
+WindowsBuildTools windowsBuildTools(const ChildEnvironment &environment, const Payload *payload) {
+    using Candidates = std::vector<std::pair<std::string, std::filesystem::path>>;
+    const std::string install = visualStudioInstallPath(environment);
+    Candidates cmake, ninja;
+    if (payload) {
+        cmake.emplace_back("the release", payload->cmakeBin / "cmake.exe");
+        ninja.emplace_back("the release", payload->ninjaBin / "ninja.exe");
+    }
+    if (!install.empty()) {
+        // Visual Studio's C++ tools bring both, in Common7 beside its IDE.
+        const std::filesystem::path tools =
+            utf8Path(install) / "Common7" / "IDE" / "CommonExtensions" / "Microsoft" / "CMake";
+        cmake.emplace_back("Visual Studio", tools / "CMake" / "bin" / "cmake.exe");
+        ninja.emplace_back("Visual Studio", tools / "Ninja" / "ninja.exe");
+    }
+    const char *programFiles = SDL_getenv("ProgramFiles");
+    cmake.emplace_back("Program Files", utf8Path(programFiles && *programFiles ? programFiles : "C:\\Program Files") /
+                                            "CMake" / "bin" / "cmake.exe");
+    for (const std::filesystem::path &folder : searchFolders(joinedPath(environment.extraPath))) {
+        cmake.emplace_back("PATH", folder / "cmake.exe");
+        ninja.emplace_back("PATH", folder / "ninja.exe");
+    }
+
+    // CMake must be a Windows build: a Cygwin or MSYS one has none of the NMake generators.
+    const auto cmakeWorks = [&](const std::filesystem::path &program) -> std::string {
+        const std::vector<int> version = parseVersion(probeOutput({pathUtf8(program), "--version"}, environment));
+        if (version.empty() || !versionAtLeast(version, {3, 24}))
+            return {};
+        const std::string generators = outputText({pathUtf8(program), "-E", "capabilities"}, environment);
+        if (generators.find("\"NMake Makefiles\"") == std::string::npos)
+            return {};
+        return versionText(version);
+    };
+    const auto ninjaWorks = [&](const std::filesystem::path &program) -> std::string {
+        const std::vector<int> version = parseVersion(probeOutput({pathUtf8(program), "--version"}, environment));
+        return version.empty() ? std::string() : versionText(version);
+    };
+    WindowsBuildTools tools;
+    tools.cmake = firstWorkingProgram(cmake, cmakeWorks);
+    tools.ninja = firstWorkingProgram(ninja, ninjaWorks);
+    return tools;
+}
 #endif
 
 ToolReport checkTools(const ChildEnvironment &environment, const Payload *payload) {
@@ -372,8 +478,15 @@ ToolReport checkTools(const ChildEnvironment &environment, const Payload *payloa
         for (const auto &[name, version] : payload->versions)
             report.tools.push_back(includedTool(name, version));
     } else {
+#if defined(_WIN32)
+        // The copies a build runs, not whichever PATH finds first.
+        const WindowsBuildTools built = windowsBuildTools(environment, nullptr);
+        report.tools.push_back(foundTool("CMake", "Configures the build", built.cmake));
+        report.tools.push_back(foundTool("Ninja", "Runs the build", built.ninja));
+#else
         report.tools.push_back(probe("CMake", "Configures the build", {"cmake", "--version"}, environment, {3, 24}));
         report.tools.push_back(probe("Ninja", "Runs the build", {"ninja", "--version"}, environment));
+#endif
 #if defined(_WIN32)
         ToolCheck python =
             probe("Python", "Translates the game code", {"py", "-3", "--version"}, environment, {3, 10});
@@ -425,6 +538,15 @@ ToolReport checkTools(const ChildEnvironment &environment, const Payload *payloa
     report.installCommand = install.command;
     report.instructions = install.instructions;
     report.install = install.action;
+    // Visual Studio's C++ tools bring CMake and Ninja, so say that before the command.
+    const auto usable = [&](const char *name) {
+        return std::any_of(report.tools.begin(), report.tools.end(),
+                           [&](const ToolCheck &tool) { return tool.name == name && tool.usable(); });
+    };
+    if (!payload && !compilerMissing && !sdkMissing && (!usable("CMake") || !usable("Ninja")))
+        report.instructions = "Visual Studio is installed without CMake or Ninja: add \"C++ CMake tools for Windows\" "
+                              "in the Visual Studio Installer, or paste the command below into a terminal. SDL3 and "
+                              "FFmpeg come from vcpkg; see the wiki's Building page.";
 #else
     const LinuxInstall install = linuxInstall(distribution(), payload != nullptr);
     report.installCommand = install.command.empty() ? std::string() : "sudo sh -c '" + install.command + "'";
@@ -432,6 +554,88 @@ ToolReport checkTools(const ChildEnvironment &environment, const Payload *payloa
     report.install = packageAction(install, environment);
 #endif
     return report;
+}
+
+std::filesystem::path findProgram(const std::string &name, const std::string &searchPath) {
+    size_t start = 0;
+    while (start <= searchPath.size()) {
+        size_t end = searchPath.find(kSearchSeparator, start);
+        if (end == std::string::npos)
+            end = searchPath.size();
+        const std::string dir = searchPath.substr(start, end - start);
+        start = end + 1u;
+        // A Cygwin or MSYS program is never the one a build uses, whatever its folder is called.
+        if (dir.empty() || posixRuntimeDir(dir))
+            continue;
+        const std::filesystem::path candidate = utf8Path(dir) / utf8Path(name);
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(candidate, ec))
+            continue;
+#if defined(_WIN32)
+        // Windows' alias for python.exe lives in WindowsApps; it opens the Store and runs nothing.
+        std::string folder = pathUtf8(candidate.parent_path().filename());
+        std::transform(folder.begin(), folder.end(), folder.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (folder == "windowsapps")
+            continue;
+#endif
+        return candidate;
+    }
+    return {};
+}
+
+HdArtTools writeHdArtTools(const std::filesystem::path &settingsFile, const Payload *payload,
+                           const std::filesystem::path &checkout, std::string &error) {
+    std::filesystem::path python, source, upscaler, models;
+    std::string version;
+    if (payload) {
+        python = payload->python;
+        source = payload->source;
+        upscaler = payload->upscaler;
+        models = payload->models;
+        version = payload->version;
+    } else {
+        // A checkout runs on the system's Python; its upscaler counts only where the developer put it.
+        python = findProgram(kPythonProgram, joinedPath(extraToolDirs()));
+        source = checkout;
+        std::error_code ec;
+        const std::filesystem::path own = checkout / kCheckoutUpscaler;
+        if (std::filesystem::is_regular_file(own, ec)) {
+            upscaler = own;
+            models = own.parent_path() / "models";
+        }
+        if (python.empty() || upscaler.empty())
+            return HdArtTools::NotConfigured;
+    }
+
+    const std::filesystem::path folder = settingsFile.parent_path();
+    std::error_code ec;
+    if (!folder.empty())
+        std::filesystem::create_directories(folder, ec);
+    const std::filesystem::path file = folder / kLocatorFile;
+    // Written beside the old one and renamed over it, so the reader never sees half a file.
+    const std::filesystem::path temporary = folder / (std::string(kLocatorFile) + ".tmp");
+    {
+        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+        out << "# Written by the DQ8Recomp launcher at each start.\n"
+            << "python=" << pathUtf8(python) << '\n'
+            << "script=" << pathUtf8(source / "tools" / "hdtex" / "gerar_pacote.py") << '\n'
+            << "upscaler=" << pathUtf8(upscaler) << '\n'
+            << "models=" << pathUtf8(models) << '\n'
+            << "version=" << version << '\n';
+        out.close();
+        if (!out) {
+            error = "Cannot write " + pathUtf8(temporary) + ".";
+            return HdArtTools::Failed;
+        }
+    }
+    std::filesystem::rename(temporary, file, ec);
+    if (ec) {
+        error = "Cannot replace " + pathUtf8(file) + ": " + ec.message();
+        std::filesystem::remove(temporary, ec);
+        return HdArtTools::Failed;
+    }
+    return HdArtTools::Written;
 }
 
 } // namespace dq8::launcher

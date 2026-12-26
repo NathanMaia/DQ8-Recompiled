@@ -12,6 +12,8 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <optional>
 #include <string>
 
 namespace dq8::ui {
@@ -21,8 +23,8 @@ using gfx::PadInput;
 constexpr const char *kTimes = "\xC3\x97"; // U+00D7, spelled out for compilers without /utf-8
 constexpr const char *kPageNames[] = {"Display", "Sound", "Controls", "Interface"};
 constexpr Icon kPageIcons[] = {Icon::Display, Icon::Sound, Icon::Controls, Icon::Interface};
-constexpr const char *kProjectUrl = "https://github.com/Sinan-Karakaya/DQ8-Recompiled";
-constexpr const char *kIssuesUrl = "https://github.com/Sinan-Karakaya/DQ8-Recompiled/issues";
+constexpr const char *kProjectUrl = "https://github.com/NathanMaia/DQ8-Recompiled";
+constexpr const char *kIssuesUrl = "https://github.com/NathanMaia/DQ8-Recompiled/issues";
 
 constexpr ImGuiWindowFlags kDialogFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
                                           ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
@@ -102,6 +104,84 @@ std::string conflictWith(const gfx::PadConfig &config, PadInput input, bool keyb
                 return gfx::padInputName(static_cast<PadInput>(other));
     }
     return {};
+}
+
+// The HD art section's helpers: its numbers, and the signs it draws while a job works.
+unsigned long long wide(uint64_t value) { return static_cast<unsigned long long>(value); }
+
+// "m:ss", or "h:mm:ss" from an hour on.
+std::string clockText(uint64_t ms) {
+    const uint64_t seconds = ms / 1000u;
+    char text[32];
+    if (seconds >= 3600u)
+        std::snprintf(text, sizeof(text), "%llu:%02llu:%02llu", wide(seconds / 3600u), wide(seconds / 60u % 60u),
+                      wide(seconds % 60u));
+    else
+        std::snprintf(text, sizeof(text), "%llu:%02llu", wide(seconds / 60u), wide(seconds % 60u));
+    return text;
+}
+
+// The job's estimate, rounded up: "about 40 s left", then "about 3 min left".
+std::string etaText(uint64_t ms) {
+    const uint64_t seconds = std::max<uint64_t>((ms + 999u) / 1000u, 1u);
+    char text[48];
+    if (seconds < 60u)
+        std::snprintf(text, sizeof(text), "about %llu s left", wide(seconds));
+    else
+        std::snprintf(text, sizeof(text), "about %llu min left", wide((seconds + 59u) / 60u));
+    return text;
+}
+
+// The job's "done/total" detail, when it has one.
+bool splitCounts(const std::string &text, uint64_t &done, uint64_t &total) {
+    const size_t slash = text.find('/');
+    if (slash == std::string::npos)
+        return false;
+    done = std::strtoull(text.c_str(), nullptr, 10);
+    total = std::strtoull(text.c_str() + slash + 1, nullptr, 10);
+    return true;
+}
+
+// A paragraph that wraps at the width it is given: in `colour`, or muted when it is 0.
+void paragraph(const std::string &text, ImU32 colour = 0) {
+    ImGui::PushTextWrapPos(0.0f);
+    if (colour != 0)
+        ImGui::TextColored(color(colour), "%s", text.c_str());
+    else
+        mutedText("%s", text.c_str());
+    ImGui::PopTextWrapPos();
+}
+
+// Dots round a ring, one lit at a time and turning: the sign that the job is alive.
+void spinner(ImVec2 center, float radius) {
+    ImDrawList *list = ImGui::GetWindowDrawList();
+    constexpr int kDots = 8;
+    const float head = std::fmod(static_cast<float>(ImGui::GetTime()) * 10.0f, static_cast<float>(kDots));
+    for (int dot = 0; dot < kDots; ++dot) {
+        const float angle = static_cast<float>(dot) * (6.2831853f / kDots);
+        // How far this dot trails the lit one, going round the ring.
+        const float lag = std::fmod(head - static_cast<float>(dot) + kDots, static_cast<float>(kDots));
+        const float alpha = 0.18f + 0.82f * (1.0f - lag / kDots);
+        list->AddCircleFilled(ImVec2(center.x + std::cos(angle) * radius, center.y + std::sin(angle) * radius),
+                              radius * 0.24f, withAlpha(palette::kGold, alpha));
+    }
+}
+
+// A bar with a band sliding along it, for a job whose size is not known yet.
+void sweepingBar(float width) {
+    const float height = em(0.9f);
+    const ImVec2 min = ImGui::GetCursorScreenPos();
+    const ImVec2 max(min.x + width, min.y + height);
+    ImGui::Dummy(ImVec2(width, height));
+    ImDrawList *list = ImGui::GetWindowDrawList();
+    list->AddRectFilled(min, max, palette::kFill, height * 0.5f);
+    list->PushClipRect(min, max, true);
+    const float band = width * 0.28f;
+    const float travel = std::fmod(static_cast<float>(ImGui::GetTime()) * 0.6f, 1.0f);
+    const float left = min.x - band + travel * (width + band);
+    list->AddRectFilled(ImVec2(left, min.y), ImVec2(left + band, max.y), withAlpha(palette::kGold, 0.85f),
+                        height * 0.5f);
+    list->PopClipRect();
 }
 } // namespace
 
@@ -256,6 +336,15 @@ void Overlay::drawDisplayPage() {
             markDirty();
         }
 
+        settingRow("Anisotropic filtering", "Sharpens textures seen at a steep angle. Higher levels cost more.");
+        static constexpr const char *kAnisotropyModes[] = {"Off", "2x", "4x", "8x", "16x"};
+        int anisotropy = static_cast<int>(m_settings.display.anisotropy);
+        if (segmented("anisotropic", &anisotropy, kAnisotropyModes, 5)) {
+            m_settings.display.anisotropy = static_cast<gfx::SdlGpuAnisotropy>(anisotropy);
+            m_backend.setDisplayOptions(m_settings.display);
+            markDirty();
+        }
+
         settingRow("Integer scaling", "Whole multiples of the picture's height: even lines, with borders.");
         if (toggle("integer", &m_settings.display.integerScale)) {
             m_backend.setDisplayOptions(m_settings.display);
@@ -274,6 +363,12 @@ void Overlay::drawDisplayPage() {
             markDirty();
         }
 
+        settingRow("Hide edge border", "Crops the one-pixel black frame the game draws around its picture, and stretches the rest over the same area.");
+        if (toggle("edgeborder", &m_settings.display.hideEdgeBorder)) {
+            m_backend.setDisplayOptions(m_settings.display);
+            markDirty();
+        }
+
         static constexpr const char *kSmooth2dHelp[] = {
             "Point sampling, as the PS2: sharp, pixelated text and portraits.",
             "Smooth curves over the text and portraits, at 2x or more.",
@@ -286,6 +381,18 @@ void Overlay::drawDisplayPage() {
         int smooth2d = static_cast<int>(m_settings.display.smooth2d);
         if (segmented("smooth2d", &smooth2d, kSmooth2dModes, 5, kSmooth2dUsable)) {
             m_settings.display.smooth2d = static_cast<gfx::SdlGpuSmooth2d>(smooth2d);
+            m_backend.setDisplayOptions(m_settings.display);
+            markDirty();
+        }
+
+        settingRow("HD text", "Redraws the game's text from a system font. Needs an internal resolution of 2x or more.");
+        if (toggle("hdfont", &m_settings.display.hdFont)) {
+            m_backend.setDisplayOptions(m_settings.display);
+            markDirty();
+        }
+
+        settingRow("HD interface art", "Replaces the declared interface art with the HD textures in mods/textures/ when present. Needs an internal resolution of 2x or more.");
+        if (toggle("hdtextures", &m_settings.display.hdTextures)) {
             m_backend.setDisplayOptions(m_settings.display);
             markDirty();
         }
@@ -322,6 +429,249 @@ void Overlay::drawDisplayPage() {
         }
         endSettings();
     }
+
+    sectionHeader("HD art");
+    if (m_scrollToHdArt) {
+        // showHdArt asked for the section to be shown.
+        ImGui::SetScrollHereY(0.0f);
+        m_scrollToHdArt = false;
+    }
+    drawHdArtSection();
+}
+
+HdArtReading Overlay::readHdArt() const {
+    if (m_host.hdArtReading)
+        return m_host.hdArtReading();
+    HdArtReading reading;
+    reading.available = m_hdArt->available();
+    reading.problem = m_hdArt->problem();
+    reading.tools = m_hdArt->tools();
+    reading.snapshot = m_hdArt->snapshot();
+    return reading;
+}
+
+void Overlay::showHdArt() {
+    openSettings(SettingsPage::Display);
+    m_scrollToHdArt = true;
+}
+
+void Overlay::showHdArtConfirm() { m_hdArtConfirming = true; }
+
+void Overlay::startHdArt() {
+    m_hdArtConfirming = false;
+    if (!m_hdArt) {
+        // Only a host with its own reading has no job, and that host cannot start one.
+        m_hdArtError = "The HD art generator could not start.";
+        return;
+    }
+    std::string error;
+    if (!m_hdArt->start(m_host.hdArtDataDir, m_host.hdArtPackageDir, error)) {
+        m_hdArtError = error.empty() ? "The HD art generator could not start." : error;
+        return;
+    }
+    m_hdArtError.clear();
+    // Starting it turns HD interface art on: that is what the package is for.
+    m_settings.display.hdTextures = true;
+    m_backend.setDisplayOptions(m_settings.display);
+    markDirty();
+}
+
+void Overlay::cancelHdArt() {
+    m_hdArtConfirming = false;
+    if (!m_hdArt)
+        return;
+    m_hdArtFeedbackJob = m_hdArt->snapshot().id;
+    if (m_hdArt->cancel())
+        m_hdArtCancelSent = true;
+    else
+        m_hdArtStopError = "The cancel request could not be written.";
+}
+
+void Overlay::forceStopHdArt() {
+    if (!m_hdArt)
+        return;
+    m_hdArtFeedbackJob = m_hdArt->snapshot().id;
+    std::string error;
+    if (m_hdArt->forceStop(error)) {
+        // The job is interrupted now: Continue resumes it from what is already made.
+        m_hdArtStopError.clear();
+        m_hdArtCancelSent = false;
+    } else {
+        m_hdArtStopError = error;
+    }
+}
+
+// Refreshes the HD interface art while the generator makes images: at most every 2 s, and once more
+// when the job ends. wantsFrames keeps frames coming while a job works, so this runs with the menu shut.
+void Overlay::updateHdArt() {
+    const hdart::Snapshot job = readHdArt().snapshot;
+    if (job.id != m_hdArtJobId) {
+        // Another job is shown now, so an error from an earlier start is no longer about it. No job
+        // (id 0) keeps it: a failed start leaves none behind.
+        if (hdart::startErrorOutdated(m_hdArtJobId, job.id))
+            m_hdArtError.clear();
+        m_hdArtJobId = job.id;
+    }
+    if (hdart::jobWorking(job) && !job.interrupted)
+        m_hdArtConfirming = false;
+    // The done count is read from the detail; PackRefresh uses it only while the job works.
+    uint64_t done = 0, total = 0;
+    std::optional<uint64_t> doneNow;
+    if (splitCounts(job.detail, done, total))
+        doneNow = done;
+    // PackRefresh says which requests the backend gets this time.
+    const hdart::PackRefresh::Ask ask = m_hdArtRefresh.step(job, doneNow, now());
+    if (ask.reload)
+        m_backend.requestHdTexturePackReload();
+    if (ask.refresh)
+        m_backend.requestHdTexturePackRefresh();
+}
+
+// The HD art section: what the generator is doing, and the buttons that start, stop and resume it.
+// It is drawn from a reading of the job; nothing here reads the disk.
+void Overlay::drawHdArtSection() {
+    const HdArtReading reading = readHdArt();
+    const hdart::Snapshot &job = reading.snapshot;
+    const bool stalled = job.interrupted;
+    const bool running = hdart::isWorking(job.state) && !stalled;
+    // Stalled while its lock is still held: the generator runs, but it has stopped reporting.
+    const bool hung = stalled && job.alive;
+    if (!hung || job.id != m_hdArtFeedbackJob) {
+        // The Cancel and Force stop feedback belongs to a hung job only.
+        m_hdArtCancelSent = false;
+        m_hdArtStopError.clear();
+    }
+    if (m_backend.activeResolutionScale() < 2u)
+        paragraph("The result needs an internal resolution of 2x or more. At 1x the game keeps its own interface art.",
+                  palette::kWarn);
+
+    if (!reading.available) {
+        const bool noUpscaler = reading.tools.found && reading.tools.upscaler.empty();
+        paragraph(noUpscaler ? "The HD art upscaler is not set up. Open the launcher once to set it up again."
+                             : "Open the launcher once to set up HD art.");
+        if (!reading.problem.empty())
+            paragraph(reading.problem);
+        return;
+    }
+
+    if (running) {
+        const float line = ImGui::GetTextLineHeight();
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(ImVec2(line, line));
+        spinner(ImVec2(at.x + line * 0.5f, at.y + line * 0.5f), line * 0.36f);
+        ImGui::SameLine(0.0f, em(0.6f));
+        ImGui::TextUnformatted(job.state == hdart::State::Cancelling ? "Stopping..." : "Working...");
+
+        const float width = ImGui::GetContentRegionAvail().x;
+        if (job.percent >= 0) {
+            char label[16];
+            std::snprintf(label, sizeof(label), "%d%%", job.percent);
+            ImGui::ProgressBar(static_cast<float>(job.percent) / 100.0f, ImVec2(width, em(0.9f)), label);
+        } else {
+            sweepingBar(width);
+        }
+        uint64_t done = 0, total = 0;
+        if (splitCounts(job.detail, done, total))
+            paragraph(std::to_string(done) + " of " + std::to_string(total) + " images");
+        if (job.stageCount > 0) {
+            std::string step = "Step " + std::to_string(job.stageIndex) + " of " + std::to_string(job.stageCount);
+            if (!job.stage.empty())
+                step += ": " + job.stage;
+            paragraph(step);
+        }
+        std::string timing = "Elapsed " + clockText(job.elapsedMs);
+        if (job.hasEta)
+            timing += ", " + etaText(job.etaMs);
+        paragraph(timing);
+        paragraph("The game may stutter while this runs. You can keep playing, or cancel and finish later from the launcher.",
+                  palette::kWarn);
+        ImGui::BeginDisabled(job.state == hdart::State::Cancelling);
+        if (iconButton("Cancel", Icon::Close))
+            cancelHdArt();
+        ImGui::EndDisabled();
+    } else if (hung) {
+        paragraph("The generator is not responding. It has not reported for " +
+                      std::to_string(hdart::Heartbeat::kStallMs / 1000) + " seconds.",
+                  palette::kWarn);
+        paragraph("Force stop ends it. The images already made are kept.");
+        if (m_hdArtCancelSent)
+            paragraph("Cancel sent. It has not stopped yet, because the generator is not answering.",
+                      palette::kWarn);
+        const char *cancelLabel = "Cancel";
+        if (job.state == hdart::State::Cancelling)
+            cancelLabel = "Cancelling...";
+        else if (m_hdArtCancelSent)
+            cancelLabel = "Cancel sent";
+        ImGui::BeginDisabled(job.state == hdart::State::Cancelling || m_hdArtCancelSent);
+        if (iconButton(cancelLabel, Icon::Close))
+            cancelHdArt();
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (iconButton("Force stop", Icon::Warning))
+            forceStopHdArt();
+        if (!m_hdArtStopError.empty()) {
+            paragraph(m_hdArtStopError, palette::kBad);
+            paragraph("To stop it by hand, end python.exe in Task Manager.", palette::kWarn);
+        }
+    } else if (m_hdArtConfirming) {
+        paragraph("The game is running. Generating now can make it stutter, because both use the graphics card. "
+                  "For a smooth game, close it and generate from the launcher instead.",
+                  palette::kWarn);
+        if (iconButton("Generate now", Icon::Play, true))
+            startHdArt();
+        ImGui::SameLine();
+        if (iconButton("Cancel", Icon::Close))
+            m_hdArtConfirming = false;
+    } else if (stalled || job.state == hdart::State::Cancelled) {
+        paragraph(stalled ? "The generator has not reported for " + std::to_string(hdart::Heartbeat::kStallMs / 1000) +
+                                " seconds, so it may have stopped."
+                          : "Generation stopped before it finished.",
+                  palette::kWarn);
+        uint64_t done = 0, total = 0;
+        if (splitCounts(job.detail, done, total))
+            paragraph(std::to_string(done) + " of " + std::to_string(total) + " images done so far");
+        if (iconButton("Continue", Icon::Play, true))
+            m_hdArtConfirming = true;
+    } else if (job.state == hdart::State::Error) {
+        paragraph("Generation failed.", palette::kBad);
+        if (!job.error.empty())
+            paragraph(job.error);
+        if (job.failed > 0)
+            paragraph(std::to_string(job.failed) + " images could not be made.");
+        if (iconButton("Try again", Icon::Reset, true))
+            m_hdArtConfirming = true;
+    } else if (job.state == hdart::State::Done) {
+        if (job.failed > 0) {
+            // The run ended, but some images were not made.
+            paragraph("HD art is incomplete: " + std::to_string(job.failed) +
+                          " images could not be made. See gerador.log.",
+                      palette::kWarn);
+            if (iconButton("Try again", Icon::Reset, true))
+                m_hdArtConfirming = true;
+        } else {
+            paragraph("HD interface art is ready.", palette::kGood);
+            if (hdart::offersUpdate(job)) {
+                // Still usable. Update runs the generator again, which remakes only the images that are out of date.
+                paragraph("It was made by an older version of the generator. It still works; update it to get the "
+                          "current art.",
+                          palette::kWarn);
+                if (iconButton("Update HD art", Icon::Reset, true))
+                    m_hdArtConfirming = true;
+            } else if (iconButton("Generate again", Icon::Reset)) {
+                m_hdArtConfirming = true;
+            }
+        }
+    } else {
+        paragraph("Builds HD versions of the interface art from the game's data. It can take a long time. "
+                  "Starting it also turns on HD interface art.");
+        if (iconButton("Generate HD art", Icon::Play, true))
+            m_hdArtConfirming = true;
+    }
+    // A failed start is shown under whichever state is drawn, until the job it followed changes.
+    if (!running && !m_hdArtError.empty())
+        paragraph(m_hdArtError, palette::kBad);
+    if (!m_host.hdArtPackageDir.empty())
+        paragraph("Saved in " + m_host.hdArtPackageDir);
 }
 
 void Overlay::drawSoundPage() {
@@ -370,6 +720,13 @@ void Overlay::drawInterfacePage() {
         settingRow("Back + Start opens the menu", "The Guide button (Xbox, PS, Home) always does.");
         if (toggle("backstart", &m_settings.backStartOpensMenu))
             markDirty();
+        settingRow("Button icons", "Auto follows the controller in use.");
+        static constexpr const char *kButtonIconNames[] = {"Auto", "PlayStation", "Xbox", "Nintendo"};
+        int buttonIcons = static_cast<int>(m_settings.buttonIcons);
+        if (segmented("buttonicons", &buttonIcons, kButtonIconNames, 4)) {
+            m_settings.buttonIcons = static_cast<ButtonIcons>(buttonIcons);
+            markDirty();
+        }
         endSettings();
     }
 
@@ -446,7 +803,7 @@ void Overlay::drawInterfacePage() {
 }
 
 void Overlay::drawControlsPage() {
-    const auto controllers = m_backend.padInput().controllers();
+    const auto &controllers = m_controllers;
     sectionHeader("Devices");
     if (beginSettings("devices")) {
         gfx::PadConfig config = m_settings.pad;

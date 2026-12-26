@@ -57,7 +57,9 @@ struct GsGpuVertex {
     float a = 0.0f;
     float fog = 1.0f;
     // Texel rectangle a 2D sprite may read, packed as u + v * 1024 (minimum
-    // in texelMin, maximum in texelMax). Read only with kFragFlagSmooth2d.
+    // in texelMin, maximum in texelMax, inclusive). Read with kFragFlagSmooth2d
+    // and kFragFlagAnisotropic; with the latter, a minimum above the maximum on
+    // either axis means no limit.
     float texelMin = 0.0f;
     float texelMax = 0.0f;
 };
@@ -101,6 +103,15 @@ inline constexpr uint32_t kFragFlagNativeGrid = 1u << 6u;
 // Smooth 2D draw: Catmull-Rom over the texel rectangle carried by the vertex.
 inline constexpr uint32_t kFragFlagSmooth2d = 1u << 7u;
 inline constexpr uint32_t kFragFlagHdVideo = 1u << 10u;
+// HD HUD sprite: its bilinear taps over the HD texels clamp to the HD texels of
+// its texel rectangle (region), so a tap past the sprite takes the edge HD texel.
+inline constexpr uint32_t kFragFlagHdHudClamp = 1u << 11u;
+// Anisotropic filtering of a linear, unscaled texture sample: bilinear taps along
+// the major axis of the texel footprint (gs_draw.frag, DQ8_ENABLE_ANISO variant).
+// Bits 13-15 hold log2 of the most taps, 1..4 (2 to 16 taps); 0 reads as 1.
+inline constexpr uint32_t kFragFlagAnisotropic = 1u << 12u;
+inline constexpr uint32_t kFragAnisoLog2Shift = 13u;
+inline constexpr uint32_t kFragAnisoLog2Mask = 7u << 13u;
 inline constexpr uint32_t kFragTargetScaleShift = 24u;
 
 struct GsPipelineKey {
@@ -115,6 +126,9 @@ struct GsPipelineKey {
     uint8_t destinationFactor = 0u;
     uint8_t blendOperation = 0u;
     uint8_t smooth2d = 0u;
+    // Selects the anisotropic variant (kFragFlagAnisotropic draws). Ignored when
+    // smooth2d is set, and on the framebuffer-fetch path, which has no such shader.
+    uint8_t anisotropic = 0u;
 
     bool operator==(const GsPipelineKey &other) const = default;
 };
@@ -229,6 +243,7 @@ private:
     SDL_GPUShader *m_vertexShader = nullptr;
     SDL_GPUShader *m_fragmentShader = nullptr;
     SDL_GPUShader *m_smooth2dFragmentShader = nullptr;
+    SDL_GPUShader *m_anisoFragmentShader = nullptr;
     SDL_GPUSampler *m_sampler = nullptr;
     SDL_GPUSampler *m_linearSampler = nullptr;
     SDL_GPUTextureFormat m_depthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;

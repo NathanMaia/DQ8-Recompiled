@@ -15,14 +15,20 @@
 //     scale resolution -- so colour is compared within a threshold.
 
 #include "gfx/backends/sdlgpu/sdlgpu_backend.h"
+#include "gfx/backends/sdlgpu/sdlgpu_hdfont.h"
+#include "gfx/backends/sdlgpu/sdlgpu_texpack.h"
+#include "gfx/gs/gs_button_icons.h"
 #include "gfx/gs/gs_vram.h"
+#include "gfx/gs/gs_texture_pack.h"
 #include "gfx/gs/gs_transfer.h"
 
 #include "runtime/gs/gs_cpu_backend.h"
 
 #include <SDL3/SDL_stdinc.h>
+#include <SDL3/SDL_surface.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -30,6 +36,8 @@
 #include <future>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -3302,6 +3310,5891 @@ bool hdVideoReplacementCase(Harness &harness) {
     return true;
 }
 
+// -----------------------------------------------------------------------
+// Button icons over the controller atlas. A synthetic 256x256 8-bit texture
+// stands in for the real atlas. With the test hook on, the cache lets any such
+// texture through, whatever its palette; a texture with no texel hash must still
+// sit at the atlas's base address. Expectations come from a CPU model of the
+// indices and the palette, never from the PS2 art.
+// -----------------------------------------------------------------------
+
+namespace {
+
+using dq8::gfx::GsButtonIcon;
+using dq8::gfx::GsButtonIcons;
+using AtlasModel = std::vector<uint8_t>;
+
+constexpr uint32_t kAtlasSize = 256u;
+// The real atlas's base: TBP0 0x2a00, which is page 336. Texels span pages 336..343.
+constexpr uint32_t kAtlasPage = dq8::gfx::kButtonAtlasTbp0 >> 5u;
+// A base the atlas does not sit at, for the render target case that must keep the PS2 art.
+constexpr uint32_t kAtlasElsewherePage = 400u;
+constexpr uint32_t kAtlasBw = 4u;      // 256 texels = 4 blocks of 64
+constexpr uint32_t kAtlasClutPage = 480u;
+// The whole frame: the face and shoulder cells sit inside it, with plain
+// atlas texels around them.
+constexpr uint32_t kAtlasViewW = 128u;
+constexpr uint32_t kAtlasViewH = 64u;
+
+uint8_t atlasIndexAt(uint32_t x, uint32_t y, uint32_t generation) {
+    return static_cast<uint8_t>(x * 7u + y * 13u + (x >> 3u) * 5u + generation * 31u);
+}
+
+uint32_t atlasPaletteAt(uint32_t index) {
+    return rgba(static_cast<uint8_t>(index * 3u + 17u), static_cast<uint8_t>(255u - index),
+                static_cast<uint8_t>(index * 7u + 5u), 0x80u);
+}
+
+// A texel index reads CLUT slot clutSlot(index): CSM1 swaps index bits 3 and 4.
+uint32_t clutSlot(uint32_t index) {
+    return (index & ~0x18u) | ((index & 0x08u) << 1u) | ((index & 0x10u) >> 1u);
+}
+
+void seedAtlasPalette(Harness &harness) {
+    dq8::gfx::GsVram writer;
+    writer.attach(harness.gpuVram.data(), kVramBytes);
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const uint32_t slot = clutSlot(i);
+        writer.write(GS_PSM_CT32, kAtlasClutPage << 5u, 1u, slot & 15u, slot >> 4u, atlasPaletteAt(i));
+    }
+}
+
+// Writes every index into local memory before anything is cached.
+void seedAtlasTexels(Harness &harness, AtlasModel &model, uint32_t generation) {
+    dq8::gfx::GsVram writer;
+    writer.attach(harness.gpuVram.data(), kVramBytes);
+    for (uint32_t y = 0u; y < kAtlasSize; ++y) {
+        for (uint32_t x = 0u; x < kAtlasSize; ++x) {
+            const uint8_t index = atlasIndexAt(x, y, generation);
+            model[y * kAtlasSize + x] = index;
+            writer.write(GS_PSM_T8, kAtlasPage << 5u, kAtlasBw, x, y, index);
+        }
+    }
+}
+
+// A host write through the backend, so the texture cache hears about it.
+void hostWriteAtlasTexel(Harness &harness, AtlasModel &model, uint32_t x, uint32_t y, uint8_t index) {
+    harness.gpu->WriteVram(GS_PSM_T8, kAtlasPage << 5u, kAtlasBw, x, y, index);
+    model[y * kAtlasSize + x] = index;
+}
+
+GSDrawState atlasState(uint32_t page = kAtlasPage) {
+    GSDrawState state = baseState();
+    state.prim.tme = true;
+    state.prim.fst = true;
+    state.context.tex0.tbp0 = page << 5u;
+    state.context.tex0.tbw = kAtlasBw;
+    state.context.tex0.psm = GS_PSM_T8;
+    state.context.tex0.cbp = kAtlasClutPage << 5u;
+    state.context.tex0.cpsm = GS_PSM_CT32;
+    state.context.tex0.csm = 0u;
+    state.context.tex0.tfx = 1u;  // DECAL: the texel colour goes straight through
+    state.context.tex0.tcc = 1u;
+    state.textureWidth = kAtlasSize;
+    state.textureHeight = kAtlasSize;
+    return state;
+}
+
+// Draws the top-left view of the atlas 1:1 into the frame and reads it back.
+void drawAtlasView(Harness &harness, uint32_t page = kAtlasPage) {
+    harness.gpu->Submit(texelSprite(atlasState(page), 0.0f, 0.0f, static_cast<float>(kAtlasViewW),
+                                    static_cast<float>(kAtlasViewH), static_cast<float>(kAtlasViewW),
+                                    static_cast<float>(kAtlasViewH)));
+    harness.finish();
+}
+
+// The colour the frame should show at atlas texel (x, y): the icon's texel in
+// a replaced cell, or the palette entry of the texel's index elsewhere.
+uint32_t expectedAtlasRgb(const AtlasModel &model, const std::vector<GsButtonIcon> &icons,
+                          uint32_t x, uint32_t y) {
+    for (const GsButtonIcon &icon : icons) {
+        if (x < icon.x || y < icon.y || x >= icon.x + icon.width || y >= icon.y + icon.height)
+            continue;
+        const size_t texel = (static_cast<size_t>(y - icon.y) * icon.width + (x - icon.x)) * 4u;
+        return rgba(icon.rgba[texel], icon.rgba[texel + 1u], icon.rgba[texel + 2u], 0u);
+    }
+    return atlasPaletteAt(model[y * kAtlasSize + x]) & 0x00ffffffu;
+}
+
+// Counts view texels whose colour differs from the model and reports the first.
+uint32_t atlasViewMismatches(Harness &harness, const AtlasModel &model, GsButtonIcons style,
+                             const char *label) {
+    const std::vector<GsButtonIcon> icons = dq8::gfx::gsButtonIcons(style);
+    uint32_t mismatches = 0u;
+    for (uint32_t y = 0u; y < kAtlasViewH; ++y) {
+        for (uint32_t x = 0u; x < kAtlasViewW; ++x) {
+            const uint32_t got = harness.gpuPixel(x, y) & 0x00ffffffu;
+            const uint32_t want = expectedAtlasRgb(model, icons, x, y) & 0x00ffffffu;
+            if (got == want)
+                continue;
+            if (mismatches == 0u) {
+                std::fprintf(stderr, "FAIL: %s: first mismatch at (%u,%u) got %06x want %06x\n",
+                             label, x, y, got, want);
+            }
+            ++mismatches;
+        }
+    }
+    return mismatches;
+}
+
+// Icons change at a presentation, as they do in the game.
+void applyIconStyle(Harness &harness, GsButtonIcons style) {
+    harness.gpu->requestButtonIcons(style);
+    (void)presentFrame(harness);
+}
+
+// Ends a case with the test hook off and the backend asked for the PS2 art.
+struct IconCaseGuard {
+    Harness &harness;
+    ~IconCaseGuard() {
+        harness.gpu->setButtonIconsAnyAtlasForTests(false);
+        harness.gpu->requestButtonIcons(GsButtonIcons::Original);
+    }
+};
+
+// Without the test hook, a 256x256 8-bit texture is the atlas only when its
+// palette and texels are the atlas's own. This one is not, so it keeps the PS2
+// art even though Xbox is asked for.
+bool buttonIconsUnrecognisedAtlasCase(Harness &harness) {
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    IconCaseGuard guard{harness};
+    harness.gpu->setButtonIconsAnyAtlasForTests(false);
+    seedAtlasPalette(harness);
+    AtlasModel model(kAtlasSize * kAtlasSize);
+    seedAtlasTexels(harness, model, 0u);
+
+    applyIconStyle(harness, GsButtonIcons::Xbox);
+    drawAtlasView(harness);
+    if (reportBackendError(harness, "button icons unrecognised"))
+        return false;
+    return atlasViewMismatches(harness, model, GsButtonIcons::Original, "button icons unrecognised") == 0u;
+}
+
+// The PS2 art, then Xbox, then Nintendo. Each change lands at the next
+// presentation, and the atlas is rebuilt with the new cells.
+bool buttonIconsFirstBuildCase(Harness &harness) {
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    IconCaseGuard guard{harness};
+    harness.gpu->setButtonIconsAnyAtlasForTests(true);
+    seedAtlasPalette(harness);
+    AtlasModel model(kAtlasSize * kAtlasSize);
+    seedAtlasTexels(harness, model, 0u);
+
+    drawAtlasView(harness);
+    if (reportBackendError(harness, "button icons original"))
+        return false;
+    if (atlasViewMismatches(harness, model, GsButtonIcons::Original, "button icons original") != 0u)
+        return false;
+
+    applyIconStyle(harness, GsButtonIcons::Xbox);
+    drawAtlasView(harness);
+    if (reportBackendError(harness, "button icons xbox"))
+        return false;
+    if (atlasViewMismatches(harness, model, GsButtonIcons::Xbox, "button icons xbox") != 0u)
+        return false;
+
+    applyIconStyle(harness, GsButtonIcons::Nintendo);
+    drawAtlasView(harness);
+    if (reportBackendError(harness, "button icons nintendo"))
+        return false;
+    return atlasViewMismatches(harness, model, GsButtonIcons::Nintendo, "button icons nintendo") == 0u;
+}
+
+// Every index re-sent after the icons are in: the cells come back, and the
+// rest of the view shows the new indices. Then partial writes, one beside the
+// cells and one inside a cell.
+bool buttonIconsResendCase(Harness &harness) {
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    IconCaseGuard guard{harness};
+    harness.gpu->setButtonIconsAnyAtlasForTests(true);
+    seedAtlasPalette(harness);
+    AtlasModel model(kAtlasSize * kAtlasSize);
+    seedAtlasTexels(harness, model, 0u);
+    applyIconStyle(harness, GsButtonIcons::Xbox);
+    drawAtlasView(harness);
+    if (atlasViewMismatches(harness, model, GsButtonIcons::Xbox, "button icons before resend") != 0u)
+        return false;
+
+    for (uint32_t y = 0u; y < kAtlasSize; ++y)
+        for (uint32_t x = 0u; x < kAtlasSize; ++x)
+            hostWriteAtlasTexel(harness, model, x, y, atlasIndexAt(x, y, 1u));
+    drawAtlasView(harness);
+    if (reportBackendError(harness, "button icons resend"))
+        return false;
+    if (atlasViewMismatches(harness, model, GsButtonIcons::Xbox, "button icons after full resend") != 0u)
+        return false;
+
+    // Beside the cells: plain texels under the new indices.
+    for (uint32_t y = 48u; y < 64u; ++y)
+        for (uint32_t x = 0u; x < 16u; ++x)
+            hostWriteAtlasTexel(harness, model, x, y, atlasIndexAt(x, y, 2u));
+    // Inside the circle cell: the icon must cover the write again.
+    for (uint32_t y = 24u; y < 28u; ++y)
+        for (uint32_t x = 8u; x < 12u; ++x)
+            hostWriteAtlasTexel(harness, model, x, y, atlasIndexAt(x, y, 2u));
+    drawAtlasView(harness);
+    if (reportBackendError(harness, "button icons partial"))
+        return false;
+    return atlasViewMismatches(harness, model, GsButtonIcons::Xbox, "button icons after partial writes") == 0u;
+}
+
+// The indices of `model` arrive as a host transfer into the atlas pages at `page`, through a
+// 256x256 colour target over those pages, so the target owns them. A texture the cache builds
+// from them is expanded from that target and has no texel hashes.
+void transferAtlasThroughTarget(Harness &harness, uint32_t page, const AtlasModel &model) {
+    // A 256x256 colour target over the atlas pages, so it owns them.
+    GSDrawState target = baseState();
+    target.context.frame = {page, 4u, GS_PSM_CT32, 0u};
+    target.context.scissor = {0u, static_cast<uint16_t>(kAtlasSize - 1u), 0u,
+                              static_cast<uint16_t>(kAtlasSize - 1u)};
+    harness.gpu->Submit(spriteBatch(target, 0.0f, 0.0f, static_cast<float>(kAtlasSize),
+                                    static_cast<float>(kAtlasSize), rgba(0x80u, 0x80u, 0x80u, 0x80u)));
+
+    // The indices arrive as a host transfer into those pages, as the game's
+    // atlas upload does, in raster order.
+    GSTransferCommand command{};
+    command.direction = 0u;
+    command.bitbltbuf.dbp = page << 5u;
+    command.bitbltbuf.dbw = kAtlasBw;
+    command.bitbltbuf.dpsm = GS_PSM_T8;
+    command.trxreg.rrw = kAtlasSize;
+    command.trxreg.rrh = kAtlasSize;
+    harness.gpu->BeginTransfer(command);
+    for (uint32_t offset = 0u; offset < model.size();) {
+        const uint32_t count = std::min<uint32_t>(4096u, static_cast<uint32_t>(model.size()) - offset);
+        harness.gpu->UploadImage(model.data() + offset, count);
+        offset += count;
+    }
+}
+
+// The atlas as the game has it, built over the pages at `page`: indices that a
+// host transfer put into a colour target over those pages. The cache expands the
+// texture from that target on the GPU, so its texels carry no hash, and only the
+// palette and the base address identify it. The style is asked for before the
+// first build: a rebuild after a style change reads VRAM and hashes the texels,
+// which would skip the base address check. At the atlas's base the Xbox cells go
+// on; anywhere else the PS2 art stays.
+bool renderTargetAtlasCase(Harness &harness, uint32_t page, bool isAtlas) {
+    const std::string label = isAtlas ? "button icons target" : "button icons target elsewhere";
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Xbox);
+    IconCaseGuard guard{harness};
+    harness.gpu->setButtonIconsAnyAtlasForTests(true);
+    seedAtlasPalette(harness);
+    AtlasModel model(kAtlasSize * kAtlasSize);
+    for (uint32_t y = 0u; y < kAtlasSize; ++y)
+        for (uint32_t x = 0u; x < kAtlasSize; ++x)
+            model[y * kAtlasSize + x] = atlasIndexAt(x, y, 0u);
+    transferAtlasThroughTarget(harness, page, model);
+
+    drawAtlasView(harness, page);
+    if (reportBackendError(harness, label.c_str()))
+        return false;
+    const GsButtonIcons shown = isAtlas ? GsButtonIcons::Xbox : GsButtonIcons::Original;
+    if (atlasViewMismatches(harness, model, shown, label.c_str()) != 0u)
+        return false;
+    if (harness.gpu->stats().texturesFromRenderTargets == 0u) {
+        std::fprintf(stderr, "FAIL: %s: the atlas was not sourced from a render target\n", label.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool buttonIconsRenderTargetCase(Harness &harness) {
+    return renderTargetAtlasCase(harness, kAtlasPage, true);
+}
+
+// The same render target atlas at another base: it is not the button atlas, so
+// Xbox is never applied and the cells stay original.
+bool buttonIconsRenderTargetElsewhereCase(Harness &harness) {
+    return renderTargetAtlasCase(harness, kAtlasElsewherePage, false);
+}
+
+// Xbox, then back to the PS2 art: the cells return to the atlas's own texels.
+bool buttonIconsOriginalCase(Harness &harness) {
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    IconCaseGuard guard{harness};
+    harness.gpu->setButtonIconsAnyAtlasForTests(true);
+    seedAtlasPalette(harness);
+    AtlasModel model(kAtlasSize * kAtlasSize);
+    seedAtlasTexels(harness, model, 0u);
+
+    applyIconStyle(harness, GsButtonIcons::Xbox);
+    drawAtlasView(harness);
+    if (atlasViewMismatches(harness, model, GsButtonIcons::Xbox, "button icons back: xbox") != 0u)
+        return false;
+
+    applyIconStyle(harness, GsButtonIcons::Original);
+    drawAtlasView(harness);
+    if (reportBackendError(harness, "button icons back to original"))
+        return false;
+    return atlasViewMismatches(harness, model, GsButtonIcons::Original, "button icons back to original") == 0u;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// HD text font (sdlgpu_hdfont.h): a 4-bit text atlas re-rendered at 4x texels.
+// The expected pixels come from hdFontUpscale over the same indices and
+// palette, so a case passes only when the draw samples the HD texel that
+// matches each host pixel.
+// ---------------------------------------------------------------------------
+namespace {
+
+using dq8::gfx::HdFontFaces;
+using dq8::gfx::HdFontFileSet;
+using dq8::gfx::HdFontPalette;
+using dq8::gfx::HdFontResult;
+using dq8::gfx::HdFontSource;
+
+// 512x512 4-bit atlas: pages 128..183 hold its top 208 rows, clear of the frame
+// (32), depth (320) and the CLUT (480).
+constexpr uint32_t kHdAtlasPage = 128u;
+constexpr uint32_t kHdClutPage = 480u;
+constexpr uint32_t kHdAtlasBw = 8u; // 512 texels = 8 blocks of 64
+// Grid cell (col 2, row 1): the glyph's sprite spans 23x27 texels over 22x26
+// pixels, as the game's sprites do.
+constexpr uint32_t kHdGlyphU = 44u;
+constexpr uint32_t kHdGlyphV = 26u;
+constexpr uint32_t kHdCellW = 22u;
+constexpr uint32_t kHdCellH = 26u;
+constexpr uint32_t kHdColourA = 0xd02020u;
+constexpr uint32_t kHdColourB = 0x20c040u;
+constexpr uint32_t kHdAtlasRows = dq8::gfx::kHdFontRegionH;
+
+// Ink inside the glyph's cell, zero everywhere else. Entry 0 is transparent and
+// the others share one colour, so the palette passes the single-colour check.
+uint8_t hdIndexAt(uint32_t x, uint32_t y) {
+    if (x >= kHdGlyphU && x < kHdGlyphU + kHdCellW && y >= kHdGlyphV && y < kHdGlyphV + kHdCellH)
+        return static_cast<uint8_t>(1u + (x * 7u + y * 3u) % 15u);
+    return 0u;
+}
+
+uint32_t hdPaletteEntry(uint32_t index, uint32_t colour) {
+    if (index == 0u)
+        return 0u;
+    return rgba(static_cast<uint8_t>(colour >> 16u), static_cast<uint8_t>(colour >> 8u),
+                static_cast<uint8_t>(colour), 0x80u);
+}
+
+// Palette and texels, written before anything is drawn. The index sits in the
+// top nibble of each word for PSMT4HH and in bits 24 to 27 for PSMT4HL.
+void seedHdAtlas(Harness &harness, uint32_t colour, uint32_t psm = GS_PSM_T4HH) {
+    dq8::gfx::GsVram writer;
+    writer.attach(harness.gpuVram.data(), kVramBytes);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        const uint32_t slot = clutSlot(i);
+        writer.write(GS_PSM_CT32, kHdClutPage << 5u, 1u, slot & 15u, slot >> 4u,
+                     hdPaletteEntry(i, colour));
+    }
+    const uint32_t shift = psm == GS_PSM_T4HL ? 24u : 28u;
+    for (uint32_t y = 0u; y < kHdAtlasRows; ++y)
+        for (uint32_t x = 0u; x < dq8::gfx::kHdFontRegionW; ++x)
+            writer.write(GS_PSM_CT32, kHdAtlasPage << 5u, kHdAtlasBw, x, y,
+                         static_cast<uint32_t>(hdIndexAt(x, y)) << shift);
+}
+
+GSDrawState hdAtlasState(uint32_t psm) {
+    GSDrawState state = baseState();
+    state.prim.tme = true;
+    state.prim.fst = true;
+    state.context.tex0.tbp0 = kHdAtlasPage << 5u;
+    state.context.tex0.tbw = kHdAtlasBw;
+    state.context.tex0.psm = psm;
+    state.context.tex0.cbp = kHdClutPage << 5u;
+    state.context.tex0.cpsm = GS_PSM_CT32;
+    state.context.tex0.csm = 0u;
+    state.context.tex0.tfx = 0u; // MODULATE, as the game's text draws
+    state.context.tex0.tcc = 1u;
+    state.textureWidth = 512u;
+    state.textureHeight = 512u;
+    return state;
+}
+
+// The flat backdrop the glyph blends over: one colour, so the glyph's alpha is
+// what shows. Present forces the output opaque, so alpha must reach the colour.
+uint32_t hdBackdropPixel() { return rgba(0x30u, 0x60u, 0x90u, 0x80u); }
+
+// The glyph drawn 1:1 at the origin, from the grid cell at (u0, v0), blended
+// source-alpha as the game's text is (ALPHA 0x44).
+GSPrimitiveBatch hdGlyphBatch(uint32_t u0, uint32_t v0, uint32_t psm) {
+    GSPrimitiveBatch batch = spriteBatch(hdAtlasState(psm), 0.0f, 0.0f, static_cast<float>(kHdCellW),
+                                         static_cast<float>(kHdCellH), rgba(0x80u, 0x80u, 0x80u, 0x80u));
+    batch.state.prim.abe = true;
+    batch.state.context.alpha = 0x44u;
+    batch.vertices[0].u = static_cast<uint16_t>(u0 * 16u);
+    batch.vertices[0].v = static_cast<uint16_t>(v0 * 16u);
+    batch.vertices[1].u = static_cast<uint16_t>((u0 + kHdCellW + 1u) * 16u);
+    batch.vertices[1].v = static_cast<uint16_t>((v0 + kHdCellH + 1u) * 16u);
+    return batch;
+}
+
+// Restores the HD font to off, and the test hook to its default, however a case ended.
+struct HdFontOffOnExit {
+    explicit HdFontOffOnExit(Harness &h) : harness(h) {}
+    ~HdFontOffOnExit() {
+        harness.gpu->setHdFontAnyAtlasForTests(false);
+        dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+        options.hdFont = false;
+        harness.gpu->setDisplayOptions(options);
+    }
+    Harness &harness;
+};
+
+void setHdFont(Harness &harness, bool on, dq8::gfx::SdlGpuSmooth2d smooth = dq8::gfx::SdlGpuSmooth2d::Off) {
+    dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+    options.hdFont = on;
+    options.smooth2d = smooth;
+    harness.gpu->setDisplayOptions(options);
+}
+
+HdFontFileSet injectHdFonts(Harness &harness) {
+    HdFontFileSet files = dq8::gfx::hdFontLoadFiles();
+    harness.gpu->setHdFontFontsForTests(files.primary, files.symbols);
+    return files;
+}
+
+// The backdrop, then the glyph over it.
+void submitHdScene(Harness &harness, uint32_t u0, uint32_t v0 = kHdGlyphV, uint32_t psm = GS_PSM_T4HH) {
+    harness.gpu->Submit(spriteBatch(baseState(), 0.0f, 0.0f, static_cast<float>(kHdCellW),
+                                    static_cast<float>(kHdCellH), hdBackdropPixel()));
+    harness.gpu->Submit(hdGlyphBatch(u0, v0, psm));
+}
+
+// Draws the glyph at `scale` with the HD font on or off, then presents it.
+PresentationFrame renderGlyph(Harness &harness, bool hdFont, uint32_t scale, uint32_t u0, uint32_t colour,
+                              dq8::gfx::SdlGpuSmooth2d smooth = dq8::gfx::SdlGpuSmooth2d::Off,
+                              uint32_t v0 = kHdGlyphV, uint32_t psm = GS_PSM_T4HH) {
+    setHdFont(harness, hdFont, smooth);
+    harness.gpu->setResolutionScale(scale);
+    harness.begin();
+    seedHdAtlas(harness, colour, psm);
+    submitHdScene(harness, u0, v0, psm);
+    PresentationFrame frame = presentFrame(harness);
+    harness.gpu->setResolutionScale(1u);
+    return frame;
+}
+
+// The HD texels the backend should show for the atlas in `colour`.
+HdFontResult expectedHdFont(uint32_t colour, const HdFontFileSet &files) {
+    // Rows are the atlas's own width, as the backend reads them.
+    std::vector<uint8_t> index(static_cast<size_t>(dq8::gfx::kHdFontAtlasSide) * kHdAtlasRows);
+    for (uint32_t y = 0u; y < kHdAtlasRows; ++y)
+        for (uint32_t x = 0u; x < dq8::gfx::kHdFontAtlasSide; ++x)
+            index[static_cast<size_t>(y) * dq8::gfx::kHdFontAtlasSide + x] = hdIndexAt(x, y);
+    HdFontPalette palette{};
+    for (uint32_t i = 0u; i < palette.size(); ++i) {
+        const uint32_t entry = hdPaletteEntry(i, colour);
+        palette[i].r = static_cast<uint8_t>(channel(entry, 0u));
+        palette[i].g = static_cast<uint8_t>(channel(entry, 8u));
+        palette[i].b = static_cast<uint8_t>(channel(entry, 16u));
+        palette[i].a = static_cast<uint8_t>(channel(entry, 24u));
+    }
+    HdFontSource source;
+    source.atlas = index;
+    source.atlasWidth = dq8::gfx::kHdFontAtlasSide;
+    source.format = dq8::gfx::HdFontIndexFormat::Byte;
+    HdFontFaces faces;
+    faces.primary = files.primary;
+    faces.symbols = files.symbols;
+    return dq8::gfx::hdFontUpscale(source, palette, faces);
+}
+
+// Host pixels of the 4x glyph that differ from the HD texels by more than one.
+uint32_t hdGlyphMismatches(const PresentationFrame &frame, const HdFontResult &hd, uint32_t u0,
+                           const char *label) {
+    uint32_t mismatches = 0u;
+    const uint32_t width = kHdCellW * kSmoothScale;
+    const uint32_t height = kHdCellH * kSmoothScale;
+    for (uint32_t y = 0u; y < height; ++y) {
+        for (uint32_t x = 0u; x < width; ++x) {
+            const uint32_t got = hostPixel(frame, x, y);
+            const size_t texel = (static_cast<size_t>(kHdGlyphV * kSmoothScale + y) * hd.width +
+                                  (u0 * kSmoothScale + x)) * 4u;
+            // Source-alpha blend over the backdrop: the texel's alpha (0 to 0x80) is the weight.
+            const uint32_t alpha = hd.rgba[texel + 3u];
+            for (uint32_t c = 0u; c < 3u; ++c) {
+                const double src = hd.rgba[texel + c];
+                const double dst = channel(hdBackdropPixel(), 8u * c);
+                const long want = std::lround(dst + (src - dst) * alpha / 128.0);
+                if (std::labs(static_cast<long>(channel(got, 8u * c)) - want) > 1) {
+                    if (mismatches == 0u)
+                        std::fprintf(stderr, "FAIL: %s: first mismatch at (%u,%u) channel %u got %u want %ld\n",
+                                     label, x, y, c, channel(got, 8u * c), want);
+                    ++mismatches;
+                    break;
+                }
+            }
+        }
+    }
+    return mismatches;
+}
+
+// The glyph at 4x is the HD atlas, texel for texel, for an atlas in `psm`.
+bool hdFontGlyphFor(Harness &harness, uint32_t psm, const char *label) {
+    HdFontOffOnExit restore(harness);
+    const HdFontFileSet files = injectHdFonts(harness);
+    harness.gpu->setHdFontAnyAtlasForTests(true);
+    const PresentationFrame on = renderGlyph(harness, true, kSmoothScale, kHdGlyphU, kHdColourA,
+                                             dq8::gfx::SdlGpuSmooth2d::Off, kHdGlyphV, psm);
+    if (reportBackendError(harness, label))
+        return false;
+    if (harness.gpu->stats().hdFontBuilds != 1u) {
+        std::fprintf(stderr, "FAIL: %s: %llu builds, want 1\n", label,
+                     static_cast<unsigned long long>(harness.gpu->stats().hdFontBuilds));
+        return false;
+    }
+    const HdFontResult hd = expectedHdFont(kHdColourA, files);
+    if (hd.status != dq8::gfx::HdFontStatus::Ok) {
+        std::fprintf(stderr, "FAIL: %s: expected atlas not built\n", label);
+        return false;
+    }
+    if (hdGlyphMismatches(on, hd, kHdGlyphU, label) != 0u)
+        return false;
+    // With fonts the HD glyph differs from the 4x copy the PS2 path draws. Without
+    // them the copy is the expected answer, so there is nothing to tell apart.
+    if (!files.primary.empty()) {
+        const PresentationFrame off = renderGlyph(harness, false, kSmoothScale, kHdGlyphU, kHdColourA,
+                                                  dq8::gfx::SdlGpuSmooth2d::Off, kHdGlyphV, psm);
+        if (countDiffering(on, off) == 0u) {
+            std::fprintf(stderr, "FAIL: %s: HD output equals the PS2 4x output\n", label);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool hdFontGlyphCase(Harness &harness) { return hdFontGlyphFor(harness, GS_PSM_T4HH, "hd font glyph"); }
+
+// The menus draw from a PSMT4HL atlas, whose index sits in bits 24 to 27.
+bool hdFontGlyphHlCase(Harness &harness) { return hdFontGlyphFor(harness, GS_PSM_T4HL, "hd font glyph HL"); }
+
+// Off, or an atlas the font does not recognise: the frame is the PS2 frame.
+bool hdFontUnchangedCase(Harness &harness) {
+    HdFontOffOnExit restore(harness);
+    injectHdFonts(harness);
+    harness.gpu->setHdFontAnyAtlasForTests(false);
+    const PresentationFrame unknown = renderGlyph(harness, true, kSmoothScale, kHdGlyphU, kHdColourA);
+    if (reportBackendError(harness, "hd font unknown atlas"))
+        return false;
+    if (harness.gpu->stats().hdFontBuilds != 0u) {
+        std::fprintf(stderr, "FAIL: hd font unknown atlas: built a texture\n");
+        return false;
+    }
+    harness.gpu->setHdFontAnyAtlasForTests(true);
+    const PresentationFrame off = renderGlyph(harness, false, kSmoothScale, kHdGlyphU, kHdColourA);
+    if (reportBackendError(harness, "hd font off"))
+        return false;
+    if (harness.gpu->stats().hdFontBuilds != 0u) {
+        std::fprintf(stderr, "FAIL: hd font off: built a texture\n");
+        return false;
+    }
+    const uint32_t differing = countDiffering(unknown, off);
+    if (differing != 0u) {
+        std::fprintf(stderr, "FAIL: hd font unchanged: %u pixels differ from the PS2 frame\n", differing);
+        return false;
+    }
+    return true;
+}
+
+// At 1x there is no finer texel grid to show: the frame is the same either way.
+bool hdFontScaleOneCase(Harness &harness) {
+    HdFontOffOnExit restore(harness);
+    injectHdFonts(harness);
+    harness.gpu->setHdFontAnyAtlasForTests(true);
+    const PresentationFrame on = renderGlyph(harness, true, 1u, kHdGlyphU, kHdColourA);
+    if (reportBackendError(harness, "hd font 1x"))
+        return false;
+    if (harness.gpu->stats().hdFontBuilds != 0u) {
+        std::fprintf(stderr, "FAIL: hd font 1x: built a texture\n");
+        return false;
+    }
+    const PresentationFrame off = renderGlyph(harness, false, 1u, kHdGlyphU, kHdColourA);
+    if (countDiffering(on, off) != 0u) {
+        std::fprintf(stderr, "FAIL: hd font 1x: frame changed at 1x\n");
+        return false;
+    }
+    return true;
+}
+
+// ScaleFX on: the text takes the HD texture and not the filter.
+bool hdFontScaleFxCase(Harness &harness) {
+    HdFontOffOnExit restore(harness);
+    injectHdFonts(harness);
+    harness.gpu->setHdFontAnyAtlasForTests(true);
+    const PresentationFrame filtered =
+        renderGlyph(harness, true, kSmoothScale, kHdGlyphU, kHdColourA, dq8::gfx::SdlGpuSmooth2d::ScaleFx);
+    if (reportBackendError(harness, "hd font scalefx"))
+        return false;
+    if (harness.gpu->stats().scaleFxRenders != 0u) {
+        std::fprintf(stderr, "FAIL: hd font scalefx: %llu ScaleFX renders for the text\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().scaleFxRenders));
+        return false;
+    }
+    const PresentationFrame plain = renderGlyph(harness, true, kSmoothScale, kHdGlyphU, kHdColourA);
+    if (countDiffering(filtered, plain) != 0u) {
+        std::fprintf(stderr, "FAIL: hd font scalefx: the filter changed the HD text\n");
+        return false;
+    }
+    return true;
+}
+
+// A write below the HD region changes the atlas's serial but not its hash, so
+// the texture is kept and no second build happens.
+bool hdFontWriteBelowCase(Harness &harness) {
+    HdFontOffOnExit restore(harness);
+    injectHdFonts(harness);
+    harness.gpu->setHdFontAnyAtlasForTests(true);
+    setHdFont(harness, true);
+    harness.gpu->setResolutionScale(kSmoothScale);
+    harness.begin();
+    seedHdAtlas(harness, kHdColourA);
+    submitHdScene(harness, kHdGlyphU);
+    const PresentationFrame first = presentFrame(harness);
+    if (harness.gpu->stats().hdFontBuilds != 1u) {
+        std::fprintf(stderr, "FAIL: hd font write below: first draw built %llu\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdFontBuilds));
+        return false;
+    }
+    harness.gpu->WriteVram(GS_PSM_CT32, kHdAtlasPage << 5u, kHdAtlasBw, 10u, 300u, 0x70000000u);
+    submitHdScene(harness, kHdGlyphU);
+    const PresentationFrame second = presentFrame(harness);
+    harness.gpu->setResolutionScale(1u);
+    if (reportBackendError(harness, "hd font write below"))
+        return false;
+    if (harness.gpu->stats().hdFontBuilds != 1u) {
+        std::fprintf(stderr, "FAIL: hd font write below: rebuilt after a write at y=300\n");
+        return false;
+    }
+    if (countDiffering(first, second) != 0u) {
+        std::fprintf(stderr, "FAIL: hd font write below: frame changed\n");
+        return false;
+    }
+    return true;
+}
+
+// A new palette recolours the text: a new texture, the new colour on screen.
+bool hdFontPaletteCase(Harness &harness) {
+    HdFontOffOnExit restore(harness);
+    const HdFontFileSet files = injectHdFonts(harness);
+    harness.gpu->setHdFontAnyAtlasForTests(true);
+    setHdFont(harness, true);
+    harness.gpu->setResolutionScale(kSmoothScale);
+    harness.begin();
+    seedHdAtlas(harness, kHdColourA);
+    submitHdScene(harness, kHdGlyphU);
+    const PresentationFrame before = presentFrame(harness);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        const uint32_t slot = clutSlot(i);
+        harness.gpu->WriteVram(GS_PSM_CT32, kHdClutPage << 5u, 1u, slot & 15u, slot >> 4u,
+                               hdPaletteEntry(i, kHdColourB));
+    }
+    submitHdScene(harness, kHdGlyphU);
+    const PresentationFrame after = presentFrame(harness);
+    harness.gpu->setResolutionScale(1u);
+    if (reportBackendError(harness, "hd font palette"))
+        return false;
+    if (harness.gpu->stats().hdFontBuilds != 2u) {
+        std::fprintf(stderr, "FAIL: hd font palette: %llu builds, want 2\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdFontBuilds));
+        return false;
+    }
+    if (countDiffering(before, after) == 0u) {
+        std::fprintf(stderr, "FAIL: hd font palette: the colour did not change\n");
+        return false;
+    }
+    const HdFontResult hd = expectedHdFont(kHdColourB, files);
+    return hdGlyphMismatches(after, hd, kHdGlyphU, "hd font palette") == 0u;
+}
+
+// A sprite that reads past the HD grid keeps the PS2 path.
+bool hdFontOutsideGridCase(Harness &harness) {
+    HdFontOffOnExit restore(harness);
+    injectHdFonts(harness);
+    harness.gpu->setHdFontAnyAtlasForTests(true);
+    const PresentationFrame on = renderGlyph(harness, true, kSmoothScale, 490u, kHdColourA);
+    if (reportBackendError(harness, "hd font outside"))
+        return false;
+    if (harness.gpu->stats().hdFontBuilds != 0u) {
+        std::fprintf(stderr, "FAIL: hd font outside: built a texture for a sprite off the grid\n");
+        return false;
+    }
+    const PresentationFrame off = renderGlyph(harness, false, kSmoothScale, 490u, kHdColourA);
+    if (countDiffering(on, off) != 0u) {
+        std::fprintf(stderr, "FAIL: hd font outside: sprite off the grid changed\n");
+        return false;
+    }
+    return true;
+}
+
+// A sprite whose last texel row is the first past the grid exceeds maxV and
+// nothing else, so it keeps the PS2 path. Its 27 texel rows over 26 pixels
+// sample rows up to kHdFontRegionH - 25 + 25 = kHdFontRegionH, which is out.
+bool hdFontOutsideGridVCase(Harness &harness) {
+    HdFontOffOnExit restore(harness);
+    injectHdFonts(harness);
+    harness.gpu->setHdFontAnyAtlasForTests(true);
+    const uint32_t v0 = dq8::gfx::kHdFontRegionH - 25u;
+    const PresentationFrame on = renderGlyph(harness, true, kSmoothScale, kHdGlyphU, kHdColourA,
+                                             dq8::gfx::SdlGpuSmooth2d::Off, v0);
+    if (reportBackendError(harness, "hd font outside v"))
+        return false;
+    if (harness.gpu->stats().hdFontBuilds != 0u) {
+        std::fprintf(stderr, "FAIL: hd font outside v: built a texture for a sprite past the grid's last row\n");
+        return false;
+    }
+    const PresentationFrame off = renderGlyph(harness, false, kSmoothScale, kHdGlyphU, kHdColourA,
+                                              dq8::gfx::SdlGpuSmooth2d::Off, v0);
+    if (countDiffering(on, off) != 0u) {
+        std::fprintf(stderr, "FAIL: hd font outside v: sprite past the grid's last row changed\n");
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// HD HUD (sdlgpu_hdfont.h, gs_hd_hud.h): the 256 x 256 8-bit menu atlas at its
+// own address, re-rendered in its declared cells. The texels are synthetic and
+// the test hook takes them for a HUD set. The expected pixels come from
+// hdHudUpscale over the same texels: under each host pixel, a cell sprite shows
+// the bilinear sample of the HD texels at the point the GS would have sampled that
+// pixel from, with its taps clamped to the sprite's own HD texels.
+// ---------------------------------------------------------------------------
+namespace {
+
+using dq8::gfx::HdHudResult;
+using dq8::gfx::HdHudSet;
+using dq8::gfx::HdHudSource;
+using dq8::gfx::HdHudStatus;
+using dq8::gfx::SdlGpuSmooth2d;
+
+struct HudCellRect {
+    uint32_t x = 0u;
+    uint32_t y = 0u;
+    uint32_t w = 0u;
+    uint32_t h = 0u;
+};
+
+// A dark digit of the menu set, and the Text18 cell of the "1" at (21, 69), as
+// gs_hd_hud.cpp declares them (outside that set's reserved regions).
+constexpr HudCellRect kHudMenuDigit{160u, 142u, 8u, 18u};
+constexpr HudCellRect kHudText18Digit{21u, 69u, 6u, 18u};
+
+// One sprite: its screen rectangle in native pixels, its texel rectangle
+// (u0, v0) to (u1, v1), and the vertex colour it is modulated by.
+struct HudDrawn {
+    float sx = 0.0f;
+    float sy = 0.0f;
+    float sw = 0.0f;
+    float sh = 0.0f;
+    float u0 = 0.0f;
+    float v0 = 0.0f;
+    float u1 = 0.0f;
+    float v1 = 0.0f;
+    uint32_t colour = rgba(0x80u, 0x80u, 0x80u, 0x80u);
+};
+
+// The opaque, contrasting ring one texel outside each cell (hudIndexAt). It is
+// the neighbour a tap past the sprite's texels would read if the clamp were missing.
+constexpr uint8_t kHudNeighbourIndex = 16u;
+
+uint32_t hudPaletteEntry(uint32_t index, uint32_t colour) {
+    if (index == 0u)
+        return 0u;
+    if (index == kHudNeighbourIndex)
+        return rgba(0xffu, 0x00u, 0xffu, 0x80u);
+    return rgba(static_cast<uint8_t>((colour >> 16u) + 3u * index),
+                static_cast<uint8_t>((colour >> 8u) - index),
+                static_cast<uint8_t>(colour + 5u * index), 0x80u);
+}
+
+// Ink inside the cell, the neighbour ring around it, transparent elsewhere.
+// Indices 1 to 15 each have their own colour.
+uint8_t hudIndexAt(const HudCellRect &c, uint32_t x, uint32_t y) {
+    if (x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h)
+        return static_cast<uint8_t>(1u + (x * 7u + y * 3u) % 15u);
+    if (x + 1u >= c.x && x <= c.x + c.w && y + 1u >= c.y && y <= c.y + c.h)
+        return kHudNeighbourIndex;
+    return 0u;
+}
+
+void writeHudClut(dq8::gfx::GsVram &writer, uint32_t colour) {
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const uint32_t slot = clutSlot(i);
+        writer.write(GS_PSM_CT32, kAtlasClutPage << 5u, 1u, slot & 15u, slot >> 4u,
+                     hudPaletteEntry(i, colour));
+    }
+}
+
+// Palette and texels, written before anything is drawn.
+void seedHudAtlas(Harness &harness, const HudCellRect &cell, uint32_t colour) {
+    dq8::gfx::GsVram writer;
+    writer.attach(harness.gpuVram.data(), kVramBytes);
+    writeHudClut(writer, colour);
+    for (uint32_t y = 0u; y < kAtlasSize; ++y)
+        for (uint32_t x = 0u; x < kAtlasSize; ++x)
+            writer.write(GS_PSM_T8, kAtlasPage << 5u, kAtlasBw, x, y, hudIndexAt(cell, x, y));
+}
+
+// The same content as seedHudAtlas, written through the backend so the texture
+// cache hears of each change: the palette, then the cell's texels.
+void hostWriteHudAtlas(Harness &harness, const HudCellRect &cell, uint32_t colour) {
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const uint32_t slot = clutSlot(i);
+        harness.gpu->WriteVram(GS_PSM_CT32, kAtlasClutPage << 5u, 1u, slot & 15u, slot >> 4u,
+                               hudPaletteEntry(i, colour));
+    }
+    for (uint32_t y = cell.y; y < cell.y + cell.h; ++y)
+        for (uint32_t x = cell.x; x < cell.x + cell.w; ++x)
+            harness.gpu->WriteVram(GS_PSM_T8, kAtlasPage << 5u, kAtlasBw, x, y, hudIndexAt(cell, x, y));
+}
+
+// The texels the atlas expands to: RGBA8 rows from the top, as the CLUT gives them.
+std::vector<uint8_t> hudExpectedRgba(const HudCellRect &cell, uint32_t colour) {
+    std::vector<uint8_t> out(static_cast<size_t>(kAtlasSize) * kAtlasSize * 4u);
+    for (uint32_t y = 0u; y < kAtlasSize; ++y)
+        for (uint32_t x = 0u; x < kAtlasSize; ++x) {
+            const uint32_t texel = hudPaletteEntry(hudIndexAt(cell, x, y), colour);
+            for (uint32_t k = 0u; k < 4u; ++k)
+                out[(static_cast<size_t>(y) * kAtlasSize + x) * 4u + k] =
+                    static_cast<uint8_t>(texel >> (8u * k));
+        }
+    return out;
+}
+
+// The HD texels hdHudUpscale makes of the atlas seeded with `cell` in `colour`.
+HdHudResult hudExpected(HdHudSet set, const HudCellRect &cell, uint32_t colour,
+                        const std::vector<uint8_t> &font) {
+    const std::vector<uint8_t> rgba = hudExpectedRgba(cell, colour);
+    HdHudSource source;
+    source.rgba = rgba;
+    return dq8::gfx::hdHudUpscale(set, source, font);
+}
+
+// The HUD atlas as a draw reads it: MODULATE with its vertex colour, texture alpha.
+// The wrap is REPEAT on both axes unless `clamp` (the CLAMP register) says otherwise.
+GSDrawState hudAtlasState(uint64_t clamp = 0u) {
+    GSDrawState state = baseState();
+    state.prim.tme = true;
+    state.prim.fst = true;
+    state.context.tex0.tbp0 = kAtlasPage << 5u;
+    state.context.tex0.tbw = kAtlasBw;
+    state.context.tex0.psm = GS_PSM_T8;
+    state.context.tex0.cbp = kAtlasClutPage << 5u;
+    state.context.tex0.cpsm = GS_PSM_CT32;
+    state.context.tex0.csm = 0u;
+    state.context.tex0.tfx = 0u;
+    state.context.tex0.tcc = 1u;
+    state.context.clamp = clamp;
+    state.textureWidth = kAtlasSize;
+    state.textureHeight = kAtlasSize;
+    return state;
+}
+
+// The sprite blends source-alpha over what is behind it, as the game's text does.
+GSPrimitiveBatch hudSpriteBatch(const HudDrawn &d, uint64_t clamp = 0u) {
+    GSPrimitiveBatch batch = spriteBatch(hudAtlasState(clamp), d.sx, d.sy, d.sx + d.sw, d.sy + d.sh, d.colour);
+    batch.state.prim.abe = true;
+    batch.state.context.alpha = 0x44u;
+    batch.vertices[0].u = static_cast<uint16_t>(d.u0 * 16.0f);
+    batch.vertices[0].v = static_cast<uint16_t>(d.v0 * 16.0f);
+    batch.vertices[1].u = static_cast<uint16_t>(d.u1 * 16.0f);
+    batch.vertices[1].v = static_cast<uint16_t>(d.v1 * 16.0f);
+    return batch;
+}
+
+// The backdrop each sprite blends over, then the sprites, then the frame.
+PresentationFrame presentHudScene(Harness &harness, const std::vector<HudDrawn> &draws, uint64_t clamp = 0u) {
+    for (const HudDrawn &d : draws)
+        harness.gpu->Submit(spriteBatch(baseState(), d.sx, d.sy, d.sx + d.sw, d.sy + d.sh, hdBackdropPixel()));
+    for (const HudDrawn &d : draws)
+        harness.gpu->Submit(hudSpriteBatch(d, clamp));
+    return presentFrame(harness);
+}
+
+// The scene from a fresh backend, with the HUD on or off at `scale`, the atlas
+// seeded with `cell` in `colour`, and presented.
+PresentationFrame renderHudScene(Harness &harness, bool hud, uint32_t scale, const HudCellRect &cell,
+                                 uint32_t colour, const std::vector<HudDrawn> &draws,
+                                 SdlGpuSmooth2d smooth = SdlGpuSmooth2d::Off, uint64_t clamp = 0u) {
+    setHdFont(harness, hud, smooth);
+    harness.gpu->setResolutionScale(scale);
+    harness.begin();
+    seedHudAtlas(harness, cell, colour);
+    PresentationFrame frame = presentHudScene(harness, draws, clamp);
+    harness.gpu->setResolutionScale(1u);
+    return frame;
+}
+
+// The HD texel of tap p (an HD column or row) of a HUD sprite, clamped to the HD
+// texels of the sprite's texel range [lo, hi]: [lo * scale, hi * scale + scale - 1].
+// A tap past the range takes the edge HD texel, the one a clamp at HD density
+// gives; the GS texel it falls in is not the edge's own quarter.
+uint32_t hudClampedTap(int64_t p, uint32_t lo, uint32_t hi) {
+    const int64_t scale = static_cast<int64_t>(dq8::gfx::kHdHudScale);
+    const int64_t first = static_cast<int64_t>(lo) * scale;
+    const int64_t last = static_cast<int64_t>(hi) * scale + scale - 1;
+    return static_cast<uint32_t>(std::clamp<int64_t>(p, first, last));
+}
+
+// The HUD's linear sample at atlas coordinates (tu, tv): bilinear over the HD
+// texels, whose centres sit at kHdHudScale per atlas texel, with each tap clamped
+// to the sprite's texel rectangle. Returns RGBA, not normalised.
+std::array<double, 4> hudLinearSample(const HdHudResult &hd, double tu, double tv, uint32_t minU,
+                                      uint32_t maxU, uint32_t minV, uint32_t maxV) {
+    const double scale = static_cast<double>(dq8::gfx::kHdHudScale);
+    const double pu = tu * scale - 0.5;
+    const double pv = tv * scale - 0.5;
+    const double fu = pu - std::floor(pu);
+    const double fv = pv - std::floor(pv);
+    const int64_t iu = static_cast<int64_t>(std::floor(pu));
+    const int64_t iv = static_cast<int64_t>(std::floor(pv));
+    std::array<double, 4> out{0.0, 0.0, 0.0, 0.0};
+    for (int j = 0; j < 2; ++j)
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t x = hudClampedTap(iu + i, minU, maxU);
+            const uint32_t y = hudClampedTap(iv + j, minV, maxV);
+            const double w = (i == 0 ? 1.0 - fu : fu) * (j == 0 ? 1.0 - fv : fv);
+            const size_t texel = (static_cast<size_t>(y) * hd.width + x) * 4u;
+            for (size_t c = 0; c < 4u; ++c)
+                out[c] += w * hd.rgba[texel + c];
+        }
+    return out;
+}
+
+// The texels per native pixel the backend steps by (gsSpriteMap): one texel a
+// pixel when the sprite reads its texels in order, the plain ratio when it does not.
+double hudTexelStep(double t0, double t1, double pixels) {
+    const double ratio = (t1 - t0) / pixels;
+    const double first = std::floor(t0 + 1.0 / 256.0);
+    const double last = std::floor(t0 + ratio * (pixels - 1.0) + 1.0 / 256.0);
+    return std::fabs(last - first) == pixels - 1.0 ? 1.0 : ratio;
+}
+
+// Host pixels of a sprite that differ by more than one from the HUD's linear sample
+// under each pixel's centre (hudLinearSample, the taps clamped to the sprite's
+// texels), blended over the backdrop with the sample's alpha as weight.
+uint32_t hudSpriteMismatches(const PresentationFrame &frame, const HdHudResult &hd, const HudDrawn &d,
+                             const char *label, uint32_t scale = kSmoothScale) {
+    const double du = hudTexelStep(d.u0, d.u1, d.sw);
+    const double dv = hudTexelStep(d.v0, d.v1, d.sh);
+    // The texel range gsSpriteMap gives the sprite: its first texel to its last.
+    const uint32_t minU = static_cast<uint32_t>(std::floor(d.u0 + 1.0 / 256.0));
+    const uint32_t maxU = static_cast<uint32_t>(std::floor(d.u0 + du * (d.sw - 1.0) + 1.0 / 256.0));
+    const uint32_t minV = static_cast<uint32_t>(std::floor(d.v0 + 1.0 / 256.0));
+    const uint32_t maxV = static_cast<uint32_t>(std::floor(d.v0 + dv * (d.sh - 1.0) + 1.0 / 256.0));
+    const uint32_t x0 = static_cast<uint32_t>(d.sx) * scale;
+    const uint32_t y0 = static_cast<uint32_t>(d.sy) * scale;
+    const uint32_t width = static_cast<uint32_t>(d.sw) * scale;
+    const uint32_t height = static_cast<uint32_t>(d.sh) * scale;
+    uint32_t mismatches = 0u;
+    for (uint32_t y = y0; y < y0 + height; ++y) {
+        for (uint32_t x = x0; x < x0 + width; ++x) {
+            const double cx = (static_cast<double>(x - x0) + 0.5) / scale;
+            const double cy = (static_cast<double>(y - y0) + 0.5) / scale;
+            const std::array<double, 4> sample =
+                hudLinearSample(hd, d.u0 + cx * du, d.v0 + cy * dv, minU, maxU, minV, maxV);
+            const uint32_t got = hostPixel(frame, x, y);
+            // Neutral vertex colour: the sample alpha (0 to 0x80) is the blend weight, as in hdGlyphMismatches.
+            const double weight = sample[3] / 128.0;
+            for (uint32_t c = 0u; c < 3u; ++c) {
+                const double src = sample[c];
+                const double dst = channel(hdBackdropPixel(), 8u * c);
+                const long want = std::lround(dst + (src - dst) * weight);
+                if (std::labs(static_cast<long>(channel(got, 8u * c)) - want) > 1) {
+                    if (mismatches == 0u)
+                        std::fprintf(stderr, "FAIL: %s: first mismatch at (%u,%u) channel %u got %u want %ld\n",
+                                     label, x, y, c, channel(got, 8u * c), want);
+                    ++mismatches;
+                    break;
+                }
+            }
+        }
+    }
+    return mismatches;
+}
+
+// Restores the HUD test hook, the HD text option and the scale, however a case ended.
+struct HudOffOnExit {
+    explicit HudOffOnExit(Harness &h) : harness(h) {}
+    ~HudOffOnExit() {
+        harness.gpu->setHdHudAnyAtlasForTests(false);
+        dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+        options.hdFont = false;
+        options.smooth2d = SdlGpuSmooth2d::Off;
+        harness.gpu->setDisplayOptions(options);
+        harness.gpu->setResolutionScale(1u);
+    }
+    Harness &harness;
+};
+
+// The cases need the system font the module draws the cells with. Without one
+// they fail, as the HD text font cases do, rather than pass with nothing checked.
+bool noHudFont(const char *label) {
+    std::fprintf(stderr, "FAIL: %s: no usable font for the HUD (%%SystemRoot%%\\Fonts)\n", label);
+    return false;
+}
+
+// A digit cell at 4x, two sprites in one frame: every host pixel shows the HD
+// texel under its centre. The atlas is read and built once for both draws.
+bool hudCellCase(Harness &harness) {
+    HudOffOnExit restore(harness);
+    const std::vector<uint8_t> font = dq8::gfx::hdHudLoadFont().bytes;
+    if (font.empty())
+        return noHudFont("hud cell");
+    harness.gpu->setHdHudFontForTests(font);
+    harness.gpu->setHdHudAnyAtlasForTests(true, HdHudSet::Menu);
+    const std::vector<HudDrawn> draws = {
+        {0.0f, 0.0f, 8.0f, 18.0f, 160.0f, 142.0f, 168.0f, 160.0f},
+        {10.0f, 0.0f, 8.0f, 18.0f, 160.0f, 142.0f, 168.0f, 160.0f},
+    };
+    const PresentationFrame on = renderHudScene(harness, true, kSmoothScale, kHudMenuDigit, kHdColourA, draws);
+    if (reportBackendError(harness, "hud cell"))
+        return false;
+    const auto s = harness.gpu->stats();
+    if (s.hdHudReads != 1u || s.hdHudBuilds != 1u || s.hdHudDraws != 2u) {
+        std::fprintf(stderr, "FAIL: hud cell: reads %llu builds %llu draws %llu, want 1 1 2\n",
+                     static_cast<unsigned long long>(s.hdHudReads),
+                     static_cast<unsigned long long>(s.hdHudBuilds),
+                     static_cast<unsigned long long>(s.hdHudDraws));
+        return false;
+    }
+    const HdHudResult hd = hudExpected(HdHudSet::Menu, kHudMenuDigit, kHdColourA, font);
+    if (hd.status != HdHudStatus::Ok) {
+        std::fprintf(stderr, "FAIL: hud cell: expected HUD not built\n");
+        return false;
+    }
+    for (const HudDrawn &d : draws)
+        if (hudSpriteMismatches(on, hd, d, "hud cell") != 0u)
+            return false;
+    const PresentationFrame off = renderHudScene(harness, false, kSmoothScale, kHudMenuDigit, kHdColourA, draws);
+    if (countDiffering(on, off) == 0u) {
+        std::fprintf(stderr, "FAIL: hud cell: the HD frame equals the PS2 4x frame\n");
+        return false;
+    }
+    return true;
+}
+
+// The Text18 set: its own cells, the same rule.
+bool hudText18Case(Harness &harness) {
+    HudOffOnExit restore(harness);
+    const std::vector<uint8_t> font = dq8::gfx::hdHudLoadFont().bytes;
+    if (font.empty())
+        return noHudFont("hud text18");
+    harness.gpu->setHdHudFontForTests(font);
+    harness.gpu->setHdHudAnyAtlasForTests(true, HdHudSet::Text18);
+    const std::vector<HudDrawn> draws = {{0.0f, 0.0f, 6.0f, 18.0f, 21.0f, 69.0f, 27.0f, 87.0f}};
+    const PresentationFrame on = renderHudScene(harness, true, kSmoothScale, kHudText18Digit, kHdColourB, draws);
+    if (reportBackendError(harness, "hud text18"))
+        return false;
+    const auto s = harness.gpu->stats();
+    if (s.hdHudBuilds != 1u || s.hdHudDraws != 1u) {
+        std::fprintf(stderr, "FAIL: hud text18: builds %llu draws %llu, want 1 1\n",
+                     static_cast<unsigned long long>(s.hdHudBuilds),
+                     static_cast<unsigned long long>(s.hdHudDraws));
+        return false;
+    }
+    const HdHudResult hd = hudExpected(HdHudSet::Text18, kHudText18Digit, kHdColourB, font);
+    return hudSpriteMismatches(on, hd, draws[0], "hud text18") == 0u;
+}
+
+// A cell drawn smaller, 8 x 18 texels into 7 x 17 pixels: each pixel takes the
+// texel the GS samples, through gsSpriteMap, not a stretch of the cell.
+bool hudReducedCase(Harness &harness) {
+    HudOffOnExit restore(harness);
+    const std::vector<uint8_t> font = dq8::gfx::hdHudLoadFont().bytes;
+    if (font.empty())
+        return noHudFont("hud reduced");
+    harness.gpu->setHdHudFontForTests(font);
+    harness.gpu->setHdHudAnyAtlasForTests(true, HdHudSet::Menu);
+    const std::vector<HudDrawn> draws = {{0.0f, 0.0f, 7.0f, 17.0f, 160.0f, 142.0f, 168.0f, 160.0f}};
+    const PresentationFrame on = renderHudScene(harness, true, kSmoothScale, kHudMenuDigit, kHdColourA, draws);
+    if (reportBackendError(harness, "hud reduced"))
+        return false;
+    if (harness.gpu->stats().hdHudDraws != 1u) {
+        std::fprintf(stderr, "FAIL: hud reduced: %llu HUD draws, want 1\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdHudDraws));
+        return false;
+    }
+    const HdHudResult hd = hudExpected(HdHudSet::Menu, kHudMenuDigit, kHdColourA, font);
+    return hudSpriteMismatches(on, hd, draws[0], "hud reduced") == 0u;
+}
+
+// At 1x there is no finer grid: no read, no build, and the frame is the PS2 frame.
+bool hudScaleOneCase(Harness &harness) {
+    HudOffOnExit restore(harness);
+    const std::vector<uint8_t> font = dq8::gfx::hdHudLoadFont().bytes;
+    if (font.empty())
+        return noHudFont("hud 1x");
+    harness.gpu->setHdHudFontForTests(font);
+    harness.gpu->setHdHudAnyAtlasForTests(true, HdHudSet::Menu);
+    const std::vector<HudDrawn> draws = {{0.0f, 0.0f, 8.0f, 18.0f, 160.0f, 142.0f, 168.0f, 160.0f}};
+    const PresentationFrame on = renderHudScene(harness, true, 1u, kHudMenuDigit, kHdColourA, draws);
+    if (reportBackendError(harness, "hud 1x"))
+        return false;
+    const auto s = harness.gpu->stats();
+    if (s.hdHudBuilds != 0u || s.hdHudDraws != 0u) {
+        std::fprintf(stderr, "FAIL: hud 1x: built %llu, drew %llu HUD sprites\n",
+                     static_cast<unsigned long long>(s.hdHudBuilds),
+                     static_cast<unsigned long long>(s.hdHudDraws));
+        return false;
+    }
+    const PresentationFrame off = renderHudScene(harness, false, 1u, kHudMenuDigit, kHdColourA, draws);
+    if (countDiffering(on, off) != 0u) {
+        std::fprintf(stderr, "FAIL: hud 1x: frame changed at 1x\n");
+        return false;
+    }
+    return true;
+}
+
+// Without the test hook the atlas hashes to no known HUD content: the PS2 frame.
+bool hudUnknownCase(Harness &harness) {
+    HudOffOnExit restore(harness);
+    const std::vector<uint8_t> font = dq8::gfx::hdHudLoadFont().bytes;
+    if (font.empty())
+        return noHudFont("hud unknown");
+    harness.gpu->setHdHudFontForTests(font);
+    harness.gpu->setHdHudAnyAtlasForTests(false);
+    const std::vector<HudDrawn> draws = {{0.0f, 0.0f, 8.0f, 18.0f, 160.0f, 142.0f, 168.0f, 160.0f}};
+    const PresentationFrame on = renderHudScene(harness, true, kSmoothScale, kHudMenuDigit, kHdColourA, draws);
+    if (reportBackendError(harness, "hud unknown"))
+        return false;
+    if (harness.gpu->stats().hdHudBuilds != 0u || harness.gpu->stats().hdHudDraws != 0u) {
+        std::fprintf(stderr, "FAIL: hud unknown: built or drew for an unknown atlas\n");
+        return false;
+    }
+    const PresentationFrame off = renderHudScene(harness, false, kSmoothScale, kHudMenuDigit, kHdColourA, draws);
+    return countDiffering(on, off) == 0u;
+}
+
+// A sprite over texels that no cell declares keeps the PS2 path, on the HUD atlas too.
+bool hudOutsideCellCase(Harness &harness) {
+    HudOffOnExit restore(harness);
+    const std::vector<uint8_t> font = dq8::gfx::hdHudLoadFont().bytes;
+    if (font.empty())
+        return noHudFont("hud outside");
+    harness.gpu->setHdHudFontForTests(font);
+    harness.gpu->setHdHudAnyAtlasForTests(true, HdHudSet::Menu);
+    const std::vector<HudDrawn> draws = {{0.0f, 0.0f, 8.0f, 18.0f, 0.0f, 0.0f, 8.0f, 18.0f}};
+    const PresentationFrame on = renderHudScene(harness, true, kSmoothScale, kHudMenuDigit, kHdColourA, draws);
+    if (reportBackendError(harness, "hud outside"))
+        return false;
+    if (harness.gpu->stats().hdHudBuilds != 0u || harness.gpu->stats().hdHudDraws != 0u) {
+        std::fprintf(stderr, "FAIL: hud outside: a sprite off the cells took the HD texture\n");
+        return false;
+    }
+    const PresentationFrame off = renderHudScene(harness, false, kSmoothScale, kHudMenuDigit, kHdColourA, draws);
+    return countDiffering(on, off) == 0u;
+}
+
+// The Titles atlas is 256 x 512: the cell is seeded as in seedHudAtlas, over all 512 rows.
+void seedTitlesAtlas(Harness &harness, const HudCellRect &cell, uint32_t colour, uint32_t page) {
+    constexpr uint32_t kTitlesRows = 512u;
+    dq8::gfx::GsVram writer;
+    writer.attach(harness.gpuVram.data(), kVramBytes);
+    writeHudClut(writer, colour);
+    for (uint32_t y = 0u; y < kTitlesRows; ++y)
+        for (uint32_t x = 0u; x < kAtlasSize; ++x)
+            writer.write(GS_PSM_T8, page << 5u, kAtlasBw, x, y, hudIndexAt(cell, x, y));
+}
+
+// A Titles cell (158,284) to (256,314) at 4x, drawn from a 256 x 512 texture. With the atlas
+// recognised as Titles, the HUD builds it once and draws the sprite from that texture. Unknown
+// content, with the hook off, keeps the PS2 texels: no build and no draw.
+bool hudTitlesCase(Harness &harness) {
+    HudOffOnExit restore(harness);
+    const std::vector<uint8_t> font = dq8::gfx::hdHudLoadFont().bytes;
+    if (font.empty())
+        return noHudFont("hud titles");
+    harness.gpu->setHdHudFontForTests(font);
+    constexpr HudCellRect kTitles{158u, 284u, 98u, 30u};
+    // Page 400: the 256 x 512 texture spans 16 pages (400 to 415), clear of the CLUT at page 480.
+    constexpr uint32_t kTitlesPage = 400u;
+    const auto render = [&harness, kTitles, kTitlesPage](bool recognised) {
+        harness.gpu->setHdHudAnyAtlasForTests(recognised, HdHudSet::Titles);
+        setHdFont(harness, true);
+        harness.gpu->setResolutionScale(kSmoothScale);
+        harness.begin();
+        seedTitlesAtlas(harness, kTitles, kHdColourA, kTitlesPage);
+        GSDrawState state = hudAtlasState(0u);
+        state.context.tex0.tbp0 = kTitlesPage << 5u;
+        state.textureHeight = 512u;
+        GSPrimitiveBatch batch = spriteBatch(state, 0.0f, 0.0f, 98.0f, 30.0f,
+                                             rgba(0x80u, 0x80u, 0x80u, 0x80u));
+        batch.vertices[0].u = static_cast<uint16_t>(kTitles.x * 16u);
+        batch.vertices[0].v = static_cast<uint16_t>(kTitles.y * 16u);
+        batch.vertices[1].u = static_cast<uint16_t>((kTitles.x + kTitles.w) * 16u);
+        batch.vertices[1].v = static_cast<uint16_t>((kTitles.y + kTitles.h) * 16u);
+        harness.gpu->Submit(batch);
+        presentFrame(harness);
+        harness.gpu->setResolutionScale(1u);
+    };
+    // Harness::begin resets the stats, so each render's counts are read as they stand after it.
+    render(true);
+    if (reportBackendError(harness, "hud titles"))
+        return false;
+    const dq8::gfx::SdlGpuStats on = harness.gpu->stats();
+    if (on.hdHudReads != 1u || on.hdHudBuilds != 1u || on.hdHudDraws != 1u) {
+        std::fprintf(stderr, "FAIL: hud titles: %llu reads, %llu builds, %llu draws for a recognised 256x512 atlas (want 1, 1, 1)\n",
+                     static_cast<unsigned long long>(on.hdHudReads),
+                     static_cast<unsigned long long>(on.hdHudBuilds),
+                     static_cast<unsigned long long>(on.hdHudDraws));
+        return false;
+    }
+    render(false);
+    if (reportBackendError(harness, "hud titles unknown"))
+        return false;
+    const dq8::gfx::SdlGpuStats unknown = harness.gpu->stats();
+    if (unknown.hdHudBuilds != 0u || unknown.hdHudDraws != 0u) {
+        std::fprintf(stderr, "FAIL: hud titles: unknown 256x512 content was built or drawn (want the PS2 texels)\n");
+        return false;
+    }
+    return true;
+}
+
+// The icon view of the button atlas at 4x, for one style, with the HUD on or off.
+// The view is the PS2 icon art over the same texels, drawn 1:1 at scale 4.
+PresentationFrame iconViewFrame(Harness &harness, bool hud, GsButtonIcons style) {
+    setHdFont(harness, hud);
+    harness.gpu->setResolutionScale(kSmoothScale);
+    harness.begin();
+    harness.gpu->setButtonIconsAnyAtlasForTests(true);
+    seedAtlasPalette(harness);
+    AtlasModel model(kAtlasSize * kAtlasSize);
+    seedAtlasTexels(harness, model, 0u);
+    applyIconStyle(harness, style);
+    harness.gpu->Submit(texelSprite(atlasState(kAtlasPage), 0.0f, 0.0f, static_cast<float>(kAtlasViewW),
+                                    static_cast<float>(kAtlasViewH), static_cast<float>(kAtlasViewW),
+                                    static_cast<float>(kAtlasViewH)));
+    PresentationFrame frame = presentFrame(harness);
+    harness.gpu->setResolutionScale(1u);
+    return frame;
+}
+
+// The button icons are not changed by the HUD: the icon view is the same frame
+// with the HUD on or off, for each style. The HUD changes only sprites over
+// declared cells, and the icon view has none. The styles must differ, so the
+// icons were drawn at all.
+bool hudIconStylesCase(Harness &harness) {
+    HudOffOnExit restore(harness);
+    IconCaseGuard guard{harness};
+    const std::vector<uint8_t> font = dq8::gfx::hdHudLoadFont().bytes;
+    if (font.empty())
+        return noHudFont("hud icons");
+    harness.gpu->setHdHudFontForTests(font);
+    harness.gpu->setHdHudAnyAtlasForTests(true, HdHudSet::Menu);
+    PresentationFrame original;
+    PresentationFrame xbox;
+    for (GsButtonIcons style : {GsButtonIcons::Original, GsButtonIcons::Xbox, GsButtonIcons::Nintendo}) {
+        const PresentationFrame on = iconViewFrame(harness, true, style);
+        if (reportBackendError(harness, "hud icons on"))
+            return false;
+        const PresentationFrame off = iconViewFrame(harness, false, style);
+        if (reportBackendError(harness, "hud icons off"))
+            return false;
+        if (countDiffering(on, off) != 0u) {
+            std::fprintf(stderr, "FAIL: hud icons: the icon view changed with the HUD on (style %d)\n",
+                         static_cast<int>(style));
+            return false;
+        }
+        if (style == GsButtonIcons::Original)
+            original = on;
+        else if (style == GsButtonIcons::Xbox)
+            xbox = on;
+    }
+    if (countDiffering(original, xbox) == 0u) {
+        std::fprintf(stderr, "FAIL: hud icons: the icon styles look the same, so the case proves nothing\n");
+        return false;
+    }
+    return true;
+}
+
+// Two contents at one address, back and forth, and a write outside the cells:
+// each content is built once and kept; a change outside the cells rebuilds nothing.
+bool hudAlternateCase(Harness &harness) {
+    HudOffOnExit restore(harness);
+    const std::vector<uint8_t> font = dq8::gfx::hdHudLoadFont().bytes;
+    if (font.empty())
+        return noHudFont("hud alternate");
+    harness.gpu->setHdHudFontForTests(font);
+    harness.gpu->setHdHudAnyAtlasForTests(true, HdHudSet::Menu);
+    const std::vector<HudDrawn> draws = {
+        {0.0f, 0.0f, 8.0f, 18.0f, 160.0f, 142.0f, 168.0f, 160.0f},
+        {10.0f, 0.0f, 8.0f, 18.0f, 160.0f, 142.0f, 168.0f, 160.0f},
+    };
+    const uint32_t colourA = kHdColourA;
+    const uint32_t colourB = kHdColourB;
+    setHdFont(harness, true);
+    harness.gpu->setResolutionScale(kSmoothScale);
+    harness.begin();
+    seedHudAtlas(harness, kHudMenuDigit, colourA);
+    const HdHudResult hdA = hudExpected(HdHudSet::Menu, kHudMenuDigit, colourA, font);
+    const HdHudResult hdB = hudExpected(HdHudSet::Menu, kHudMenuDigit, colourB, font);
+    const auto check = [&](const char *label, uint32_t colour, const HdHudResult &hd) {
+        const PresentationFrame frame = presentHudScene(harness, draws);
+        if (reportBackendError(harness, label))
+            return false;
+        for (const HudDrawn &d : draws)
+            if (hudSpriteMismatches(frame, hd, d, label) != 0u)
+                return false;
+        (void)colour;
+        return true;
+    };
+    if (!check("hud A", colourA, hdA))
+        return false;
+    const uint64_t builtA = harness.gpu->stats().hdHudBuilds;
+    hostWriteHudAtlas(harness, kHudMenuDigit, colourB);
+    if (!check("hud B", colourB, hdB))
+        return false;
+    hostWriteHudAtlas(harness, kHudMenuDigit, colourA);
+    if (!check("hud A again", colourA, hdA))
+        return false;
+    hostWriteHudAtlas(harness, kHudMenuDigit, colourB);
+    if (!check("hud B again", colourB, hdB))
+        return false;
+    // A texel outside every cell: a new serial, the same cell content.
+    harness.gpu->WriteVram(GS_PSM_T8, kAtlasPage << 5u, kAtlasBw, 10u, 200u, 5u);
+    if (!check("hud B outside write", colourB, hdB))
+        return false;
+    harness.gpu->setResolutionScale(1u);
+    const auto s = harness.gpu->stats();
+    if (builtA != 1u || s.hdHudBuilds != 2u || s.hdHudDraws != 10u) {
+        std::fprintf(stderr, "FAIL: hud alternate: built %llu (A %llu), drew %llu, want 2 (1), 10\n",
+                     static_cast<unsigned long long>(s.hdHudBuilds),
+                     static_cast<unsigned long long>(builtA),
+                     static_cast<unsigned long long>(s.hdHudDraws));
+        return false;
+    }
+    return true;
+}
+
+// One build a frame: a second content in the same frame keeps the PS2 atlas
+// and is built on the next frame.
+bool hudBuildLimitCase(Harness &harness) {
+    HudOffOnExit restore(harness);
+    const std::vector<uint8_t> font = dq8::gfx::hdHudLoadFont().bytes;
+    if (font.empty())
+        return noHudFont("hud limit");
+    harness.gpu->setHdHudFontForTests(font);
+    harness.gpu->setHdHudAnyAtlasForTests(true, HdHudSet::Menu);
+    const HudDrawn first{0.0f, 0.0f, 8.0f, 18.0f, 160.0f, 142.0f, 168.0f, 160.0f};
+    const HudDrawn second{10.0f, 0.0f, 8.0f, 18.0f, 160.0f, 142.0f, 168.0f, 160.0f};
+    setHdFont(harness, true);
+    harness.gpu->setResolutionScale(kSmoothScale);
+    harness.begin();
+    seedHudAtlas(harness, kHudMenuDigit, kHdColourA);
+    harness.gpu->Submit(spriteBatch(baseState(), first.sx, first.sy, first.sx + first.sw, first.sy + first.sh,
+                                    hdBackdropPixel()));
+    harness.gpu->Submit(hudSpriteBatch(first));
+    hostWriteHudAtlas(harness, kHudMenuDigit, kHdColourB);
+    harness.gpu->Submit(spriteBatch(baseState(), second.sx, second.sy, second.sx + second.sw,
+                                    second.sy + second.sh, hdBackdropPixel()));
+    harness.gpu->Submit(hudSpriteBatch(second));
+    const PresentationFrame frame = presentFrame(harness);
+    if (reportBackendError(harness, "hud limit frame"))
+        return false;
+    if (harness.gpu->stats().hdHudBuilds != 1u || harness.gpu->stats().hdHudDraws != 1u) {
+        std::fprintf(stderr, "FAIL: hud limit: same frame built %llu, drew %llu HUD sprites, want 1 and 1\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdHudBuilds),
+                     static_cast<unsigned long long>(harness.gpu->stats().hdHudDraws));
+        return false;
+    }
+    // The next frame draws the second content: built now, and its sprite is HUD.
+    harness.gpu->Submit(spriteBatch(baseState(), second.sx, second.sy, second.sx + second.sw,
+                                    second.sy + second.sh, hdBackdropPixel()));
+    harness.gpu->Submit(hudSpriteBatch(second));
+    const PresentationFrame next = presentFrame(harness);
+    harness.gpu->setResolutionScale(1u);
+    if (reportBackendError(harness, "hud limit next"))
+        return false;
+    if (harness.gpu->stats().hdHudBuilds != 2u) {
+        std::fprintf(stderr, "FAIL: hud limit: next frame built %llu, want 2\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdHudBuilds));
+        return false;
+    }
+    const HdHudResult hdB = hudExpected(HdHudSet::Menu, kHudMenuDigit, kHdColourB, font);
+    if (hudSpriteMismatches(next, hdB, second, "hud limit next") != 0u)
+        return false;
+    (void)frame;
+    return true;
+}
+
+// At 2x a HUD sprite samples the HD texels bilinearly, so every HD texel under a
+// host pixel counts: the nearest fetch read only every other one. The first sprite
+// is a whole digit cell. The second has a 0.4 texel step from the cell's first
+// texel, so its first pixel's taps reach the texel left of the cell: they clamp to
+// the sprite's own texels, and the neighbouring ring (opaque and contrasting in this
+// atlas, kHudNeighbourIndex) does not show.
+bool hudTwoXCase(Harness &harness) {
+    HudOffOnExit restore(harness);
+    const std::vector<uint8_t> font = dq8::gfx::hdHudLoadFont().bytes;
+    if (font.empty())
+        return noHudFont("hud 2x");
+    harness.gpu->setHdHudFontForTests(font);
+    harness.gpu->setHdHudAnyAtlasForTests(true, HdHudSet::Menu);
+    const std::vector<HudDrawn> draws = {
+        {0.0f, 0.0f, 8.0f, 18.0f, 160.0f, 142.0f, 168.0f, 160.0f},
+        {10.0f, 0.0f, 10.0f, 18.0f, 160.0f, 142.0f, 164.0f, 160.0f},
+    };
+    const PresentationFrame on = renderHudScene(harness, true, 2u, kHudMenuDigit, kHdColourA, draws);
+    if (reportBackendError(harness, "hud 2x"))
+        return false;
+    const dq8::gfx::SdlGpuStats s = harness.gpu->stats();
+    if (s.hdHudBuilds != 1u || s.hdHudDraws != 2u) {
+        std::fprintf(stderr, "FAIL: hud 2x: built %llu, drew %llu HUD sprites, want 1 and 2\n",
+                     static_cast<unsigned long long>(s.hdHudBuilds),
+                     static_cast<unsigned long long>(s.hdHudDraws));
+        return false;
+    }
+    const HdHudResult hd = hudExpected(HdHudSet::Menu, kHudMenuDigit, kHdColourA, font);
+    if (hd.status != HdHudStatus::Ok) {
+        std::fprintf(stderr, "FAIL: hud 2x: expected HUD not built\n");
+        return false;
+    }
+    for (const HudDrawn &d : draws)
+        if (hudSpriteMismatches(on, hd, d, "hud 2x", 2u) != 0u)
+            return false;
+    return true;
+}
+
+// At 8x a host pixel is an eighth of a texel and an HD texel covers two host pixels.
+// The first and last host pixels of a sprite take taps one HD texel past its
+// texels. Those taps clamp to the edge HD texel: the opaque ring and the far quarter
+// of the edge GS texel must not show in the sprite's edge pixels.
+bool hudEightXCase(Harness &harness) {
+    HudOffOnExit restore(harness);
+    const std::vector<uint8_t> font = dq8::gfx::hdHudLoadFont().bytes;
+    if (font.empty())
+        return noHudFont("hud 8x");
+    harness.gpu->setHdHudFontForTests(font);
+    harness.gpu->setHdHudAnyAtlasForTests(true, HdHudSet::Menu);
+    const std::vector<HudDrawn> draws = {
+        {0.0f, 0.0f, 8.0f, 18.0f, 160.0f, 142.0f, 168.0f, 160.0f},
+        {10.0f, 0.0f, 8.0f, 18.0f, 160.0f, 142.0f, 168.0f, 160.0f},
+    };
+    const PresentationFrame on = renderHudScene(harness, true, 8u, kHudMenuDigit, kHdColourA, draws);
+    if (reportBackendError(harness, "hud 8x"))
+        return false;
+    const dq8::gfx::SdlGpuStats s = harness.gpu->stats();
+    if (s.hdHudBuilds != 1u || s.hdHudDraws != 2u) {
+        std::fprintf(stderr, "FAIL: hud 8x: built %llu, drew %llu HUD sprites, want 1 and 2\n",
+                     static_cast<unsigned long long>(s.hdHudBuilds),
+                     static_cast<unsigned long long>(s.hdHudDraws));
+        return false;
+    }
+    const HdHudResult hd = hudExpected(HdHudSet::Menu, kHudMenuDigit, kHdColourA, font);
+    if (hd.status != HdHudStatus::Ok) {
+        std::fprintf(stderr, "FAIL: hud 8x: expected HUD not built\n");
+        return false;
+    }
+    for (const HudDrawn &d : draws)
+        if (hudSpriteMismatches(on, hd, d, "hud 8x", 8u) != 0u)
+            return false;
+    return true;
+}
+
+// ScaleFX is on: the cells take the HD texture and not the filter.
+bool hudScaleFxCase(Harness &harness) {
+    HudOffOnExit restore(harness);
+    const std::vector<uint8_t> font = dq8::gfx::hdHudLoadFont().bytes;
+    if (font.empty())
+        return noHudFont("hud scalefx");
+    harness.gpu->setHdHudFontForTests(font);
+    harness.gpu->setHdHudAnyAtlasForTests(true, HdHudSet::Menu);
+    const std::vector<HudDrawn> draws = {
+        {0.0f, 0.0f, 8.0f, 18.0f, 160.0f, 142.0f, 168.0f, 160.0f},
+        {10.0f, 0.0f, 8.0f, 18.0f, 160.0f, 142.0f, 168.0f, 160.0f},
+    };
+    const PresentationFrame filtered =
+        renderHudScene(harness, true, kSmoothScale, kHudMenuDigit, kHdColourA, draws, SdlGpuSmooth2d::ScaleFx);
+    if (reportBackendError(harness, "hud scalefx"))
+        return false;
+    if (harness.gpu->stats().scaleFxRenders != 0u || harness.gpu->stats().hdHudDraws != 2u) {
+        std::fprintf(stderr, "FAIL: hud scalefx: %llu ScaleFX renders, %llu HUD draws, want 0 and 2\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().scaleFxRenders),
+                     static_cast<unsigned long long>(harness.gpu->stats().hdHudDraws));
+        return false;
+    }
+    const PresentationFrame plain =
+        renderHudScene(harness, true, kSmoothScale, kHudMenuDigit, kHdColourA, draws, SdlGpuSmooth2d::Off);
+    if (countDiffering(filtered, plain) != 0u) {
+        std::fprintf(stderr, "FAIL: hud scalefx: the filter changed the HUD\n");
+        return false;
+    }
+    return true;
+}
+
+// The HUD takes a sprite only under REPEAT or CLAMP on both axes. The clamp register
+// holds WMS in bits 0-1 and WMT in bits 2-3: CLAMP is 1, REGION_CLAMP 2, REGION_REPEAT
+// 3. Both REGION modes keep the sprite on the PS2 path; CLAMP takes the HD texture.
+bool hudWrapCase(Harness &harness) {
+    HudOffOnExit restore(harness);
+    const std::vector<uint8_t> font = dq8::gfx::hdHudLoadFont().bytes;
+    if (font.empty())
+        return noHudFont("hud wrap");
+    harness.gpu->setHdHudFontForTests(font);
+    harness.gpu->setHdHudAnyAtlasForTests(true, HdHudSet::Menu);
+    struct WrapCase {
+        const char *name;
+        uint64_t clamp;
+        uint64_t wantDraws;
+    };
+    const WrapCase cases[] = {
+        {"REGION_REPEAT", 0xfu, 0u},
+        {"REGION_CLAMP", 0xau, 0u},
+        {"CLAMP", 0x5u, 1u},
+    };
+    const std::vector<HudDrawn> draws = {{0.0f, 0.0f, 8.0f, 18.0f, 160.0f, 142.0f, 168.0f, 160.0f}};
+    // Every wrap is run, so each one that is wrong is reported.
+    bool ok = true;
+    for (const WrapCase &c : cases) {
+        renderHudScene(harness, true, kSmoothScale, kHudMenuDigit, kHdColourA, draws, SdlGpuSmooth2d::Off,
+                       c.clamp);
+        if (reportBackendError(harness, c.name))
+            return false;
+        const uint64_t hudDraws = harness.gpu->stats().hdHudDraws;
+        if (hudDraws != c.wantDraws) {
+            std::fprintf(stderr, "FAIL: hud wrap %s: %llu HUD draws, want %llu\n", c.name,
+                         static_cast<unsigned long long>(hudDraws),
+                         static_cast<unsigned long long>(c.wantDraws));
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+// ---- HD texture pack (sdlgpu_texpack.h) ----
+//
+// Each case writes a synthetic pack into a temp folder: regioes.txt with one 16x16
+// region of group "g", and PNGs of 72x72 (S = 4) keyed by the region's content. The
+// texture is one CT32 block, written with host writes so the cache sees each change.
+
+constexpr uint32_t kHdTexBlock = 200u << 5u;
+constexpr uint32_t kHdTexSide = 16u;
+constexpr uint32_t kHdTexScale = 4u;
+constexpr uint32_t kHdTexPngSide = (kHdTexSide + 2u) * kHdTexScale;
+constexpr uint32_t kHdTexHostSide = kHdTexSide * kHdTexScale;
+
+// The PS2 texels of content `seed`: CT32, alpha on the GS scale (0x80 is opaque).
+std::vector<uint32_t> hdTexContent(uint32_t seed) {
+    std::vector<uint32_t> texels(kHdTexSide * kHdTexSide);
+    for (uint32_t y = 0u; y < kHdTexSide; ++y)
+        for (uint32_t x = 0u; x < kHdTexSide; ++x)
+            texels[y * kHdTexSide + x] = rgba(static_cast<uint8_t>(16u + x * 24u + seed * 37u),
+                                              static_cast<uint8_t>(32u + y * 20u + seed * 61u),
+                                              static_cast<uint8_t>(200u - x * 8u + seed * 17u), 0x80u);
+    return texels;
+}
+
+// The replacement art for content `seed`: opaque, every texel distinct, so a wrong
+// texel shows as a wrong colour.
+uint32_t hdTexArt(uint32_t seed, uint32_t x, uint32_t y) {
+    return rgba(static_cast<uint8_t>(x * 3u + seed * 53u), static_cast<uint8_t>(y * 3u + seed * 11u),
+                static_cast<uint8_t>((x + y) * 2u + seed * 29u), 0xffu);
+}
+
+// The region key of a content, as the backend computes it.
+uint64_t hdTexKey(const std::vector<uint32_t> &texels) {
+    std::vector<uint8_t> bytes(texels.size() * 4u);
+    std::memcpy(bytes.data(), texels.data(), bytes.size());
+    return dq8::gfx::gsTexturePackRegionKey(bytes.data(), kHdTexSide, kHdTexSide);
+}
+
+// Writes a PNG of width x height, each texel given as rgba().
+bool writeHdTexPng(const std::filesystem::path &path, uint32_t width, uint32_t height,
+                   const std::function<uint32_t(uint32_t, uint32_t)> &pixelAt) {
+    SDL_Surface *surface = SDL_CreateSurface(static_cast<int>(width), static_cast<int>(height),
+                                             SDL_PIXELFORMAT_RGBA32);
+    if (!surface)
+        return false;
+    SDL_LockSurface(surface);
+    for (uint32_t y = 0u; y < height; ++y) {
+        auto *row = static_cast<uint8_t *>(surface->pixels) + size_t(y) * size_t(surface->pitch);
+        for (uint32_t x = 0u; x < width; ++x) {
+            const uint32_t texel = pixelAt(x, y);
+            for (uint32_t k = 0u; k < 4u; ++k)
+                row[size_t(x) * 4u + k] = static_cast<uint8_t>(texel >> (8u * k));
+        }
+    }
+    SDL_UnlockSurface(surface);
+    const bool saved = SDL_SavePNG(surface, path.string().c_str());
+    SDL_DestroySurface(surface);
+    return saved;
+}
+
+// A fresh pack folder: regioes.txt declares the test region, and the group folder exists.
+std::filesystem::path makeHdTexFolder(const char *name) {
+    const std::filesystem::path folder =
+        std::filesystem::temp_directory_path() / "dq8_hd_texpack_raster" / name;
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    std::filesystem::create_directories(folder / "g", ec);
+    std::ofstream regions(folder / "regioes.txt", std::ios::binary);
+    regions << "version 1\n" << "g 16 16 0 0 16 16 16 16 linear\n";
+    return folder;
+}
+
+// The replacement of content `seed`, written where the pack looks for it.
+bool writeHdTexArt(const std::filesystem::path &folder, uint32_t seed) {
+    return writeHdTexPng(dq8::gfx::gsTexturePackPngPath(folder, "g", hdTexKey(hdTexContent(seed))),
+                         kHdTexPngSide, kHdTexPngSide,
+                         [seed](uint32_t x, uint32_t y) { return hdTexArt(seed, x, y); });
+}
+
+// Points the backend at `folder` (empty for none), with the option `on`. The pack decodes at
+// once when `synchronous`, and on its loader thread otherwise.
+void useHdTexPackMode(Harness &harness, const std::filesystem::path &folder, bool on, bool synchronous) {
+    harness.gpu->setHdTextureCaptureFolder("");
+    harness.gpu->setHdTextureSynchronous(synchronous);
+    harness.gpu->setHdTexturePackFolder(folder.string());
+    dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+    options.hdTextures = on;
+    harness.gpu->setDisplayOptions(options);
+}
+
+// Points the backend at `folder` (empty for none), decoding at once, with the option `on`.
+void useHdTexPack(Harness &harness, const std::filesystem::path &folder, bool on) {
+    useHdTexPackMode(harness, folder, on, true);
+}
+
+// Puts the backend back to the PS2 textures, with no pack, 1x, the default budgets and a
+// running loader, however a case ended.
+struct HdTexRestore {
+    explicit HdTexRestore(Harness &h) : harness(h) {}
+    ~HdTexRestore() {
+        harness.gpu->setResolutionScale(1u);
+        harness.gpu->setHdTextureLoaderPausedForTests(false);
+        harness.gpu->setHdTextureLimitsForTests(dq8::gfx::kHdTexturePackDecodeBytes,
+                                                dq8::gfx::kHdTexturePackUploadBytesPerFrame,
+                                                dq8::gfx::kHdTexturePackCacheBytes);
+        useHdTexPack(harness, {}, false);
+    }
+    Harness &harness;
+};
+
+// The regions file and the capture folder are read from the environment when the pack
+// is made. A developer's own setting must not reach these tests.
+void clearHdTexEnvironment() {
+#ifdef _WIN32
+    _putenv_s("DQ8_HD_TEXTURES_REGIONS", "");
+    _putenv_s("DQ8_HD_TEXTURES_CAPTURE", "");
+#else
+    unsetenv("DQ8_HD_TEXTURES_REGIONS");
+    unsetenv("DQ8_HD_TEXTURES_CAPTURE");
+#endif
+}
+
+// Writes the 16 x 16 texels of a texture whose page is at `block` (a TBP0).
+void writeHdTexelsAt(Harness &harness, uint32_t block, const std::vector<uint32_t> &texels) {
+    for (uint32_t y = 0u; y < kHdTexSide; ++y)
+        for (uint32_t x = 0u; x < kHdTexSide; ++x)
+            harness.gpu->WriteVram(GS_PSM_CT32, block, 1u, x, y, texels[y * kHdTexSide + x]);
+}
+
+void writeHdTexels(Harness &harness, const std::vector<uint32_t> &texels) {
+    writeHdTexelsAt(harness, kHdTexBlock, texels);
+}
+
+// One sprite over the whole 16 x 16 texture at `block`, drawn with its corner at PS2 pixel
+// (x0, y0). `linear` picks the sprite's filter.
+void submitHdTexSpriteAt(Harness &harness, uint32_t block, bool linear, float x0 = 0.0f, float y0 = 0.0f) {
+    GSDrawState state = baseState();
+    state.prim.tme = true;
+    state.prim.fst = true;
+    state.linearFilter = linear;
+    state.context.tex0.tbp0 = block;
+    state.context.tex0.tbw = 1u;
+    state.context.tex0.psm = GS_PSM_CT32;
+    state.context.tex0.tw = 4u;
+    state.context.tex0.th = 4u;
+    state.context.tex0.tfx = 1u;
+    state.context.tex0.tcc = 1u;
+    state.textureWidth = kHdTexSide;
+    state.textureHeight = kHdTexSide;
+    const uint32_t neutral = rgba(0x80u, 0x80u, 0x80u, 0x80u);
+    GSPrimitiveBatch batch = spriteBatch(state, x0, y0, x0 + static_cast<float>(kHdTexSide),
+                                         y0 + static_cast<float>(kHdTexSide), neutral);
+    batch.vertices[0].u = 0u;
+    batch.vertices[0].v = 0u;
+    batch.vertices[1].u = static_cast<uint16_t>(kHdTexSide * 16u);
+    batch.vertices[1].v = static_cast<uint16_t>(kHdTexSide * 16u);
+    harness.gpu->Submit(batch);
+}
+
+// One sprite over the test texture at kHdTexBlock, at the PS2 pixel origin.
+void submitHdTexSprite(Harness &harness, bool linear) {
+    submitHdTexSpriteAt(harness, kHdTexBlock, linear);
+}
+
+// The PS2 texels of `texels` drawn with the option off: the frame the replacement must
+// match when it is refused. Leaves the option on again.
+PresentationFrame presentHdTexOriginal(Harness &harness, const std::vector<uint32_t> &texels,
+                                       bool linear) {
+    dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+    options.hdTextures = false;
+    harness.gpu->setDisplayOptions(options);
+    writeHdTexels(harness, texels);
+    submitHdTexSprite(harness, linear);
+    PresentationFrame frame = presentFrame(harness);
+    options.hdTextures = true;
+    harness.gpu->setDisplayOptions(options);
+    return frame;
+}
+
+// Host pixels (RGB) that the 4x test texture gets wrong against the replacement of `seed`,
+// the texture drawn with its host origin at column `hostX0`. The PNG border is one texel, so
+// the region's texel (x, y) is PNG (x+S, y+S).
+uint32_t hdTexArtMismatchesAt(const PresentationFrame &frame, uint32_t seed, uint32_t hostX0, const char *label) {
+    uint32_t mismatches = 0u;
+    for (uint32_t y = 0u; y < kHdTexHostSide; ++y)
+        for (uint32_t x = 0u; x < kHdTexHostSide; ++x) {
+            const uint32_t got = hostPixel(frame, hostX0 + x, y) & 0x00ffffffu;
+            const uint32_t want = hdTexArt(seed, x + kHdTexScale, y + kHdTexScale) & 0x00ffffffu;
+            if (got != want) {
+                if (mismatches == 0u)
+                    std::fprintf(stderr, "FAIL: %s: first mismatch at (%u,%u) got %06x want %06x\n",
+                                 label, x, y, got, want);
+                ++mismatches;
+            }
+        }
+    return mismatches;
+}
+
+uint32_t hdTexArtMismatches(const PresentationFrame &frame, uint32_t seed, const char *label) {
+    return hdTexArtMismatchesAt(frame, seed, 0u, label);
+}
+
+// Host pixels (RGB) of the 4x test texture that differ between two frames.
+uint32_t hdTexRgbDiffers(const PresentationFrame &a, const PresentationFrame &b) {
+    uint32_t differing = 0u;
+    for (uint32_t y = 0u; y < kHdTexHostSide; ++y)
+        for (uint32_t x = 0u; x < kHdTexHostSide; ++x)
+            if (((hostPixel(a, x, y) ^ hostPixel(b, x, y)) & 0x00ffffffu) != 0u)
+                ++differing;
+    return differing;
+}
+
+// Host pixels (RGB) that stray from one colour by more than one step.
+uint32_t hdTexUniformMismatches(const PresentationFrame &frame, uint32_t colour, const char *label) {
+    uint32_t mismatches = 0u;
+    for (uint32_t y = 0u; y < kHdTexHostSide; ++y)
+        for (uint32_t x = 0u; x < kHdTexHostSide; ++x) {
+            const uint32_t got = hostPixel(frame, x, y);
+            for (uint32_t c = 0u; c < 3u; ++c)
+                if (std::labs(static_cast<long>(channel(got, 8u * c)) -
+                              static_cast<long>(channel(colour, 8u * c))) > 1) {
+                    if (mismatches == 0u)
+                        std::fprintf(stderr, "FAIL: %s: first mismatch at (%u,%u) got %06x want %06x\n",
+                                     label, x, y, got & 0x00ffffffu, colour & 0x00ffffffu);
+                    ++mismatches;
+                    break;
+                }
+        }
+    return mismatches;
+}
+
+// The 4x texture gets its replacement, texel for texel: one PNG texel per host pixel.
+bool hdTexNearestCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("nearest");
+    if (!writeHdTexArt(folder, 1u)) {
+        std::fprintf(stderr, "FAIL: hd texture nearest: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    writeHdTexels(harness, hdTexContent(1u));
+    submitHdTexSprite(harness, false);
+    const PresentationFrame frame = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture nearest"))
+        return false;
+    const uint32_t wrong = hdTexArtMismatches(frame, 1u, "hd texture nearest");
+    if (wrong != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture nearest: %u host pixels are not the replacement's texels\n", wrong);
+        return false;
+    }
+    const dq8::gfx::SdlGpuStats stats = harness.gpu->stats();
+    if (stats.hdTextureDraws == 0u || stats.hdTextureUploads != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture nearest: %llu draws, %llu uploads (want >=1, 1)\n",
+                     static_cast<unsigned long long>(stats.hdTextureDraws),
+                     static_cast<unsigned long long>(stats.hdTextureUploads));
+        return false;
+    }
+    return true;
+}
+
+// With the option off, the frame is the PS2's, whatever pack is set.
+bool hdTexOffCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("off");
+    if (!writeHdTexArt(folder, 1u)) {
+        std::fprintf(stderr, "FAIL: hd texture off: the test PNG could not be written\n");
+        return false;
+    }
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    useHdTexPack(harness, {}, false);
+    writeHdTexels(harness, hdTexContent(1u));
+    submitHdTexSprite(harness, false);
+    const PresentationFrame reference = presentFrame(harness);
+    useHdTexPack(harness, folder, false);
+    submitHdTexSprite(harness, false);
+    const PresentationFrame off = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture off"))
+        return false;
+    if (hdTexRgbDiffers(reference, off) != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture off: the frame changed with the option off\n");
+        return false;
+    }
+    const dq8::gfx::SdlGpuStats stats = harness.gpu->stats();
+    if (stats.hdTextureDraws != 0u || stats.hdTextureUploads != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture off: %llu draws, %llu uploads (want 0, 0)\n",
+                     static_cast<unsigned long long>(stats.hdTextureDraws),
+                     static_cast<unsigned long long>(stats.hdTextureUploads));
+        return false;
+    }
+    return true;
+}
+
+// Two contents at one address each keep their own art, and each art is uploaded once.
+bool hdTexAlternateCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("alternate");
+    if (!writeHdTexArt(folder, 1u) || !writeHdTexArt(folder, 2u)) {
+        std::fprintf(stderr, "FAIL: hd texture alternate: the test PNGs could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    const uint32_t order[] = {1u, 2u, 1u, 2u};
+    for (const uint32_t seed : order) {
+        writeHdTexels(harness, hdTexContent(seed));
+        submitHdTexSprite(harness, false);
+        const PresentationFrame frame = presentFrame(harness);
+        if (reportBackendError(harness, "hd texture alternate"))
+            return false;
+        if (hdTexArtMismatches(frame, seed, "hd texture alternate") != 0u) {
+            std::fprintf(stderr, "FAIL: hd texture alternate: content %u did not draw its own art\n", seed);
+            return false;
+        }
+    }
+    const dq8::gfx::SdlGpuStats stats = harness.gpu->stats();
+    if (stats.hdTextureDraws < 4u || stats.hdTextureUploads != 2u) {
+        std::fprintf(stderr, "FAIL: hd texture alternate: %llu draws, %llu uploads (want >=4, 2)\n",
+                     static_cast<unsigned long long>(stats.hdTextureDraws),
+                     static_cast<unsigned long long>(stats.hdTextureUploads));
+        return false;
+    }
+    return true;
+}
+
+// A region whose content changes loses its replacement in the same frame: a draw made
+// before the change, in that frame, does not leave the old art on screen.
+bool hdTexRevertCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("revert");
+    if (!writeHdTexArt(folder, 1u)) {
+        std::fprintf(stderr, "FAIL: hd texture revert: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    const std::vector<uint32_t> plain = hdTexContent(3u);
+    const PresentationFrame reference = presentHdTexOriginal(harness, plain, false);
+    writeHdTexels(harness, hdTexContent(1u));
+    submitHdTexSprite(harness, false);
+    writeHdTexels(harness, plain);
+    submitHdTexSprite(harness, false);
+    const PresentationFrame frame = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture revert"))
+        return false;
+    if (hdTexRgbDiffers(reference, frame) != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture revert: the changed region did not show its PS2 texels\n");
+        return false;
+    }
+    return true;
+}
+
+// Draws the test texture with the option on and checks that the frame is the PS2's: the
+// replacement was refused, and the refusal is not undone by a later write of the PNG.
+bool hdTexOriginalWhenRefused(Harness &harness, const std::filesystem::path &folder, const char *label) {
+    const std::vector<uint32_t> texels = hdTexContent(1u);
+    useHdTexPack(harness, folder, false);
+    const PresentationFrame reference = presentHdTexOriginal(harness, texels, false);
+    useHdTexPack(harness, folder, true);
+    submitHdTexSprite(harness, false);
+    const PresentationFrame frame = presentFrame(harness);
+    if (reportBackendError(harness, label))
+        return false;
+    if (hdTexRgbDiffers(reference, frame) != 0u) {
+        std::fprintf(stderr, "FAIL: %s: a refused replacement did not leave the PS2 texels\n", label);
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureUploads != 0u) {
+        std::fprintf(stderr, "FAIL: %s: a refused replacement was uploaded\n", label);
+        return false;
+    }
+    return true;
+}
+
+// A missing, corrupt or wrong-size PNG keeps the PS2 texels, and a missing one is not
+// looked for again.
+bool hdTexBadPngCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    const uint64_t key = hdTexKey(hdTexContent(1u));
+
+    const std::filesystem::path missing = makeHdTexFolder("missing");
+    if (!hdTexOriginalWhenRefused(harness, missing, "hd texture missing"))
+        return false;
+    if (!writeHdTexArt(missing, 1u)) {
+        std::fprintf(stderr, "FAIL: hd texture missing: the test PNG could not be written\n");
+        return false;
+    }
+    if (!hdTexOriginalWhenRefused(harness, missing, "hd texture missing then written"))
+        return false;
+
+    const std::filesystem::path corrupt = makeHdTexFolder("corrupt");
+    {
+        std::ofstream file(dq8::gfx::gsTexturePackPngPath(corrupt, "g", key), std::ios::binary);
+        file << "this is not a png file";
+    }
+    if (!hdTexOriginalWhenRefused(harness, corrupt, "hd texture corrupt"))
+        return false;
+
+    const std::filesystem::path wrongSize = makeHdTexFolder("wrong-size");
+    if (!writeHdTexPng(dq8::gfx::gsTexturePackPngPath(wrongSize, "g", key), kHdTexSide, kHdTexSide,
+                       [](uint32_t x, uint32_t y) { return hdTexArt(1u, x, y); })) {
+        std::fprintf(stderr, "FAIL: hd texture wrong size: the test PNG could not be written\n");
+        return false;
+    }
+    return hdTexOriginalWhenRefused(harness, wrongSize, "hd texture wrong size");
+}
+
+// A linear sprite is sampled from the replacement: a uniform replacement gives its colour
+// everywhere, the clamped edges included.
+bool hdTexLinearCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("linear");
+    const uint32_t colour = rgba(10u, 200u, 30u, 0xffu);
+    if (!writeHdTexPng(dq8::gfx::gsTexturePackPngPath(folder, "g", hdTexKey(hdTexContent(1u))),
+                       kHdTexPngSide, kHdTexPngSide, [colour](uint32_t, uint32_t) { return colour; })) {
+        std::fprintf(stderr, "FAIL: hd texture linear: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    writeHdTexels(harness, hdTexContent(1u));
+    submitHdTexSprite(harness, true);
+    const PresentationFrame frame = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture linear"))
+        return false;
+    if (hdTexUniformMismatches(frame, colour, "hd texture linear") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture linear: the frame is not the replacement's colour\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureDraws == 0u) {
+        std::fprintf(stderr, "FAIL: hd texture linear: no sprite was drawn from the replacement\n");
+        return false;
+    }
+    return true;
+}
+
+// Host pixels (RGB) of the top-left side x side square that are not 127 or 128 to within one
+// step.
+uint32_t hdTexMidGreyMismatches(const PresentationFrame &frame, uint32_t side, const char *label) {
+    uint32_t mismatches = 0u;
+    for (uint32_t y = 0u; y < side; ++y)
+        for (uint32_t x = 0u; x < side; ++x) {
+            const uint32_t got = hostPixel(frame, x, y);
+            for (uint32_t c = 0u; c < 3u; ++c) {
+                const uint32_t value = channel(got, 8u * c);
+                if (value < 126u || value > 129u) {
+                    if (mismatches == 0u)
+                        std::fprintf(stderr, "FAIL: %s: first mismatch at (%u,%u) got %06x\n", label, x, y,
+                                     got & 0x00ffffffu);
+                    ++mismatches;
+                    break;
+                }
+            }
+        }
+    return mismatches;
+}
+
+// A checkerboard of HD texels, black and white, drawn at 2x: each host pixel lies on the
+// corner of four HD texels, and the bilinear filter averages them to 127 or 128. A point
+// sample would show black or white.
+bool hdTexDownscaleCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("downscale");
+    if (!writeHdTexPng(dq8::gfx::gsTexturePackPngPath(folder, "g", hdTexKey(hdTexContent(1u))),
+                       kHdTexPngSide, kHdTexPngSide, [](uint32_t x, uint32_t y) {
+                           return ((x + y) & 1u) == 0u ? rgba(0u, 0u, 0u, 0xffu) : rgba(0xffu, 0xffu, 0xffu, 0xffu);
+                       })) {
+        std::fprintf(stderr, "FAIL: hd texture downscale: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(2u);
+    harness.begin();
+    writeHdTexels(harness, hdTexContent(1u));
+    submitHdTexSprite(harness, false);
+    const PresentationFrame frame = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture downscale"))
+        return false;
+    if (hdTexMidGreyMismatches(frame, kHdTexSide * 2u, "hd texture downscale") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture downscale: the 2x frame is not the average of the replacement's texels\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureDraws == 0u) {
+        std::fprintf(stderr, "FAIL: hd texture downscale: no sprite was drawn from the replacement\n");
+        return false;
+    }
+    return true;
+}
+
+// The decode reservation is the size the PNG decodes to, read from its header. With 30000
+// bytes of budget, the region's 4x PNG (72 x 72 x 4 = 20736 bytes) is decoded and drawn,
+// and the 8x PNG (144 x 144 x 4 = 82944 bytes) is refused, so the PS2 texels stay.
+bool hdTexDecodeReservationCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    harness.gpu->setHdTextureLimitsForTests(30000u, dq8::gfx::kHdTexturePackUploadBytesPerFrame,
+                                            dq8::gfx::kHdTexturePackCacheBytes);
+    const std::filesystem::path folder = makeHdTexFolder("reservation");
+    if (!writeHdTexArt(folder, 1u)) {
+        std::fprintf(stderr, "FAIL: hd texture reservation: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    writeHdTexels(harness, hdTexContent(1u));
+    submitHdTexSprite(harness, false);
+    const PresentationFrame frame = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture reservation"))
+        return false;
+    if (hdTexArtMismatches(frame, 1u, "hd texture reservation") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture reservation: the 4x PNG was not drawn within the budget\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureUploads != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture reservation: %llu uploads (want 1)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+
+    const std::filesystem::path large = makeHdTexFolder("reservation-8x");
+    constexpr uint32_t kLargeSide = (kHdTexSide + 2u) * 8u;
+    if (!writeHdTexPng(dq8::gfx::gsTexturePackPngPath(large, "g", hdTexKey(hdTexContent(1u))),
+                       kLargeSide, kLargeSide, [](uint32_t x, uint32_t y) { return hdTexArt(1u, x, y); })) {
+        std::fprintf(stderr, "FAIL: hd texture reservation: the 8x test PNG could not be written\n");
+        return false;
+    }
+    harness.begin();
+    return hdTexOriginalWhenRefused(harness, large, "hd texture reservation 8x");
+}
+
+// Files directly in `dir`, or none when it does not exist.
+uint32_t fileCount(const std::filesystem::path &dir) {
+    uint32_t files = 0u;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec))
+        return 0u;
+    for (const auto &entry : std::filesystem::directory_iterator(dir, ec))
+        if (entry.is_regular_file(ec))
+            ++files;
+    return files;
+}
+
+// A region with a texel above alpha 0x80 is not captured: nothing is written for it and the
+// capture count stays at zero. The next region, with ordinary alpha, is captured as usual.
+bool hdTexCaptureHighAlphaCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("capture-alpha");
+    const std::filesystem::path captures = folder / "captures";
+    std::error_code ec;
+    std::filesystem::create_directories(captures, ec);
+    std::vector<uint32_t> high = hdTexContent(1u);
+    high[5] = (high[5] & 0x00ffffffu) | 0xff000000u;
+    useHdTexPack(harness, folder, false);
+    harness.gpu->setHdTextureCaptureFolder(captures.string());
+    harness.begin();
+    writeHdTexels(harness, high);
+    submitHdTexSprite(harness, false);
+    presentFrame(harness);
+    if (reportBackendError(harness, "hd texture capture alpha"))
+        return false;
+    if (fileCount(captures / "g") != 0u || harness.gpu->stats().hdTextureCaptures != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture capture alpha: a region above alpha 0x80 was written (%u files, %llu captures)\n",
+                     fileCount(captures / "g"),
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureCaptures));
+        return false;
+    }
+
+    const std::vector<uint32_t> plain = hdTexContent(2u);
+    writeHdTexels(harness, plain);
+    submitHdTexSprite(harness, false);
+    presentFrame(harness);
+    if (reportBackendError(harness, "hd texture capture alpha after refusal"))
+        return false;
+    const std::filesystem::path written =
+        captures / "g" / (dq8::gfx::gsTexturePackKeyName(hdTexKey(plain)) + "_16x16.png");
+    if (!std::filesystem::exists(written, ec) || harness.gpu->stats().hdTextureCaptures != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture capture alpha: the ordinary region after the refusal was not captured\n");
+        return false;
+    }
+    return true;
+}
+
+// Capture: a declared region drawn once is written once, as <group>/<key>_16x16.png.
+bool hdTexCaptureCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("capture");
+    const std::filesystem::path captures = folder / "captures";
+    std::error_code ec;
+    std::filesystem::create_directories(captures, ec);
+    const std::vector<uint32_t> texels = hdTexContent(1u);
+    useHdTexPack(harness, folder, false);
+    // At 1x, the replay's default scale: the capture must not depend on a 2x draw.
+    harness.gpu->setHdTextureCaptureFolder(captures.string());
+    harness.begin();
+    writeHdTexels(harness, texels);
+    submitHdTexSprite(harness, false);
+    presentFrame(harness);
+    submitHdTexSprite(harness, false);
+    presentFrame(harness);
+    if (reportBackendError(harness, "hd texture capture"))
+        return false;
+    const std::filesystem::path written =
+        captures / "g" / (dq8::gfx::gsTexturePackKeyName(hdTexKey(texels)) + "_16x16.png");
+    uint32_t files = 0u;
+    for (const auto &entry : std::filesystem::directory_iterator(captures / "g", ec))
+        if (entry.is_regular_file(ec))
+            ++files;
+    if (!std::filesystem::exists(written, ec) || files != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture capture: expected %s alone, found %u files\n",
+                     written.string().c_str(), files);
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureCaptures != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture capture: %llu captures (want 1)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureCaptures));
+        return false;
+    }
+    return true;
+}
+
+// A fresh pack folder with no regioes.txt, so the built-in regions apply.
+std::filesystem::path makeHdTexFolderBare(const char *name) {
+    const std::filesystem::path folder =
+        std::filesystem::temp_directory_path() / "dq8_hd_texpack_raster" / name;
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    std::filesystem::create_directories(folder, ec);
+    return folder;
+}
+
+// The built-in regions (no regioes.txt in the folder) declare `icones`: a 256 x 256 texture cut
+// into 32 x 32 linear cells. The cases read its cell at (0, 0), drawn at 2x from page 400.
+// `paineis` declares that cell too, for the window tiles.
+constexpr uint32_t kHdBuiltinBlock = 400u << 5u;
+constexpr uint32_t kHdBuiltinTexSide = 256u;
+constexpr uint32_t kHdBuiltinCell = 32u;
+constexpr uint32_t kHdBuiltinScale = 2u;
+constexpr uint32_t kHdBuiltinPngSide = (kHdBuiltinCell + 2u) * kHdBuiltinScale;
+
+// The PS2 texels of the cell: CT32, alpha on the GS scale (0x80 is opaque).
+std::vector<uint32_t> hdBuiltinContent() {
+    std::vector<uint32_t> texels(kHdBuiltinCell * kHdBuiltinCell);
+    for (uint32_t y = 0u; y < kHdBuiltinCell; ++y)
+        for (uint32_t x = 0u; x < kHdBuiltinCell; ++x)
+            texels[y * kHdBuiltinCell + x] = rgba(static_cast<uint8_t>(20u + x * 5u),
+                                                  static_cast<uint8_t>(40u + y * 6u),
+                                                  static_cast<uint8_t>(180u - x - y), 0x80u);
+    return texels;
+}
+
+// The region key of the cell, as the backend computes it.
+uint64_t hdBuiltinKey(const std::vector<uint32_t> &texels) {
+    std::vector<uint8_t> bytes(texels.size() * 4u);
+    std::memcpy(bytes.data(), texels.data(), bytes.size());
+    return dq8::gfx::gsTexturePackRegionKey(bytes.data(), kHdBuiltinCell, kHdBuiltinCell);
+}
+
+// Writes the cell's texels at the texture's origin. A 256 wide texture is four 64-texel rows.
+void writeHdBuiltinTexels(Harness &harness, const std::vector<uint32_t> &texels) {
+    for (uint32_t y = 0u; y < kHdBuiltinCell; ++y)
+        for (uint32_t x = 0u; x < kHdBuiltinCell; ++x)
+            harness.gpu->WriteVram(GS_PSM_CT32, kHdBuiltinBlock, kHdBuiltinTexSide / 64u, x, y,
+                                   texels[y * kHdBuiltinCell + x]);
+}
+
+// One linear sprite over the cell, from PS2 pixel (0, 0) to (32, 32): 64 x 64 host pixels at 2x.
+void submitHdBuiltinSprite(Harness &harness) {
+    GSDrawState state = baseState();
+    state.prim.tme = true;
+    state.prim.fst = true;
+    state.linearFilter = true;
+    state.context.tex0.tbp0 = kHdBuiltinBlock;
+    state.context.tex0.tbw = kHdBuiltinTexSide / 64u;
+    state.context.tex0.psm = GS_PSM_CT32;
+    state.context.tex0.tw = 8u;  // log2(256)
+    state.context.tex0.th = 8u;
+    state.context.tex0.tfx = 1u;
+    state.context.tex0.tcc = 1u;
+    state.textureWidth = kHdBuiltinTexSide;
+    state.textureHeight = kHdBuiltinTexSide;
+    const uint32_t neutral = rgba(0x80u, 0x80u, 0x80u, 0x80u);
+    GSPrimitiveBatch batch = spriteBatch(state, 0.0f, 0.0f, static_cast<float>(kHdBuiltinCell),
+                                         static_cast<float>(kHdBuiltinCell), neutral);
+    batch.vertices[0].u = 0u;
+    batch.vertices[0].v = 0u;
+    batch.vertices[1].u = static_cast<uint16_t>(kHdBuiltinCell * 16u);
+    batch.vertices[1].v = static_cast<uint16_t>(kHdBuiltinCell * 16u);
+    harness.gpu->Submit(batch);
+}
+
+// A folder with no regioes.txt declares the built-in regions. With the option off and a capture
+// folder set, the cell's texels are written under their key, once in each group that declares the
+// cell; with the option on, the PNG under the same key replaces the PS2 texels.
+bool hdTexBuiltinRegionsCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolderBare("builtin");
+    const std::filesystem::path captures = folder / "_captura";
+    const std::vector<uint32_t> texels = hdBuiltinContent();
+    const uint64_t key = hdBuiltinKey(texels);
+
+    useHdTexPack(harness, folder, false);
+    harness.gpu->setHdTextureCaptureFolder(captures.string());
+    harness.gpu->setResolutionScale(kHdBuiltinScale);
+    harness.begin();
+    writeHdBuiltinTexels(harness, texels);
+    submitHdBuiltinSprite(harness);
+    presentFrame(harness);
+    if (reportBackendError(harness, "hd texture builtin capture"))
+        return false;
+    std::error_code ec;
+    const std::string captureName = dq8::gfx::gsTexturePackKeyName(key) + "_32x32.png";
+    for (const char *group : {"icones", "paineis"}) {
+        const std::filesystem::path written = captures / group / captureName;
+        if (!std::filesystem::exists(written, ec)) {
+            std::fprintf(stderr, "FAIL: hd texture builtin: no capture at %s\n",
+                         written.string().c_str());
+            return false;
+        }
+    }
+    if (harness.gpu->stats().hdTextureCaptures != 2u) {
+        std::fprintf(stderr, "FAIL: hd texture builtin: %llu captures (want 2)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureCaptures));
+        return false;
+    }
+
+    // The replacement under the same key, in the folder that has no regioes.txt.
+    const uint32_t art = rgba(0x34u, 0xabu, 0x12u, 0xffu);
+    std::filesystem::create_directories(folder / "icones", ec);
+    if (!writeHdTexPng(dq8::gfx::gsTexturePackPngPath(folder, "icones", key), kHdBuiltinPngSide,
+                       kHdBuiltinPngSide, [art](uint32_t, uint32_t) { return art; })) {
+        std::fprintf(stderr, "FAIL: hd texture builtin: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdBuiltinScale);
+    harness.begin();
+    writeHdBuiltinTexels(harness, texels);
+    submitHdBuiltinSprite(harness);
+    const PresentationFrame frame = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture builtin"))
+        return false;
+    if (hdTexUniformMismatches(frame, art, "hd texture builtin") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture builtin: the cell was not drawn from its replacement\n");
+        return false;
+    }
+    const dq8::gfx::SdlGpuStats stats = harness.gpu->stats();
+    if (stats.hdTextureDraws == 0u || stats.hdTextureUploads != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture builtin: %llu draws, %llu uploads (want >=1, 1)\n",
+                     static_cast<unsigned long long>(stats.hdTextureDraws),
+                     static_cast<unsigned long long>(stats.hdTextureUploads));
+        return false;
+    }
+    return true;
+}
+
+// A regions file that is there but refused draws the PS2 texels. Once it is fixed, the option
+// off and on again loads it: the replacement is drawn, with no restart.
+bool hdTexReloadCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("reload");
+    {
+        std::ofstream regions(folder / "regioes.txt", std::ios::binary);
+        regions << "version 2\n" << "g 16 16 0 0 16 16 16 16 linear\n";
+    }
+    if (!writeHdTexArt(folder, 1u)) {
+        std::fprintf(stderr, "FAIL: hd texture reload: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    writeHdTexels(harness, hdTexContent(1u));
+    submitHdTexSprite(harness, false);
+    presentFrame(harness);
+    if (reportBackendError(harness, "hd texture reload refused"))
+        return false;
+    if (harness.gpu->stats().hdTextureDraws != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture reload: a refused regions file drew a replacement\n");
+        return false;
+    }
+
+    {
+        std::ofstream regions(folder / "regioes.txt", std::ios::binary);
+        regions << "version 1\n" << "g 16 16 0 0 16 16 16 16 linear\n";
+    }
+    dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+    options.hdTextures = false;
+    harness.gpu->setDisplayOptions(options);
+    options.hdTextures = true;
+    harness.gpu->setDisplayOptions(options);
+    submitHdTexSprite(harness, false);
+    const PresentationFrame frame = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture reload"))
+        return false;
+    if (hdTexArtMismatches(frame, 1u, "hd texture reload") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture reload: turning the option on again did not load the fixed regions file\n");
+        return false;
+    }
+    const dq8::gfx::SdlGpuStats stats = harness.gpu->stats();
+    if (stats.hdTextureDraws == 0u || stats.hdTextureUploads != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture reload: %llu draws, %llu uploads (want >=1, 1)\n",
+                     static_cast<unsigned long long>(stats.hdTextureDraws),
+                     static_cast<unsigned long long>(stats.hdTextureUploads));
+        return false;
+    }
+    return true;
+}
+
+// The page after the test texture's own: where a second 16 x 16 texture sits.
+constexpr uint32_t kHdTexOtherBlock = kHdTexBlock + 32u;
+
+// Writes regioes.txt of a pack folder: `text` as it is.
+void writeHdTexRegions(const std::filesystem::path &folder, const char *text) {
+    std::ofstream regions(folder / "regioes.txt", std::ios::binary);
+    regions << text;
+}
+
+// Host pixels (RGB) of the 4x test texture at column `hostX0` that differ between two frames.
+uint32_t hdTexRgbDiffersAt(const PresentationFrame &a, const PresentationFrame &b, uint32_t hostX0) {
+    uint32_t differing = 0u;
+    for (uint32_t y = 0u; y < kHdTexHostSide; ++y)
+        for (uint32_t x = 0u; x < kHdTexHostSide; ++x)
+            if (((hostPixel(a, hostX0 + x, y) ^ hostPixel(b, hostX0 + x, y)) & 0x00ffffffu) != 0u)
+                ++differing;
+    return differing;
+}
+
+// Two 16 x 16 textures, at host columns 0 (block kHdTexBlock) and 64 (kHdTexOtherBlock). The
+// content at the first address keeps its PNG from the start. The second address takes three
+// contents in turn: the third has its PNG from the start, the second's PNG is written later.
+// Without a refresh the late PNG keeps its region on the PS2 texels, and the refresh draws it.
+// The first content is on the GPU before the refresh and is not uploaded again: the upload
+// count goes from 2 to 3 and nothing is evicted. A pack made anew would upload it again (2).
+bool hdTexRefreshCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("refresh");
+    if (!writeHdTexArt(folder, 1u) || !writeHdTexArt(folder, 3u)) {
+        std::fprintf(stderr, "FAIL: hd texture refresh: the test PNGs could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    const std::vector<uint32_t> first = hdTexContent(1u);
+    const std::vector<uint32_t> second = hdTexContent(2u);
+    const std::vector<uint32_t> third = hdTexContent(3u);
+    writeHdTexelsAt(harness, kHdTexBlock, first);
+    writeHdTexelsAt(harness, kHdTexOtherBlock, second);
+    const auto submitBoth = [&harness] {
+        submitHdTexSpriteAt(harness, kHdTexBlock, false, 0.0f, 0.0f);
+        submitHdTexSpriteAt(harness, kHdTexOtherBlock, false, static_cast<float>(kHdTexSide), 0.0f);
+    };
+    // The PS2 texels of both regions, with the option off.
+    dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+    options.hdTextures = false;
+    harness.gpu->setDisplayOptions(options);
+    submitBoth();
+    const PresentationFrame reference = presentFrame(harness);
+    options.hdTextures = true;
+    harness.gpu->setDisplayOptions(options);
+
+    // The first content draws its PNG; the second has none, so it keeps the PS2 texels.
+    submitBoth();
+    const PresentationFrame one = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture refresh first"))
+        return false;
+    if (hdTexArtMismatchesAt(one, 1u, 0u, "hd texture refresh first") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture refresh: the first content was not drawn from its replacement\n");
+        return false;
+    }
+    if (hdTexRgbDiffersAt(reference, one, kHdTexHostSide) != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture refresh: a content without a PNG did not keep the PS2 texels\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureUploads != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture refresh: %llu uploads in the first frame (want 1)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+
+    // The third content, with its PNG: it is uploaded, and the first stays on the GPU.
+    writeHdTexelsAt(harness, kHdTexOtherBlock, third);
+    submitBoth();
+    const PresentationFrame two = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture refresh third"))
+        return false;
+    if (hdTexArtMismatchesAt(two, 1u, 0u, "hd texture refresh third") != 0u ||
+        hdTexArtMismatchesAt(two, 3u, kHdTexHostSide, "hd texture refresh third") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture refresh: the third content was not drawn from its replacement\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureUploads != 2u) {
+        std::fprintf(stderr, "FAIL: hd texture refresh: %llu uploads after the third content (want 2)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+
+    // The second content again; its PNG appears now. Without a refresh it is not looked at again.
+    writeHdTexelsAt(harness, kHdTexOtherBlock, second);
+    if (!writeHdTexArt(folder, 2u)) {
+        std::fprintf(stderr, "FAIL: hd texture refresh: the late test PNG could not be written\n");
+        return false;
+    }
+    submitBoth();
+    const PresentationFrame waiting = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture refresh waiting"))
+        return false;
+    if (hdTexArtMismatchesAt(waiting, 1u, 0u, "hd texture refresh waiting") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture refresh: the first content was lost without a refresh\n");
+        return false;
+    }
+    if (hdTexRgbDiffersAt(reference, waiting, kHdTexHostSide) != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture refresh: a PNG that appeared was drawn without a refresh\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureUploads != 2u) {
+        std::fprintf(stderr, "FAIL: hd texture refresh: %llu uploads without a refresh (want 2)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+
+    // The refresh is taken as the next frame starts. A sprite's replacement is chosen when the
+    // sprite is submitted, so the sprites submitted before that frame keep their choice; the
+    // frame after it draws the late PNG, and the first content is kept.
+    harness.gpu->requestHdTexturePackRefresh();
+    submitBoth();
+    presentFrame(harness);
+    if (reportBackendError(harness, "hd texture refresh taken"))
+        return false;
+    submitBoth();
+    const PresentationFrame refreshed = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture refresh"))
+        return false;
+    if (hdTexArtMismatchesAt(refreshed, 1u, 0u, "hd texture refresh kept") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture refresh: the content on the GPU was not kept\n");
+        return false;
+    }
+    if (hdTexArtMismatchesAt(refreshed, 2u, kHdTexHostSide, "hd texture refresh late") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture refresh: the refresh did not draw the PNG that appeared\n");
+        return false;
+    }
+    const dq8::gfx::SdlGpuStats stats = harness.gpu->stats();
+    if (stats.hdTextureUploads != 3u || stats.hdTextureEvictions != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture refresh: %llu uploads, %llu evictions (want 3, 0)\n",
+                     static_cast<unsigned long long>(stats.hdTextureUploads),
+                     static_cast<unsigned long long>(stats.hdTextureEvictions));
+        return false;
+    }
+    return true;
+}
+
+// A regions file that changed, or was refused, is read again by a refresh: the pack is made
+// anew with its index. The PNG is there from the start, so only the index decides whether the
+// texture has a region. A sprite submitted before the refresh is taken keeps the replacement it
+// was given, so the new index shows from the frame after.
+bool hdTexRegionsChangedCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("regions-changed");
+    if (!writeHdTexArt(folder, 1u)) {
+        std::fprintf(stderr, "FAIL: hd texture regions changed: the test PNG could not be written\n");
+        return false;
+    }
+    writeHdTexRegions(folder, "version 2\ng 16 16 0 0 16 16 16 16 linear\n");
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    const std::vector<uint32_t> texels = hdTexContent(1u);
+    const PresentationFrame reference = presentHdTexOriginal(harness, texels, false);
+    writeHdTexels(harness, texels);
+
+    // A refused regions file draws the PS2 texels.
+    submitHdTexSprite(harness, false);
+    const PresentationFrame refused = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture regions refused"))
+        return false;
+    if (hdTexRgbDiffers(reference, refused) != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture regions changed: a refused regions file drew a replacement\n");
+        return false;
+    }
+
+    // A valid file that declares no region for this 16 x 16 texture: still the PS2 texels.
+    writeHdTexRegions(folder, "version 1\ng 32 32 0 0 32 32 16 16 linear\n");
+    harness.gpu->requestHdTexturePackRefresh();
+    submitHdTexSprite(harness, false);
+    presentFrame(harness);
+    if (reportBackendError(harness, "hd texture regions other refresh"))
+        return false;
+    submitHdTexSprite(harness, false);
+    const PresentationFrame other = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture regions other"))
+        return false;
+    if (hdTexRgbDiffers(reference, other) != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture regions changed: a file with no region for the texture drew a replacement\n");
+        return false;
+    }
+
+    // The file declares the texture's region. The pack with the 32 x 32 index exists now, so the
+    // refresh drops it: the sprite submitted before the refresh is taken keeps its PS2 texels,
+    // and the sprite after it reads the new index.
+    writeHdTexRegions(folder, "version 1\ng 16 16 0 0 16 16 16 16 linear\n");
+    harness.gpu->requestHdTexturePackRefresh();
+    submitHdTexSprite(harness, false);
+    presentFrame(harness);
+    if (reportBackendError(harness, "hd texture regions changed"))
+        return false;
+    submitHdTexSprite(harness, false);
+    const PresentationFrame declared = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture regions changed next"))
+        return false;
+    if (hdTexArtMismatches(declared, 1u, "hd texture regions changed") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture regions changed: the refresh did not read the changed regions file\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureDraws == 0u) {
+        std::fprintf(stderr, "FAIL: hd texture regions changed: no sprite was drawn from the replacement\n");
+        return false;
+    }
+    return true;
+}
+
+// A PNG replaced on disk is not drawn by a refresh: the texture on the GPU is kept and nothing is
+// uploaded. A reload drops the pack, so the replaced PNG is read and uploaded again. The sprite
+// submitted before the reload is taken keeps the replacement it was given.
+bool hdTexFullReloadCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("full-reload");
+    if (!writeHdTexArt(folder, 1u)) {
+        std::fprintf(stderr, "FAIL: hd texture full reload: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    writeHdTexels(harness, hdTexContent(1u));
+    submitHdTexSprite(harness, false);
+    const PresentationFrame first = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture full reload first"))
+        return false;
+    if (hdTexArtMismatches(first, 1u, "hd texture full reload first") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture full reload: the first content was not drawn from its replacement\n");
+        return false;
+    }
+
+    // The PNG of the same content is replaced on disk with the art of seed 3.
+    if (!writeHdTexPng(dq8::gfx::gsTexturePackPngPath(folder, "g", hdTexKey(hdTexContent(1u))),
+                       kHdTexPngSide, kHdTexPngSide,
+                       [](uint32_t x, uint32_t y) { return hdTexArt(3u, x, y); })) {
+        std::fprintf(stderr, "FAIL: hd texture full reload: the replaced test PNG could not be written\n");
+        return false;
+    }
+
+    // A refresh keeps the texture on the GPU: the replaced PNG is not read, and nothing is uploaded.
+    harness.gpu->requestHdTexturePackRefresh();
+    submitHdTexSprite(harness, false);
+    presentFrame(harness);
+    if (reportBackendError(harness, "hd texture full reload refresh taken"))
+        return false;
+    submitHdTexSprite(harness, false);
+    const PresentationFrame refreshed = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture full reload refresh"))
+        return false;
+    if (hdTexArtMismatches(refreshed, 1u, "hd texture full reload refresh") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture full reload: a refresh drew the replaced PNG or lost the texture on the GPU\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureUploads != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture full reload: %llu uploads after a refresh (want 1)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+
+    // The reload is taken as the next frame starts. The sprite submitted before that frame keeps
+    // the art it was given; the frame after it draws the replaced PNG, uploaded again.
+    harness.gpu->requestHdTexturePackReload();
+    submitHdTexSprite(harness, false);
+    const PresentationFrame taken = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture full reload taken"))
+        return false;
+    if (hdTexArtMismatches(taken, 1u, "hd texture full reload taken") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture full reload: the sprite submitted before the reload lost its replacement\n");
+        return false;
+    }
+    submitHdTexSprite(harness, false);
+    const PresentationFrame reloaded = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture full reload"))
+        return false;
+    if (hdTexArtMismatches(reloaded, 3u, "hd texture full reload") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture full reload: the reload did not read the replaced PNG\n");
+        return false;
+    }
+    // The upload count belongs to the pack, and the reload made a new one: it uploads the replaced
+    // PNG once, and nothing else.
+    const dq8::gfx::SdlGpuStats stats = harness.gpu->stats();
+    if (stats.hdTextureUploads != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture full reload: %llu uploads by the reloaded pack (want 1)\n",
+                     static_cast<unsigned long long>(stats.hdTextureUploads));
+        return false;
+    }
+    return true;
+}
+
+// The RGBA8 texels of a 16 x 16 cell of the atlas model, as the palette expands them.
+std::vector<uint8_t> atlasCellRgba(const AtlasModel &model, uint32_t x0, uint32_t y0) {
+    std::vector<uint8_t> rgba(kHdTexSide * kHdTexSide * 4u);
+    for (uint32_t y = 0u; y < kHdTexSide; ++y)
+        for (uint32_t x = 0u; x < kHdTexSide; ++x) {
+            const uint32_t texel = atlasPaletteAt(model[(y0 + y) * kAtlasSize + x0 + x]);
+            std::memcpy(rgba.data() + (y * kHdTexSide + x) * 4u, &texel, 4u);
+        }
+    return rgba;
+}
+
+// The atlas cell at (x0, y0), 16 x 16 texels, drawn over the frame's top-left corner with
+// the pack on or off. The frame is 4x: the cell fills 64 x 64 host pixels.
+PresentationFrame presentAtlasCell(Harness &harness, uint32_t x0, uint32_t y0, bool hdOn) {
+    dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+    options.hdTextures = hdOn;
+    harness.gpu->setDisplayOptions(options);
+    GSPrimitiveBatch batch = spriteBatch(atlasState(), 0.0f, 0.0f, static_cast<float>(kHdTexSide),
+                                         static_cast<float>(kHdTexSide),
+                                         rgba(0x80u, 0x80u, 0x80u, 0x80u));
+    batch.vertices[0].u = static_cast<uint16_t>(x0 * 16u);
+    batch.vertices[0].v = static_cast<uint16_t>(y0 * 16u);
+    batch.vertices[1].u = static_cast<uint16_t>((x0 + kHdTexSide) * 16u);
+    batch.vertices[1].v = static_cast<uint16_t>((y0 + kHdTexSide) * 16u);
+    harness.gpu->Submit(batch);
+    return presentFrame(harness);
+}
+
+// The HD texture pack over the button atlas. The pack declares two cells: one over the
+// circle icon (y 16..32 overlaps the icon's y 20..42) and one far from every icon. Over the
+// icon with Xbox art the replacement would cover the icon, so the sprite keeps the PS2
+// texels and its frame is the one with the pack off. The far cell, and the icon cell with
+// the PS2 art (Original), show the replacement.
+bool buttonIconsHdTexPackCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    IconCaseGuard guard{harness};
+    harness.gpu->setButtonIconsAnyAtlasForTests(true);
+    seedAtlasPalette(harness);
+    AtlasModel model(kAtlasSize * kAtlasSize);
+    seedAtlasTexels(harness, model, 0u);
+
+    constexpr uint32_t kIconX = 0u;
+    constexpr uint32_t kIconY = 16u;
+    constexpr uint32_t kFarX = 128u;
+    constexpr uint32_t kFarY = 128u;
+    constexpr uint32_t kIconSeed = 3u;
+    constexpr uint32_t kFarSeed = 4u;
+    const std::filesystem::path folder = makeHdTexFolder("button-atlas");
+    {
+        std::ofstream regions(folder / "regioes.txt", std::ios::binary);
+        regions << "version 1\n" << "g 256 256 0 16 16 16 16 16 nearest\n"
+                << "g 256 256 128 128 16 16 16 16 nearest\n";
+    }
+    const uint64_t iconKey = dq8::gfx::gsTexturePackRegionKey(
+        atlasCellRgba(model, kIconX, kIconY).data(), kHdTexSide, kHdTexSide);
+    const uint64_t farKey = dq8::gfx::gsTexturePackRegionKey(
+        atlasCellRgba(model, kFarX, kFarY).data(), kHdTexSide, kHdTexSide);
+    const auto writeArt = [&folder](uint64_t key, uint32_t seed) {
+        return writeHdTexPng(dq8::gfx::gsTexturePackPngPath(folder, "g", key), kHdTexPngSide,
+                             kHdTexPngSide, [seed](uint32_t x, uint32_t y) { return hdTexArt(seed, x, y); });
+    };
+    if (!writeArt(iconKey, kIconSeed) || !writeArt(farKey, kFarSeed)) {
+        std::fprintf(stderr, "FAIL: button icons hd texture: the test PNGs could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+
+    // Xbox over the icon cell: the frame is the PS2 texels with the icon, as with the pack off.
+    applyIconStyle(harness, GsButtonIcons::Xbox);
+    const PresentationFrame plain = presentAtlasCell(harness, kIconX, kIconY, false);
+    const uint64_t drawsBeforeIcon = harness.gpu->stats().hdTextureDraws;
+    const PresentationFrame overIcon = presentAtlasCell(harness, kIconX, kIconY, true);
+    if (reportBackendError(harness, "button icons hd texture over icon"))
+        return false;
+    if (hdTexRgbDiffers(plain, overIcon) != 0u) {
+        std::fprintf(stderr, "FAIL: button icons hd texture: the replacement covered an Xbox icon\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureDraws != drawsBeforeIcon) {
+        std::fprintf(stderr, "FAIL: button icons hd texture: the icon cell was drawn from the replacement\n");
+        return false;
+    }
+
+    // Xbox over the far cell: no icon there, so the replacement shows.
+    const PresentationFrame far = presentAtlasCell(harness, kFarX, kFarY, true);
+    if (reportBackendError(harness, "button icons hd texture far cell"))
+        return false;
+    if (hdTexArtMismatches(far, kFarSeed, "button icons hd texture far cell") != 0u) {
+        std::fprintf(stderr, "FAIL: button icons hd texture: the far cell did not show its replacement\n");
+        return false;
+    }
+
+    // The PS2 art (Original): the icon cell has no icon, so its replacement shows.
+    applyIconStyle(harness, GsButtonIcons::Original);
+    const PresentationFrame original = presentAtlasCell(harness, kIconX, kIconY, true);
+    if (reportBackendError(harness, "button icons hd texture original"))
+        return false;
+    if (hdTexArtMismatches(original, kIconSeed, "button icons hd texture original") != 0u) {
+        std::fprintf(stderr, "FAIL: button icons hd texture: the Original icon cell did not show its replacement\n");
+        return false;
+    }
+    return true;
+}
+
+// HD button icons (sdlgpu_hdicons.h): a sprite over an icon slot, with the HD interface art on,
+// is drawn from the slot's HD icon. The slot is the circle, the first face cell of either style.
+constexpr uint32_t kIconSlotX = 0u;
+constexpr uint32_t kIconSlotY = 20u;
+constexpr uint32_t kIconSlotSize = 22u;
+
+// One slot of the button atlas, drawn 1:1 from its own texels, with the HD interface art on or
+// off. The slot is w x h native texels at (x0, y0), and the frame is at the resolution scale.
+PresentationFrame presentIconSlot(Harness &harness, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h,
+                                  bool hdOn) {
+    dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+    options.hdTextures = hdOn;
+    harness.gpu->setDisplayOptions(options);
+    GSPrimitiveBatch batch = spriteBatch(atlasState(), 0.0f, 0.0f, static_cast<float>(w),
+                                         static_cast<float>(h), rgba(0x80u, 0x80u, 0x80u, 0x80u));
+    batch.vertices[0].u = static_cast<uint16_t>(x0 * 16u);
+    batch.vertices[0].v = static_cast<uint16_t>(y0 * 16u);
+    batch.vertices[1].u = static_cast<uint16_t>((x0 + w) * 16u);
+    batch.vertices[1].v = static_cast<uint16_t>((y0 + h) * 16u);
+    harness.gpu->Submit(batch);
+    return presentFrame(harness);
+}
+
+// Host pixels (RGB) of the slot's frame that differ from the HD icon at its scale. The slot's
+// host pixel (x, y) is the icon's HD texel (x + S, y + S): the image starts one native texel
+// before the slot, so the border is S host pixels wide.
+uint32_t hdIconMismatches(const PresentationFrame &frame, const dq8::gfx::GsButtonIconHd &icon,
+                          const char *label) {
+    const uint32_t s = icon.scale;
+    uint32_t mismatches = 0u;
+    for (uint32_t y = 0u; y < icon.height * s; ++y)
+        for (uint32_t x = 0u; x < icon.width * s; ++x) {
+            const size_t texel = (static_cast<size_t>(y + s) * icon.imageWidth + (x + s)) * 4u;
+            const uint32_t want =
+                rgba(icon.rgba[texel], icon.rgba[texel + 1u], icon.rgba[texel + 2u], 0u) & 0x00ffffffu;
+            const uint32_t got = hostPixel(frame, x, y) & 0x00ffffffu;
+            if (got != want) {
+                if (mismatches == 0u)
+                    std::fprintf(stderr, "FAIL: %s: first mismatch at (%u,%u) got %06x want %06x\n",
+                                 label, x, y, got, want);
+                ++mismatches;
+            }
+        }
+    return mismatches;
+}
+
+// Host pixels (RGB) of the slot's frame at `scale` that differ from the PS2 cell of `style`,
+// nearest: host (x, y) shows atlas texel (x0 + x / scale, y0 + y / scale), with the icon texel
+// where the style draws one over it.
+uint32_t ps2SlotMismatches(const PresentationFrame &frame, const AtlasModel &model, GsButtonIcons style,
+                           uint32_t scale, const char *label) {
+    const std::vector<GsButtonIcon> icons = dq8::gfx::gsButtonIcons(style);
+    uint32_t mismatches = 0u;
+    for (uint32_t y = 0u; y < kIconSlotSize * scale; ++y)
+        for (uint32_t x = 0u; x < kIconSlotSize * scale; ++x) {
+            const uint32_t got = hostPixel(frame, x, y) & 0x00ffffffu;
+            const uint32_t want = expectedAtlasRgb(model, icons, kIconSlotX + x / scale,
+                                                   kIconSlotY + y / scale) & 0x00ffffffu;
+            if (got != want) {
+                if (mismatches == 0u)
+                    std::fprintf(stderr, "FAIL: %s: first mismatch at (%u,%u) at %ux got %06x want %06x\n",
+                                 label, x, y, scale, got, want);
+                ++mismatches;
+            }
+        }
+    return mismatches;
+}
+
+// Seeds the button atlas with the PS2 art (Original) and the test hook on, as the icon cases do.
+void seedIconCaseAtlas(Harness &harness, AtlasModel &model) {
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    harness.gpu->setButtonIconsAnyAtlasForTests(true);
+    seedAtlasPalette(harness);
+    seedAtlasTexels(harness, model, 0u);
+}
+
+// The circle of `style` at 2x and at 4x, with the HD interface art on: the frame is the HD icon's
+// texels, drawn twice per scale from the set made once. With it off, the same slot is the PS2 cell.
+bool buttonIconsHdStyleCase(Harness &harness, GsButtonIcons style, const char *label) {
+    HdTexRestore restore(harness);
+    AtlasModel model(kAtlasSize * kAtlasSize);
+    seedIconCaseAtlas(harness, model);
+    IconCaseGuard guard{harness};
+    applyIconStyle(harness, style);
+    for (const uint32_t scale : {2u, kSmoothScale}) {
+        harness.gpu->setResolutionScale(scale);
+        const uint64_t drawsBefore = harness.gpu->stats().hdIconDraws;
+        const PresentationFrame plain =
+            presentIconSlot(harness, kIconSlotX, kIconSlotY, kIconSlotSize, kIconSlotSize, false);
+        const PresentationFrame on =
+            presentIconSlot(harness, kIconSlotX, kIconSlotY, kIconSlotSize, kIconSlotSize, true);
+        const PresentationFrame again =
+            presentIconSlot(harness, kIconSlotX, kIconSlotY, kIconSlotSize, kIconSlotSize, true);
+        if (reportBackendError(harness, label))
+            return false;
+        const uint64_t draws = harness.gpu->stats().hdIconDraws - drawsBefore;
+        if (draws != 2u) {
+            std::fprintf(stderr, "FAIL: %s: %llu HD icon draws at %ux, want 2 (the option on, twice)\n", label,
+                         static_cast<unsigned long long>(draws), scale);
+            return false;
+        }
+        const std::vector<dq8::gfx::GsButtonIconHd> icons = dq8::gfx::gsButtonIconsHd(style, scale);
+        if (icons.empty()) {
+            std::fprintf(stderr, "FAIL: %s: no HD icons at %ux\n", label, scale);
+            return false;
+        }
+        if (hdIconMismatches(on, icons[0], label) != 0u || hdIconMismatches(again, icons[0], label) != 0u) {
+            std::fprintf(stderr, "FAIL: %s: the frame is not the HD icon at %ux\n", label, scale);
+            return false;
+        }
+        if (countDiffering(on, plain) == 0u) {
+            std::fprintf(stderr, "FAIL: %s: the HD icon did not change the PS2 cell at %ux\n", label, scale);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool buttonIconsHdXboxCase(Harness &harness) {
+    return buttonIconsHdStyleCase(harness, GsButtonIcons::Xbox, "button icons hd xbox");
+}
+
+bool buttonIconsHdNintendoCase(Harness &harness) {
+    return buttonIconsHdStyleCase(harness, GsButtonIcons::Nintendo, "button icons hd nintendo");
+}
+
+// The option off draws the PS2 cell at any scale, and the option on at 1x draws it too: a
+// replacement needs 2x or more. No HD icon is drawn in either.
+bool buttonIconsHdOffCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    AtlasModel model(kAtlasSize * kAtlasSize);
+    seedIconCaseAtlas(harness, model);
+    IconCaseGuard guard{harness};
+    applyIconStyle(harness, GsButtonIcons::Xbox);
+    for (const uint32_t scale : {1u, kSmoothScale}) {
+        harness.gpu->setResolutionScale(scale);
+        const PresentationFrame off =
+            presentIconSlot(harness, kIconSlotX, kIconSlotY, kIconSlotSize, kIconSlotSize, false);
+        if (reportBackendError(harness, "button icons hd off"))
+            return false;
+        if (ps2SlotMismatches(off, model, GsButtonIcons::Xbox, scale, "button icons hd off") != 0u)
+            return false;
+    }
+    harness.gpu->setResolutionScale(1u);
+    const PresentationFrame oneX =
+        presentIconSlot(harness, kIconSlotX, kIconSlotY, kIconSlotSize, kIconSlotSize, true);
+    if (reportBackendError(harness, "button icons hd 1x"))
+        return false;
+    if (ps2SlotMismatches(oneX, model, GsButtonIcons::Xbox, 1u, "button icons hd 1x") != 0u)
+        return false;
+    if (harness.gpu->stats().hdIconDraws != 0u) {
+        std::fprintf(stderr, "FAIL: button icons hd off: %llu HD icon draws, want 0\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdIconDraws));
+        return false;
+    }
+    return true;
+}
+
+// Xbox with the HD icon drawn, then the PS2 art again: the cell is the PS2 art and no HD icon
+// is drawn after the change.
+bool buttonIconsHdRevertCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    AtlasModel model(kAtlasSize * kAtlasSize);
+    seedIconCaseAtlas(harness, model);
+    IconCaseGuard guard{harness};
+    harness.gpu->setResolutionScale(kSmoothScale);
+    applyIconStyle(harness, GsButtonIcons::Xbox);
+    (void)presentIconSlot(harness, kIconSlotX, kIconSlotY, kIconSlotSize, kIconSlotSize, true);
+    if (reportBackendError(harness, "button icons hd revert xbox"))
+        return false;
+    const uint64_t drawsAsXbox = harness.gpu->stats().hdIconDraws;
+    if (drawsAsXbox != 1u) {
+        std::fprintf(stderr, "FAIL: button icons hd revert: %llu HD icon draws as Xbox, want 1\n",
+                     static_cast<unsigned long long>(drawsAsXbox));
+        return false;
+    }
+    applyIconStyle(harness, GsButtonIcons::Original);
+    const PresentationFrame original =
+        presentIconSlot(harness, kIconSlotX, kIconSlotY, kIconSlotSize, kIconSlotSize, true);
+    if (reportBackendError(harness, "button icons hd revert original"))
+        return false;
+    if (harness.gpu->stats().hdIconDraws != drawsAsXbox) {
+        std::fprintf(stderr, "FAIL: button icons hd revert: an HD icon was drawn after the PS2 art was asked for\n");
+        return false;
+    }
+    return ps2SlotMismatches(original, model, GsButtonIcons::Original, kSmoothScale,
+                             "button icons hd revert") == 0u;
+}
+
+// The HD icons of two slots of the atlas at 4x: the square, a face cell, and L1, a 32 x 20
+// shoulder slot whose 22 x 20 bar is centred. Each style is asked for at a presentation, as in
+// the game, and then each slot is drawn once with the HD interface art on: one HD icon draw, and
+// the frame is that slot's HD icon. The atlas is seeded once, before both styles.
+bool buttonIconsHdSlotsCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    AtlasModel model(kAtlasSize * kAtlasSize);
+    seedIconCaseAtlas(harness, model);
+    IconCaseGuard guard{harness};
+    harness.gpu->setResolutionScale(kSmoothScale);
+    struct HdSlot {
+        uint32_t index;
+        uint32_t x;
+        uint32_t y;
+        uint32_t width;
+        uint32_t height;
+        const char *name;
+    };
+    const HdSlot slots[] = {
+        {2u, 44u, 20u, 22u, 22u, "square"},
+        {5u, 32u, 0u, 32u, 20u, "L1"},
+    };
+    for (const GsButtonIcons style : {GsButtonIcons::Xbox, GsButtonIcons::Nintendo}) {
+        applyIconStyle(harness, style);
+        const std::vector<dq8::gfx::GsButtonIconHd> icons =
+            dq8::gfx::gsButtonIconsHd(style, kSmoothScale);
+        if (icons.size() != 8u) {
+            std::fprintf(stderr, "FAIL: button icons hd slots %s: %zu HD icons, want 8\n",
+                         dq8::gfx::gsButtonIconsName(style), icons.size());
+            return false;
+        }
+        for (const HdSlot &slot : slots) {
+            const dq8::gfx::GsButtonIconHd &icon = icons[slot.index];
+            const std::string label = std::string("button icons hd slots ") +
+                                      dq8::gfx::gsButtonIconsName(style) + " " + slot.name;
+            if (icon.x != slot.x || icon.y != slot.y || icon.width != slot.width ||
+                icon.height != slot.height) {
+                std::fprintf(stderr, "FAIL: %s: the HD icon is at %u,%u %ux%u, want %u,%u %ux%u\n",
+                             label.c_str(), icon.x, icon.y, icon.width, icon.height, slot.x, slot.y,
+                             slot.width, slot.height);
+                return false;
+            }
+            const uint64_t drawsBefore = harness.gpu->stats().hdIconDraws;
+            const PresentationFrame frame =
+                presentIconSlot(harness, slot.x, slot.y, slot.width, slot.height, true);
+            if (reportBackendError(harness, label.c_str()))
+                return false;
+            const uint64_t draws = harness.gpu->stats().hdIconDraws - drawsBefore;
+            if (draws != 1u) {
+                std::fprintf(stderr, "FAIL: %s: %llu HD icon draws, want 1\n", label.c_str(),
+                             static_cast<unsigned long long>(draws));
+                return false;
+            }
+            if (hdIconMismatches(frame, icon, label.c_str()) != 0u) {
+                std::fprintf(stderr, "FAIL: %s: the frame is not the HD icon\n", label.c_str());
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// The replacement of one 16 x 16 texture: a 4x PNG's bytes, the decode and cache unit of
+// the budget cases below.
+constexpr uint64_t kHdTexOneTextureBytes = uint64_t{kHdTexPngSide} * kHdTexPngSide * 4u;
+
+// Off the loader thread, a region is decoded after the draw that asks for it. While the
+// loader is paused the frame shows the PS2 texels; once it is idle, the next draw uploads
+// the art.
+bool hdTexAsyncCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("async");
+    if (!writeHdTexArt(folder, 1u)) {
+        std::fprintf(stderr, "FAIL: hd texture async: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPackMode(harness, folder, true, false);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.gpu->setHdTextureLoaderPausedForTests(true);
+    harness.begin();
+    const std::vector<uint32_t> plain = hdTexContent(1u);
+    const PresentationFrame reference = presentHdTexOriginal(harness, plain, false);
+    writeHdTexels(harness, plain);
+    submitHdTexSprite(harness, false);
+    const PresentationFrame paused = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture async paused"))
+        return false;
+    if (hdTexRgbDiffers(reference, paused) != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture async: the frame drawn while the loader is paused is not the PS2 texels\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureUploads != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture async: a region was uploaded before its decode\n");
+        return false;
+    }
+
+    harness.gpu->setHdTextureLoaderPausedForTests(false);
+    harness.gpu->waitHdTextureLoaderForTests();
+    submitHdTexSprite(harness, false);
+    const PresentationFrame decoded = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture async"))
+        return false;
+    if (hdTexArtMismatches(decoded, 1u, "hd texture async") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture async: the decoded region was not drawn from its replacement\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureUploads != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture async: %llu uploads (want 1)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+    return true;
+}
+
+// Each window between two presents may start uploads worth one texture. The loader is paused
+// for the first window, so both decodes wait and nothing goes up. Once it runs, the first draw
+// uploads the first texture and the second waits for the next window.
+bool hdTexUploadBudgetCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("upload-budget");
+    if (!writeHdTexArt(folder, 1u) || !writeHdTexArt(folder, 2u)) {
+        std::fprintf(stderr, "FAIL: hd texture upload budget: the test PNGs could not be written\n");
+        return false;
+    }
+    useHdTexPackMode(harness, folder, true, false);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.gpu->setHdTextureLimitsForTests(dq8::gfx::kHdTexturePackDecodeBytes, kHdTexOneTextureBytes,
+                                            dq8::gfx::kHdTexturePackCacheBytes);
+    harness.gpu->setHdTextureLoaderPausedForTests(true);
+    harness.begin();
+    writeHdTexelsAt(harness, kHdTexBlock, hdTexContent(1u));
+    writeHdTexelsAt(harness, kHdTexOtherBlock, hdTexContent(2u));
+
+    // Window 1: both are asked for and wait for the loader.
+    submitHdTexSpriteAt(harness, kHdTexBlock, false, 0.0f, 0.0f);
+    submitHdTexSpriteAt(harness, kHdTexOtherBlock, false, static_cast<float>(kHdTexSide), 0.0f);
+    presentFrame(harness);
+    if (reportBackendError(harness, "hd texture upload budget first window"))
+        return false;
+    if (harness.gpu->stats().hdTextureUploads != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture upload budget: %llu uploads while the loader was paused (want 0)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+    harness.gpu->setHdTextureLoaderPausedForTests(false);
+    harness.gpu->waitHdTextureLoaderForTests();
+
+    // Window 2: the first draw uploads the first texture; the budget is spent, so the second
+    // draw still shows the PS2 texels.
+    submitHdTexSpriteAt(harness, kHdTexBlock, false, 0.0f, 0.0f);
+    submitHdTexSpriteAt(harness, kHdTexOtherBlock, false, static_cast<float>(kHdTexSide), 0.0f);
+    const PresentationFrame second = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture upload budget second window"))
+        return false;
+    if (harness.gpu->stats().hdTextureUploads != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture upload budget: %llu uploads in the second window (want 1)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+    if (hdTexArtMismatchesAt(second, 1u, 0u, "hd texture upload budget first") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture upload budget: the first texture was not drawn from its replacement\n");
+        return false;
+    }
+
+    // Window 3: the second texture goes up on its draw.
+    submitHdTexSpriteAt(harness, kHdTexOtherBlock, false, static_cast<float>(kHdTexSide), 0.0f);
+    const PresentationFrame third = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture upload budget third window"))
+        return false;
+    if (harness.gpu->stats().hdTextureUploads != 2u) {
+        std::fprintf(stderr, "FAIL: hd texture upload budget: %llu uploads in all (want 2)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+    if (hdTexArtMismatchesAt(third, 2u, kHdTexHostSide, "hd texture upload budget second") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture upload budget: the second texture was not drawn from its replacement\n");
+        return false;
+    }
+    return true;
+}
+
+// The cache holds one replacement. The second texture drawn in a frame evicts the first, whose
+// sprite that frame has already queued: the eviction flushes it before the texture is freed,
+// so the first sprite still shows its own art.
+bool hdTexEvictFlushCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("evict-flush");
+    if (!writeHdTexArt(folder, 1u) || !writeHdTexArt(folder, 2u)) {
+        std::fprintf(stderr, "FAIL: hd texture evict flush: the test PNGs could not be written\n");
+        return false;
+    }
+    useHdTexPackMode(harness, folder, true, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.gpu->setHdTextureLimitsForTests(dq8::gfx::kHdTexturePackDecodeBytes,
+                                            dq8::gfx::kHdTexturePackUploadBytesPerFrame,
+                                            kHdTexOneTextureBytes);
+    harness.begin();
+    writeHdTexelsAt(harness, kHdTexBlock, hdTexContent(1u));
+    writeHdTexelsAt(harness, kHdTexOtherBlock, hdTexContent(2u));
+    // The second sprite sits 16 PS2 pixels to the right: host column 64.
+    submitHdTexSpriteAt(harness, kHdTexBlock, false, 0.0f, 0.0f);
+    submitHdTexSpriteAt(harness, kHdTexOtherBlock, false, static_cast<float>(kHdTexSide), 0.0f);
+    const PresentationFrame frame = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture evict flush"))
+        return false;
+    if (hdTexArtMismatchesAt(frame, 1u, 0u, "hd texture evict flush first") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture evict flush: the first sprite lost its texture when it was evicted\n");
+        return false;
+    }
+    if (hdTexArtMismatchesAt(frame, 2u, kHdTexHostSide, "hd texture evict flush second") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture evict flush: the second sprite was not drawn from its replacement\n");
+        return false;
+    }
+    const dq8::gfx::SdlGpuStats stats = harness.gpu->stats();
+    if (stats.hdTextureEvictions != 1u || stats.hdTextureUploads != 2u) {
+        std::fprintf(stderr, "FAIL: hd texture evict flush: %llu evictions, %llu uploads (want 1, 2)\n",
+                     static_cast<unsigned long long>(stats.hdTextureEvictions),
+                     static_cast<unsigned long long>(stats.hdTextureUploads));
+        return false;
+    }
+    return true;
+}
+
+// The decode budget holds one 4x decode at a time, and a decode's reservation is released when
+// its texture goes up. The loader is paused for the first window, so the first decode holds the
+// budget and the second is refused. The second window uploads the first, which frees the budget,
+// and only then is the second asked for. The third window uploads the second.
+bool hdTexDecodeBudgetCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("decode-budget");
+    if (!writeHdTexArt(folder, 1u) || !writeHdTexArt(folder, 2u)) {
+        std::fprintf(stderr, "FAIL: hd texture decode budget: the test PNGs could not be written\n");
+        return false;
+    }
+    useHdTexPackMode(harness, folder, true, false);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.gpu->setHdTextureLimitsForTests(kHdTexOneTextureBytes, dq8::gfx::kHdTexturePackUploadBytesPerFrame,
+                                            dq8::gfx::kHdTexturePackCacheBytes);
+    harness.gpu->setHdTextureLoaderPausedForTests(true);
+    harness.begin();
+    writeHdTexelsAt(harness, kHdTexBlock, hdTexContent(1u));
+    writeHdTexelsAt(harness, kHdTexOtherBlock, hdTexContent(2u));
+
+    // Window 1: the first is asked for; the second has no decode room, so it is not.
+    submitHdTexSpriteAt(harness, kHdTexBlock, false, 0.0f, 0.0f);
+    submitHdTexSpriteAt(harness, kHdTexOtherBlock, false, static_cast<float>(kHdTexSide), 0.0f);
+    presentFrame(harness);
+    if (reportBackendError(harness, "hd texture decode budget first window"))
+        return false;
+    if (harness.gpu->stats().hdTextureUploads != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture decode budget: %llu uploads while the loader was paused (want 0)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+    harness.gpu->setHdTextureLoaderPausedForTests(false);
+    harness.gpu->waitHdTextureLoaderForTests();
+
+    // Window 2: the first goes up and releases its reservation, so the second is asked for.
+    submitHdTexSpriteAt(harness, kHdTexBlock, false, 0.0f, 0.0f);
+    submitHdTexSpriteAt(harness, kHdTexOtherBlock, false, static_cast<float>(kHdTexSide), 0.0f);
+    const PresentationFrame second = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture decode budget second window"))
+        return false;
+    if (harness.gpu->stats().hdTextureUploads != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture decode budget: %llu uploads in the second window (want 1)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+    if (hdTexArtMismatchesAt(second, 1u, 0u, "hd texture decode budget first") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture decode budget: the first texture was not drawn from its replacement\n");
+        return false;
+    }
+    harness.gpu->waitHdTextureLoaderForTests();
+
+    // Window 3: the second goes up.
+    submitHdTexSpriteAt(harness, kHdTexOtherBlock, false, static_cast<float>(kHdTexSide), 0.0f);
+    const PresentationFrame third = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture decode budget third window"))
+        return false;
+    if (harness.gpu->stats().hdTextureUploads != 2u ||
+        hdTexArtMismatchesAt(third, 2u, kHdTexHostSide, "hd texture decode budget second") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture decode budget: the second texture did not follow its first decode\n");
+        return false;
+    }
+    return true;
+}
+
+// The folder changes while a decode is queued behind a paused loader: the pack, with its
+// queued decode, is dropped. The frame after the change shows the PS2 texels, and the art is
+// asked for again by the new pack, which decodes it afresh.
+bool hdTexDropPendingCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("drop-pending");
+    const std::filesystem::path empty = makeHdTexFolder("drop-empty");
+    if (!writeHdTexArt(folder, 1u)) {
+        std::fprintf(stderr, "FAIL: hd texture drop pending: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPackMode(harness, folder, true, false);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.gpu->setHdTextureLoaderPausedForTests(true);
+    harness.begin();
+    const std::vector<uint32_t> plain = hdTexContent(1u);
+    const PresentationFrame reference = presentHdTexOriginal(harness, plain, false);
+    writeHdTexels(harness, plain);
+    submitHdTexSprite(harness, false);
+    presentFrame(harness);
+
+    useHdTexPackMode(harness, empty, true, false);
+    submitHdTexSprite(harness, false);
+    const PresentationFrame dropped = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture drop pending"))
+        return false;
+    if (hdTexRgbDiffers(reference, dropped) != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture drop pending: the frame after the folder change is not the PS2 texels\n");
+        return false;
+    }
+
+    useHdTexPackMode(harness, folder, true, false);
+    harness.gpu->setHdTextureLoaderPausedForTests(false);
+    submitHdTexSprite(harness, false);
+    presentFrame(harness);
+    harness.gpu->waitHdTextureLoaderForTests();
+    submitHdTexSprite(harness, false);
+    const PresentationFrame frame = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture drop pending again"))
+        return false;
+    if (hdTexArtMismatches(frame, 1u, "hd texture drop pending") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture drop pending: the region was not drawn from its replacement after the change\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureUploads != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture drop pending: %llu uploads (want 1)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+    return true;
+}
+
+// A texture expanded from a render target has no tile hashes (Known is never returned for
+// it), so its region is keyed from the texels read back: hdTextureReads counts those reads,
+// and the replacement is drawn. The atlas is the render target case's: its cells come from
+// the palette and the indices, at 4x.
+bool hdTexNoTileHashCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("no-tile-hash");
+    AtlasModel model(kAtlasSize * kAtlasSize);
+    for (uint32_t y = 0u; y < kAtlasSize; ++y)
+        for (uint32_t x = 0u; x < kAtlasSize; ++x)
+            model[y * kAtlasSize + x] = atlasIndexAt(x, y, 0u);
+    const uint64_t key =
+        dq8::gfx::gsTexturePackRegionKey(atlasCellRgba(model, 128u, 128u).data(), kHdTexSide, kHdTexSide);
+    {
+        std::ofstream regions(folder / "regioes.txt", std::ios::binary);
+        regions << "version 1\n" << "g 256 256 128 128 16 16 16 16 nearest\n";
+    }
+    if (!writeHdTexPng(dq8::gfx::gsTexturePackPngPath(folder, "g", key), kHdTexPngSide, kHdTexPngSide,
+                       [](uint32_t x, uint32_t y) { return hdTexArt(5u, x, y); })) {
+        std::fprintf(stderr, "FAIL: hd texture no tile hash: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    seedAtlasPalette(harness);
+    transferAtlasThroughTarget(harness, kAtlasPage, model);
+
+    const PresentationFrame frame = presentAtlasCell(harness, 128u, 128u, true);
+    if (reportBackendError(harness, "hd texture no tile hash"))
+        return false;
+    const dq8::gfx::SdlGpuStats stats = harness.gpu->stats();
+    if (hdTexArtMismatches(frame, 5u, "hd texture no tile hash") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture no tile hash: the render target texture was not drawn from its replacement\n");
+        return false;
+    }
+    if (stats.texturesFromRenderTargets == 0u || stats.hdTextureReads == 0u || stats.hdTextureDraws == 0u) {
+        std::fprintf(stderr, "FAIL: hd texture no tile hash: %llu target textures, %llu reads, %llu draws (want >0 each)\n",
+                     static_cast<unsigned long long>(stats.texturesFromRenderTargets),
+                     static_cast<unsigned long long>(stats.hdTextureReads),
+                     static_cast<unsigned long long>(stats.hdTextureDraws));
+        return false;
+    }
+    return true;
+}
+
+// Several regions of a texture without tile hashes, drawn in one frame: every one of them
+// takes its replacement, on each frame the texture is uploaded again.
+bool hdTexManyTargetRegionsCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("many-target-regions");
+    AtlasModel model(kAtlasSize * kAtlasSize);
+    for (uint32_t y = 0u; y < kAtlasSize; ++y)
+        for (uint32_t x = 0u; x < kAtlasSize; ++x)
+            model[y * kAtlasSize + x] = atlasIndexAt(x, y, 0u);
+    constexpr uint32_t kCells = 3u;
+    {
+        std::ofstream regions(folder / "regioes.txt", std::ios::binary);
+        regions << "version 1\n" << "g 256 256 128 128 48 16 16 16 nearest\n";
+    }
+    for (uint32_t i = 0u; i < kCells; ++i) {
+        const uint64_t key = dq8::gfx::gsTexturePackRegionKey(
+            atlasCellRgba(model, 128u + i * kHdTexSide, 128u).data(), kHdTexSide, kHdTexSide);
+        if (!writeHdTexPng(dq8::gfx::gsTexturePackPngPath(folder, "g", key), kHdTexPngSide, kHdTexPngSide,
+                           [i](uint32_t x, uint32_t y) { return hdTexArt(5u + i, x, y); }))
+            return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    seedAtlasPalette(harness);
+    for (uint32_t round = 0u; round < 2u; ++round) {
+        transferAtlasThroughTarget(harness, kAtlasPage, model);
+        for (uint32_t i = 0u; i < kCells; ++i) {
+            const float left = static_cast<float>(i * kHdTexSide);
+            GSPrimitiveBatch batch = spriteBatch(atlasState(), left, 0.0f, left + static_cast<float>(kHdTexSide),
+                                                 static_cast<float>(kHdTexSide), rgba(0x80u, 0x80u, 0x80u, 0x80u));
+            batch.vertices[0].u = static_cast<uint16_t>((128u + i * kHdTexSide) * 16u);
+            batch.vertices[0].v = static_cast<uint16_t>(128u * 16u);
+            batch.vertices[1].u = static_cast<uint16_t>((128u + (i + 1u) * kHdTexSide) * 16u);
+            batch.vertices[1].v = static_cast<uint16_t>((128u + kHdTexSide) * 16u);
+            harness.gpu->Submit(batch);
+        }
+        const PresentationFrame frame = presentFrame(harness);
+        if (reportBackendError(harness, "hd texture many target regions"))
+            return false;
+        for (uint32_t i = 0u; i < kCells; ++i)
+            if (hdTexArtMismatchesAt(frame, 5u + i, i * kHdTexHostSide, "hd texture many target regions") != 0u) {
+                std::fprintf(stderr, "FAIL: hd texture many target regions: frame %u, cell %u kept the PS2 texels\n",
+                             round, i);
+                return false;
+            }
+    }
+    std::printf("hd texture many target regions: ok\n");
+    return true;
+}
+
+// A 64 x 32 texture (one CT32 page) whose 16 x 16 region sits at (16, 16). The region holds
+// the test content; the rest of the page holds other texels.
+constexpr uint32_t kHdTexWideWidth = 64u;
+constexpr uint32_t kHdTexWideHeight = 32u;
+constexpr uint32_t kHdTexRegionX = 16u;
+constexpr uint32_t kHdTexRegionY = 16u;
+
+void writeHdTexWide(Harness &harness, uint32_t block, uint32_t seed) {
+    const std::vector<uint32_t> content = hdTexContent(seed);
+    for (uint32_t y = 0u; y < kHdTexWideHeight; ++y)
+        for (uint32_t x = 0u; x < kHdTexWideWidth; ++x) {
+            const bool inRegion = x >= kHdTexRegionX && x < kHdTexRegionX + kHdTexSide &&
+                                  y >= kHdTexRegionY && y < kHdTexRegionY + kHdTexSide;
+            const uint32_t texel = inRegion
+                ? content[(y - kHdTexRegionY) * kHdTexSide + (x - kHdTexRegionX)]
+                : rgba(static_cast<uint8_t>(250u - x * 3u), static_cast<uint8_t>(y * 7u), 0x40u, 0x80u);
+            harness.gpu->WriteVram(GS_PSM_CT32, block, 1u, x, y, texel);
+        }
+}
+
+uint32_t log2Texels(uint32_t texels) {
+    uint32_t bits = 0u;
+    while ((1u << bits) < texels)
+        ++bits;
+    return bits;
+}
+
+// One sprite over the texels [u0, u1) x [v0, v1) of a texW x texH CT32 texture at `block`,
+// drawn from PS2 pixel (x0, y0) to (x1, y1). Texel ends given in reverse draw it mirrored.
+void submitHdTexRect(Harness &harness, uint32_t block, uint32_t texW, uint32_t texH, uint32_t u0,
+                     uint32_t v0, uint32_t u1, uint32_t v1, float x0, float y0, float x1, float y1,
+                     bool linear, uint32_t tbw = 1u) {
+    GSDrawState state = baseState();
+    state.prim.tme = true;
+    state.prim.fst = true;
+    state.linearFilter = linear;
+    state.context.tex0.tbp0 = block;
+    state.context.tex0.tbw = tbw;  // 1: both widths fit one 64-texel row
+    state.context.tex0.psm = GS_PSM_CT32;
+    state.context.tex0.tw = log2Texels(texW);
+    state.context.tex0.th = log2Texels(texH);
+    state.context.tex0.tfx = 1u;
+    state.context.tex0.tcc = 1u;
+    state.textureWidth = texW;
+    state.textureHeight = texH;
+    const uint32_t neutral = rgba(0x80u, 0x80u, 0x80u, 0x80u);
+    GSPrimitiveBatch batch = spriteBatch(state, x0, y0, x1, y1, neutral);
+    batch.vertices[0].u = static_cast<uint16_t>(u0 * 16u);
+    batch.vertices[0].v = static_cast<uint16_t>(v0 * 16u);
+    batch.vertices[1].u = static_cast<uint16_t>(u1 * 16u);
+    batch.vertices[1].v = static_cast<uint16_t>(v1 * 16u);
+    harness.gpu->Submit(batch);
+}
+
+// Host pixels (RGB) of the top-left width x height that differ from the replacement of `seed`
+// when the drawn texels start at region texel (ox, oy): host (x, y) lies on region texel
+// (ox + x / S, oy + y / S), whose PNG pixel is (x + (ox + 1) * S, y + (oy + 1) * S).
+uint32_t hdTexRectArtMismatches(const PresentationFrame &frame, uint32_t seed, uint32_t width,
+                                uint32_t height, uint32_t ox, uint32_t oy, const char *label) {
+    uint32_t mismatches = 0u;
+    for (uint32_t y = 0u; y < height; ++y)
+        for (uint32_t x = 0u; x < width; ++x) {
+            const uint32_t got = hostPixel(frame, x, y) & 0x00ffffffu;
+            const uint32_t want = hdTexArt(seed, x + (ox + 1u) * kHdTexScale, y + (oy + 1u) * kHdTexScale) &
+                                  0x00ffffffu;
+            if (got != want) {
+                if (mismatches == 0u)
+                    std::fprintf(stderr, "FAIL: %s: first mismatch at (%u,%u) got %06x want %06x\n",
+                                 label, x, y, got, want);
+                ++mismatches;
+            }
+        }
+    return mismatches;
+}
+
+// The region sits at (16, 16) of a 64 x 32 texture, and a sprite draws all of it, the texels
+// (16, 16) to (32, 32), at 4x. The replacement must be drawn at that offset: a pack that reads
+// the region at the texture's origin shows the PS2 texels instead. A part of the region is not
+// replaced: see hdTexPartialSpriteCase.
+bool hdTexOffsetRegionCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("offset-region");
+    {
+        std::ofstream regions(folder / "regioes.txt", std::ios::binary);
+        regions << "version 1\n" << "g 64 32 16 16 16 16 16 16 nearest\n";
+    }
+    if (!writeHdTexArt(folder, 1u)) {
+        std::fprintf(stderr, "FAIL: hd texture offset region: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    writeHdTexWide(harness, kHdTexBlock, 1u);
+    submitHdTexRect(harness, kHdTexBlock, kHdTexWideWidth, kHdTexWideHeight, kHdTexRegionX, kHdTexRegionY,
+                    kHdTexRegionX + kHdTexSide, kHdTexRegionY + kHdTexSide, 0.0f, 0.0f,
+                    static_cast<float>(kHdTexSide), static_cast<float>(kHdTexSide), false);
+    const PresentationFrame frame = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture offset region"))
+        return false;
+    if (hdTexRectArtMismatches(frame, 1u, kHdTexHostSide, kHdTexHostSide, 0u, 0u,
+                               "hd texture offset region") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture offset region: the region was not drawn from the replacement at its offset\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureDraws == 0u) {
+        std::fprintf(stderr, "FAIL: hd texture offset region: no sprite was drawn from the replacement\n");
+        return false;
+    }
+    return true;
+}
+
+// A sprite that reads part of a declared region keeps the PS2 texels. Two such sprites are
+// drawn: the 8 x 8 texels at the region's offset, (24, 24) to (32, 32), and the left half of
+// the region, (16, 16) to (24, 32). Neither is keyed, read or captured: the frame equals the
+// one with the pack off, no VRAM read or upload happens, and a capture writes nothing. The
+// whole region, drawn after them, shows its replacement.
+bool hdTexPartialSpriteCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("partial-sprite");
+    {
+        std::ofstream regions(folder / "regioes.txt", std::ios::binary);
+        regions << "version 1\n" << "g 64 32 16 16 16 16 16 16 nearest\n";
+    }
+    if (!writeHdTexArt(folder, 1u)) {
+        std::fprintf(stderr, "FAIL: hd texture partial sprite: the test PNG could not be written\n");
+        return false;
+    }
+    const auto drawParts = [&harness]() {
+        submitHdTexRect(harness, kHdTexBlock, kHdTexWideWidth, kHdTexWideHeight, 24u, 24u, 32u, 32u,
+                        0.0f, 0.0f, 8.0f, 8.0f, false);
+        submitHdTexRect(harness, kHdTexBlock, kHdTexWideWidth, kHdTexWideHeight, 16u, 16u, 24u, 32u,
+                        8.0f, 0.0f, 16.0f, 16.0f, false);
+    };
+
+    useHdTexPack(harness, folder, false);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    writeHdTexWide(harness, kHdTexBlock, 1u);
+    drawParts();
+    const PresentationFrame reference = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture partial sprite reference"))
+        return false;
+
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    writeHdTexWide(harness, kHdTexBlock, 1u);
+    drawParts();
+    const PresentationFrame partial = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture partial sprite"))
+        return false;
+    if (hdTexRgbDiffers(reference, partial) != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture partial sprite: a part read of a region did not keep the PS2 texels\n");
+        return false;
+    }
+    const dq8::gfx::SdlGpuStats partialStats = harness.gpu->stats();
+    if (partialStats.hdTextureDraws != 0u || partialStats.hdTextureReads != 0u ||
+        partialStats.hdTextureUploads != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture partial sprite: %llu draws, %llu reads, %llu uploads (want 0, 0, 0)\n",
+                     static_cast<unsigned long long>(partialStats.hdTextureDraws),
+                     static_cast<unsigned long long>(partialStats.hdTextureReads),
+                     static_cast<unsigned long long>(partialStats.hdTextureUploads));
+        return false;
+    }
+
+    submitHdTexRect(harness, kHdTexBlock, kHdTexWideWidth, kHdTexWideHeight, kHdTexRegionX, kHdTexRegionY,
+                    kHdTexRegionX + kHdTexSide, kHdTexRegionY + kHdTexSide, 0.0f, 0.0f,
+                    static_cast<float>(kHdTexSide), static_cast<float>(kHdTexSide), false);
+    const PresentationFrame whole = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture partial sprite whole"))
+        return false;
+    if (hdTexRectArtMismatches(whole, 1u, kHdTexHostSide, kHdTexHostSide, 0u, 0u,
+                               "hd texture partial sprite whole") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture partial sprite: the whole region after the part reads was not drawn from its replacement\n");
+        return false;
+    }
+
+    const std::filesystem::path captures = folder / "captures";
+    std::error_code ec;
+    std::filesystem::create_directories(captures, ec);
+    useHdTexPack(harness, folder, false);
+    harness.gpu->setHdTextureCaptureFolder(captures.string());
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    writeHdTexWide(harness, kHdTexBlock, 1u);
+    drawParts();
+    presentFrame(harness);
+    if (reportBackendError(harness, "hd texture partial sprite capture"))
+        return false;
+    if (fileCount(captures / "g") != 0u || harness.gpu->stats().hdTextureCaptures != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture partial sprite: a part read was captured (%u files, %llu captures)\n",
+                     fileCount(captures / "g"),
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureCaptures));
+        return false;
+    }
+    submitHdTexRect(harness, kHdTexBlock, kHdTexWideWidth, kHdTexWideHeight, kHdTexRegionX, kHdTexRegionY,
+                    kHdTexRegionX + kHdTexSide, kHdTexRegionY + kHdTexSide, 0.0f, 0.0f,
+                    static_cast<float>(kHdTexSide), static_cast<float>(kHdTexSide), false);
+    presentFrame(harness);
+    if (reportBackendError(harness, "hd texture partial sprite capture whole"))
+        return false;
+    if (fileCount(captures / "g") != 1u || harness.gpu->stats().hdTextureCaptures != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture partial sprite: the whole region was not captured once (%u files)\n",
+                     fileCount(captures / "g"));
+        return false;
+    }
+    return true;
+}
+
+// A fresh pack folder whose regioes.txt declares the 16 x 16 region of group g, with `filter`, and
+// with the parcial mark when `marked`.
+std::filesystem::path makePartFolder(const char *name, const char *filter, bool marked) {
+    const std::filesystem::path folder =
+        std::filesystem::temp_directory_path() / "dq8_hd_texpack_raster" / name;
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    std::filesystem::create_directories(folder / "g", ec);
+    std::ofstream regions(folder / "regioes.txt", std::ios::binary);
+    regions << "version 1\n" << "g 16 16 0 0 16 16 16 16 " << filter << (marked ? " parcial" : "") << "\n";
+    return folder;
+}
+
+// The replacement of content `seed` for the 16 x 16 region, written in `folder`, from pixelAt.
+bool writePartArt(const std::filesystem::path &folder, uint32_t seed,
+                  const std::function<uint32_t(uint32_t, uint32_t)> &pixelAt) {
+    return writeHdTexPng(dq8::gfx::gsTexturePackPngPath(folder, "g", hdTexKey(hdTexContent(seed))),
+                         kHdTexPngSide, kHdTexPngSide, pixelAt);
+}
+
+// The art of the stretched part-read case: the 6 x 8 texels it reads (PNG columns 4 to 27, rows 4 to
+// 35) are dark and varied. Outside them it is white, or, with `whiteOutside` false, the nearest
+// texel the read texels have, so the frame shows whether a tap past the texels read is clamped.
+uint32_t hdTexPartArt(uint32_t x, uint32_t y, bool whiteOutside) {
+    if (x >= 4u && x <= 27u && y >= 4u && y <= 35u)
+        return rgba(static_cast<uint8_t>(20u + (x * 5u) % 120u), static_cast<uint8_t>(20u + (y * 7u) % 120u),
+                    0x60u, 0xffu);
+    if (whiteOutside)
+        return rgba(0xffu, 0xffu, 0xffu, 0xffu);
+    return hdTexPartArt(std::min(std::max(x, 4u), 27u), std::min(std::max(y, 4u), 35u), true);
+}
+
+// A 16 x 16 T8 texture for the part-read cases: texel (x, y) holds index y * 16 + x, and its colour
+// is hdTexContent(seed)'s, the content writeHdTexArt keys. The texture cache reads palette index j
+// from the CLUT entry j with bits 3 and 4 swapped (CSM1, swizzleClutIndexCsm1), and
+// writePaletteTexture puts entry k at k. So the palette is written permuted the same way: entry k
+// holds the colour of index k with bits 3 and 4 swapped, and the two swaps cancel.
+void writeHdIndexedTexture(Harness &harness, uint32_t seed) {
+    const std::vector<uint32_t> content = hdTexContent(seed);
+    std::vector<uint32_t> palette(256u);
+    for (uint32_t k = 0u; k < 256u; ++k) {
+        const uint32_t swapped = (k & ~0x18u) | ((k & 0x08u) << 1u) | ((k & 0x10u) >> 1u);
+        palette[k] = content[swapped];
+    }
+    writePaletteTexture(harness, palette, kHdTexSide, kHdTexSide,
+                        [](uint32_t x, uint32_t y) { return y * kHdTexSide + x; });
+}
+
+// One sprite over the texels [u0, u1) x [v0, v1) of the 16 x 16 indexed texture, from PS2 pixel
+// (x0, y0) to (x1, y1). Texel ends given in reverse draw it mirrored.
+void submitIndexedRect(Harness &harness, uint32_t u0, uint32_t v0, uint32_t u1, uint32_t v1, float x0,
+                       float y0, float x1, float y1, bool linear) {
+    GSDrawState state = paletteState(kHdTexSide, kHdTexSide);
+    state.linearFilter = linear;
+    state.context.tex0.tw = log2Texels(kHdTexSide);
+    state.context.tex0.th = log2Texels(kHdTexSide);
+    GSPrimitiveBatch batch = spriteBatch(state, x0, y0, x1, y1, rgba(0x80u, 0x80u, 0x80u, 0x80u));
+    batch.vertices[0].u = static_cast<uint16_t>(u0 * 16u);
+    batch.vertices[0].v = static_cast<uint16_t>(v0 * 16u);
+    batch.vertices[1].u = static_cast<uint16_t>(u1 * 16u);
+    batch.vertices[1].v = static_cast<uint16_t>(v1 * 16u);
+    harness.gpu->Submit(batch);
+}
+
+// A sprite over the texels 0 to 8 x 0 to 8 of an indexed 16 x 16 region, marked parcial, reads part
+// of it. In an indexed texture the part is drawn from the replacement, texel for texel, and a capture
+// of it writes the whole region once. The same part is refused without the mark, and in a CT32
+// texture even with it: the frame then equals the PS2 frame, and no replacement is drawn.
+bool hdTexPartialIndexedCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makePartFolder("partial-indexed", "nearest", true);
+    if (!writePartArt(folder, 1u, [](uint32_t x, uint32_t y) { return hdTexArt(1u, x, y); })) {
+        std::fprintf(stderr, "FAIL: hd texture partial indexed: the test PNG could not be written\n");
+        return false;
+    }
+    const auto drawPart = [&harness]() {
+        harness.begin();
+        writeHdIndexedTexture(harness, 1u);
+        submitIndexedRect(harness, 0u, 0u, 8u, 8u, 0.0f, 0.0f, 8.0f, 8.0f, false);
+        return presentFrame(harness);
+    };
+
+    useHdTexPack(harness, folder, false);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    const PresentationFrame reference = drawPart();
+    if (reportBackendError(harness, "hd texture partial indexed reference"))
+        return false;
+
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    // The stats are reset by each harness.begin(), which drawPart calls, so the count read after
+    // the frame is this frame's.
+    const PresentationFrame partial = drawPart();
+    if (reportBackendError(harness, "hd texture partial indexed"))
+        return false;
+    if (hdTexRectArtMismatches(partial, 1u, 32u, 32u, 0u, 0u, "hd texture partial indexed") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture partial indexed: the part read was not drawn from the replacement\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureDraws == 0u) {
+        std::fprintf(stderr, "FAIL: hd texture partial indexed: no sprite was drawn from the replacement\n");
+        return false;
+    }
+
+    // A region without the mark keeps the PS2 texels for the same part read.
+    const std::filesystem::path plain = makePartFolder("partial-indexed-plain", "nearest", false);
+    if (!writePartArt(plain, 1u, [](uint32_t x, uint32_t y) { return hdTexArt(1u, x, y); })) {
+        std::fprintf(stderr, "FAIL: hd texture partial indexed: the plain test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, plain, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    const PresentationFrame unmarked = drawPart();
+    if (reportBackendError(harness, "hd texture partial indexed unmarked"))
+        return false;
+    if (hdTexRgbDiffers(reference, unmarked) != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture partial indexed: an unmarked part read was not the PS2 texels\n");
+        return false;
+    }
+
+    // A CT32 texture takes no part read, marked or not: the frame equals the PS2 frame.
+    const auto drawCt32 = [&harness]() {
+        harness.begin();
+        writeHdTexels(harness, hdTexContent(1u));
+        submitHdTexRect(harness, kHdTexBlock, kHdTexSide, kHdTexSide, 0u, 0u, 8u, 8u, 0.0f, 0.0f, 8.0f,
+                        8.0f, false);
+        return presentFrame(harness);
+    };
+    useHdTexPack(harness, folder, false);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    const PresentationFrame ct32Reference = drawCt32();
+    if (reportBackendError(harness, "hd texture partial ct32 reference"))
+        return false;
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    const PresentationFrame ct32 = drawCt32();
+    if (reportBackendError(harness, "hd texture partial ct32"))
+        return false;
+    if (hdTexRgbDiffers(ct32Reference, ct32) != 0u || harness.gpu->stats().hdTextureDraws != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture partial indexed: a part read of a CT32 texture was replaced\n");
+        return false;
+    }
+
+    // The part read captures the whole region, once, under its key.
+    const std::filesystem::path captures = folder / "captures";
+    std::error_code ec;
+    std::filesystem::create_directories(captures, ec);
+    useHdTexPack(harness, folder, false);
+    harness.gpu->setHdTextureCaptureFolder(captures.string());
+    harness.gpu->setResolutionScale(kHdTexScale);
+    const uint64_t capturesBefore = harness.gpu->stats().hdTextureCaptures;
+    drawPart();
+    if (reportBackendError(harness, "hd texture partial indexed capture"))
+        return false;
+    const std::string captured =
+        dq8::gfx::gsTexturePackKeyName(hdTexKey(hdTexContent(1u))) + "_16x16.png";
+    if (fileCount(captures / "g") != 1u || harness.gpu->stats().hdTextureCaptures != capturesBefore + 1u ||
+        !std::filesystem::exists(captures / "g" / captured, ec)) {
+        std::fprintf(stderr, "FAIL: hd texture partial indexed: a part read did not capture the whole region (%u files)\n",
+                     fileCount(captures / "g"));
+        return false;
+    }
+    return true;
+}
+
+// A mirrored part read of a parcial region: the sprite runs backwards over host columns 0 to 31. The
+// GS reads one texel further on than the corners span for a mirrored sprite, so the part read is
+// texels 1 to 8, which the grid holds at HD columns 8 to 39 (grid texel = texel + 1). Host column x
+// shows replacement column K - x, for the one K the frame gives (as in hdTexMirroredSpriteCase).
+// Columns 0 and 31 are the sprite's edge, and are not checked.
+bool hdTexPartialMirroredCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makePartFolder("partial-mirrored", "nearest", true);
+    if (!writePartArt(folder, 1u, [](uint32_t x, uint32_t y) { return hdTexArt(1u, x, y); })) {
+        std::fprintf(stderr, "FAIL: hd texture partial mirrored: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    writeHdIndexedTexture(harness, 1u);
+    submitIndexedRect(harness, 8u, 0u, 0u, 8u, 0.0f, 0.0f, 8.0f, 8.0f, false);
+    const PresentationFrame mirrored = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture partial mirrored"))
+        return false;
+    // Texels 1 to 8 sit at HD columns 2 * kHdTexScale to 10 * kHdTexScale - 1 (grid texel = texel + 1).
+    const int32_t firstColumn = static_cast<int32_t>(2u * kHdTexScale);
+    const int32_t lastColumn = static_cast<int32_t>(10u * kHdTexScale) - 1;
+    // Host column 16 shows the replacement column K - 16, which fixes the run's constant K.
+    const uint32_t centre = hostPixel(mirrored, 16u, 0u) & 0x00ffffffu;
+    int32_t runSum = -1;
+    for (int32_t column = firstColumn; column <= lastColumn; ++column)
+        if ((hdTexArt(1u, static_cast<uint32_t>(column), kHdTexScale) & 0x00ffffffu) == centre) {
+            runSum = column + 16;
+            break;
+        }
+    if (runSum < 0) {
+        std::fprintf(stderr, "FAIL: hd texture partial mirrored: host column 16 (%06x) is not a replacement column\n", centre);
+        return false;
+    }
+    uint32_t mismatches = 0u;
+    for (uint32_t y = 0u; y < 32u; ++y)
+        for (uint32_t x = 1u; x < 31u; ++x) {
+            const int32_t column = runSum - static_cast<int32_t>(x);
+            const uint32_t want = column < firstColumn || column > lastColumn
+                                      ? 0u
+                                      : hdTexArt(1u, static_cast<uint32_t>(column), y + kHdTexScale) & 0x00ffffffu;
+            const uint32_t got = hostPixel(mirrored, x, y) & 0x00ffffffu;
+            if (got != want) {
+                if (mismatches == 0u)
+                    std::fprintf(stderr, "FAIL: hd texture partial mirrored: first mismatch at (%u,%u) got %06x want %06x\n",
+                                 x, y, got, want);
+                ++mismatches;
+            }
+        }
+    if (mismatches != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture partial mirrored: %u host pixels are not the replacement run reversed\n", mismatches);
+        return false;
+    }
+    return true;
+}
+
+// A stretched part read: 6 texels drawn over 8 PS2 pixels, 0.75 texel a pixel. Nearest: host column x
+// shows replacement column floor((x + 0.5) * 0.75) + 4, or one column either side of it inside the
+// texels read, and row y shows row y + 4. Linear: the bilinear taps past the texels read clamp to
+// them, so the frame is the same whatever the art outside them is.
+bool hdTexPartialStretchedCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path nearest = makePartFolder("partial-stretched", "nearest", true);
+    if (!writePartArt(nearest, 1u, [](uint32_t x, uint32_t y) { return hdTexArt(1u, x, y); })) {
+        std::fprintf(stderr, "FAIL: hd texture partial stretched: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, nearest, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    writeHdIndexedTexture(harness, 1u);
+    submitIndexedRect(harness, 0u, 0u, 6u, 8u, 0.0f, 0.0f, 8.0f, 8.0f, false);
+    const PresentationFrame frame = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture partial stretched"))
+        return false;
+    uint32_t mismatches = 0u;
+    for (uint32_t y = 0u; y < 32u; ++y)
+        for (uint32_t x = 0u; x < 32u; ++x) {
+            const uint32_t got = hostPixel(frame, x, y) & 0x00ffffffu;
+            const uint32_t column = (6u * x + 3u) / 8u + kHdTexScale;
+            bool matched = false;
+            for (uint32_t c = column - 1u; c <= column + 1u; ++c)
+                if (c >= 4u && c <= 27u && (hdTexArt(1u, c, y + kHdTexScale) & 0x00ffffffu) == got)
+                    matched = true;
+            if (!matched) {
+                if (mismatches == 0u)
+                    std::fprintf(stderr, "FAIL: hd texture partial stretched: first mismatch at (%u,%u) got %06x\n",
+                                 x, y, got);
+                ++mismatches;
+            }
+        }
+    if (mismatches != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture partial stretched: %u host pixels are not the replacement's read texels\n",
+                     mismatches);
+        return false;
+    }
+
+    // Linear: two replacements that agree on the texels read and differ outside them, white and the
+    // edge's own art. A tap past the read texels would show the difference, so the frames must match.
+    const std::filesystem::path white = makePartFolder("partial-linear-white", "linear", true);
+    const std::filesystem::path edge = makePartFolder("partial-linear-edge", "linear", true);
+    if (!writePartArt(white, 1u, [](uint32_t x, uint32_t y) { return hdTexPartArt(x, y, true); }) ||
+        !writePartArt(edge, 1u, [](uint32_t x, uint32_t y) { return hdTexPartArt(x, y, false); })) {
+        std::fprintf(stderr, "FAIL: hd texture partial linear: the test PNG could not be written\n");
+        return false;
+    }
+    const auto drawLinear = [&harness](const std::filesystem::path &folder) {
+        useHdTexPack(harness, folder, true);
+        harness.gpu->setResolutionScale(kHdTexScale);
+        harness.begin();
+        writeHdIndexedTexture(harness, 1u);
+        submitIndexedRect(harness, 0u, 0u, 6u, 8u, 0.0f, 0.0f, 8.0f, 8.0f, true);
+        return presentFrame(harness);
+    };
+    const PresentationFrame whiteEdge = drawLinear(white);
+    if (reportBackendError(harness, "hd texture partial linear white"))
+        return false;
+    if (harness.gpu->stats().hdTextureDraws == 0u) {
+        std::fprintf(stderr, "FAIL: hd texture partial linear: no sprite was drawn from the replacement\n");
+        return false;
+    }
+    const PresentationFrame clampedEdge = drawLinear(edge);
+    if (reportBackendError(harness, "hd texture partial linear edge"))
+        return false;
+    if (hdTexRgbDiffers(whiteEdge, clampedEdge) != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture partial linear: the frame depends on texels the sprite does not read\n");
+        return false;
+    }
+
+    // Clamp: the art's PNG columns 4 and 11, the first and last columns of the two texels read, are
+    // green, columns 5 to 10 red and the rest white. The sprite reads texels 0 and 1 over 8 pixels, so
+    // its taps past those texels clamp to the green edges: host columns 0 and 31 are pure green in
+    // every row. Without the clamp they blend with the white beside the edges.
+    const std::filesystem::path clampFolder = makePartFolder("partial-linear-clamp", "linear", true);
+    const uint32_t clampGreen = rgba(0x00u, 0xffu, 0x00u, 0xffu);
+    const uint32_t clampRed = rgba(0xffu, 0x00u, 0x00u, 0xffu);
+    const uint32_t clampWhite = rgba(0xffu, 0xffu, 0xffu, 0xffu);
+    if (!writePartArt(clampFolder, 1u, [clampGreen, clampRed, clampWhite](uint32_t x, uint32_t) -> uint32_t {
+            if (x == 4u || x == 11u)
+                return clampGreen;
+            return x >= 5u && x <= 10u ? clampRed : clampWhite;
+        })) {
+        std::fprintf(stderr, "FAIL: hd texture partial linear clamp: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, clampFolder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    writeHdIndexedTexture(harness, 1u);
+    submitIndexedRect(harness, 0u, 0u, 2u, 8u, 0.0f, 0.0f, 8.0f, 8.0f, true);
+    const PresentationFrame clampFrame = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture partial linear clamp"))
+        return false;
+    if (harness.gpu->stats().hdTextureDraws == 0u) {
+        std::fprintf(stderr, "FAIL: hd texture partial linear clamp: no sprite was drawn from the replacement\n");
+        return false;
+    }
+    uint32_t edgeMismatches = 0u;
+    for (uint32_t y = 0u; y < 32u; ++y) {
+        if ((hostPixel(clampFrame, 0u, y) & 0x00ffffffu) != (clampGreen & 0x00ffffffu))
+            ++edgeMismatches;
+        if ((hostPixel(clampFrame, 31u, y) & 0x00ffffffu) != (clampGreen & 0x00ffffffu))
+            ++edgeMismatches;
+    }
+    if (edgeMismatches != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture partial linear clamp: %u edge host pixels are not the green edge (the taps past the texels read were not clamped)\n",
+                     edgeMismatches);
+        return false;
+    }
+    return true;
+}
+
+// The PS2 texels of a w x h cell of content `seed`: CT32, alpha on the GS scale (0x80 is opaque).
+std::vector<uint32_t> hdTexCellContent(uint32_t w, uint32_t h, uint32_t seed) {
+    std::vector<uint32_t> texels(static_cast<size_t>(w) * h);
+    for (uint32_t y = 0u; y < h; ++y)
+        for (uint32_t x = 0u; x < w; ++x)
+            texels[static_cast<size_t>(y) * w + x] =
+                rgba(static_cast<uint8_t>(16u + x * 9u + seed * 37u),
+                     static_cast<uint8_t>(32u + y * 7u + seed * 61u),
+                     static_cast<uint8_t>(200u - x * 3u + seed * 17u), 0x80u);
+    return texels;
+}
+
+// Writes the w x h cell `texels` at (x, y) of the CT32 texture at `block`, 256 texels wide.
+void writeHdTexCell(Harness &harness, uint32_t block, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                    const std::vector<uint32_t> &texels) {
+    for (uint32_t row = 0u; row < h; ++row)
+        for (uint32_t col = 0u; col < w; ++col)
+            harness.gpu->WriteVram(GS_PSM_CT32, block, 4u, x + col, y + row,
+                                   texels[static_cast<size_t>(row) * w + col]);
+}
+
+// The replacement of the w x h cell `texels` in `group`: its art is hdTexArt(seed), as writeHdTexArt's.
+bool writeHdTexCellArt(const std::filesystem::path &folder, const char *group, uint32_t w, uint32_t h,
+                       const std::vector<uint32_t> &texels, uint32_t seed) {
+    std::vector<uint8_t> bytes(texels.size() * 4u);
+    std::memcpy(bytes.data(), texels.data(), bytes.size());
+    const uint64_t key = dq8::gfx::gsTexturePackRegionKey(bytes.data(), w, h);
+    return writeHdTexPng(dq8::gfx::gsTexturePackPngPath(folder, group, key), (w + 2u) * kHdTexScale,
+                         (h + 2u) * kHdTexScale,
+                         [seed](uint32_t x, uint32_t y) { return hdTexArt(seed, x, y); });
+}
+
+// Cells off the tile grid of their texture: a 22x24 glyph at (220,160), which starts inside a
+// tile; a 22x24 glyph at (0,160), which starts on one and ends inside the next; and a 16x20 coin
+// at (80,68). Each is read from local memory and keyed by its own texels, so a whole-cell sprite
+// takes its replacement and is captured. A part of a cell keeps the PS2 texels, and a cell whose
+// texels changed takes no art from its old content.
+bool hdTexUnalignedCellCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("unaligned-cell");
+    {
+        std::ofstream regions(folder / "regioes.txt", std::ios::binary);
+        regions << "version 1\n" << "glifos 256 256 0 160 242 96 22 24 linear\n"
+                << "moedas 256 256 80 68 16 40 16 20 linear\n";
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(folder / "glifos", ec);
+    std::filesystem::create_directories(folder / "moedas", ec);
+
+    constexpr uint32_t kBlock = 400u << 5u;  // page 400, clear of the other cases' textures
+    constexpr uint32_t kTexSide = 256u;
+    const std::vector<uint32_t> glyph = hdTexCellContent(22u, 24u, 3u);
+    const std::vector<uint32_t> glyphAligned = hdTexCellContent(22u, 24u, 5u);
+    const std::vector<uint32_t> coin = hdTexCellContent(16u, 20u, 4u);
+    const std::vector<uint32_t> changed = hdTexCellContent(22u, 24u, 9u);
+    if (!writeHdTexCellArt(folder, "glifos", 22u, 24u, glyph, 3u) ||
+        !writeHdTexCellArt(folder, "glifos", 22u, 24u, glyphAligned, 5u) ||
+        !writeHdTexCellArt(folder, "moedas", 16u, 20u, coin, 4u)) {
+        std::fprintf(stderr, "FAIL: hd texture unaligned cell: the test PNGs could not be written\n");
+        return false;
+    }
+    // One frame: the cells written again, then one sprite over texels [u0,u1) x [v0,v1) at PS2 (0,0).
+    const auto frameOf = [&harness, kBlock, kTexSide, &glyphAligned, &coin](
+                             const std::vector<uint32_t> &glyphTexels, uint32_t u0, uint32_t v0,
+                             uint32_t u1, uint32_t v1) {
+        harness.begin();
+        writeHdTexCell(harness, kBlock, 220u, 160u, 22u, 24u, glyphTexels);
+        writeHdTexCell(harness, kBlock, 0u, 160u, 22u, 24u, glyphAligned);
+        writeHdTexCell(harness, kBlock, 80u, 68u, 16u, 20u, coin);
+        submitHdTexRect(harness, kBlock, kTexSide, kTexSide, u0, v0, u1, v1, 0.0f, 0.0f,
+                        static_cast<float>(u1 - u0), static_cast<float>(v1 - v0), false, 4u);
+        return presentFrame(harness);
+    };
+
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    const PresentationFrame glyphFrame = frameOf(glyph, 220u, 160u, 242u, 184u);
+    if (reportBackendError(harness, "hd texture unaligned cell glyph"))
+        return false;
+    if (hdTexRectArtMismatches(glyphFrame, 3u, 22u * kHdTexScale, 24u * kHdTexScale, 0u, 0u,
+                               "hd texture unaligned cell glyph") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture unaligned cell: the 22x24 glyph at (220,160) was not drawn from its replacement\n");
+        return false;
+    }
+    const PresentationFrame alignedFrame = frameOf(glyph, 0u, 160u, 22u, 184u);
+    if (reportBackendError(harness, "hd texture unaligned cell aligned"))
+        return false;
+    if (hdTexRectArtMismatches(alignedFrame, 5u, 22u * kHdTexScale, 24u * kHdTexScale, 0u, 0u,
+                               "hd texture unaligned cell aligned") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture unaligned cell: the 22x24 cell at (0,160) was not drawn from its replacement\n");
+        return false;
+    }
+    const PresentationFrame coinFrame = frameOf(glyph, 80u, 68u, 96u, 88u);
+    if (reportBackendError(harness, "hd texture unaligned cell coin"))
+        return false;
+    if (hdTexRectArtMismatches(coinFrame, 4u, 16u * kHdTexScale, 20u * kHdTexScale, 0u, 0u,
+                               "hd texture unaligned cell coin") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture unaligned cell: the 16x20 coin at (80,68) was not drawn from its replacement\n");
+        return false;
+    }
+
+    // The left 11 texels of the glyph are a part of its cell: they keep the PS2 texels and read nothing.
+    useHdTexPack(harness, folder, false);
+    const PresentationFrame referencePart = frameOf(glyph, 220u, 160u, 231u, 184u);
+    useHdTexPack(harness, folder, true);
+    const uint64_t drawsBeforePart = harness.gpu->stats().hdTextureDraws;
+    const uint64_t readsBeforePart = harness.gpu->stats().hdTextureReads;
+    const PresentationFrame part = frameOf(glyph, 220u, 160u, 231u, 184u);
+    if (reportBackendError(harness, "hd texture unaligned cell part"))
+        return false;
+    if (hdTexRgbDiffers(referencePart, part) != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture unaligned cell: a part of a cell did not keep the PS2 texels\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureDraws != drawsBeforePart ||
+        harness.gpu->stats().hdTextureReads != readsBeforePart) {
+        std::fprintf(stderr, "FAIL: hd texture unaligned cell: a part of a cell was drawn or read\n");
+        return false;
+    }
+
+    // Host writes change the glyph: its old replacement is not drawn over the new texels.
+    const PresentationFrame changedFrame = frameOf(changed, 220u, 160u, 242u, 184u);
+    useHdTexPack(harness, folder, false);
+    const PresentationFrame changedReference = frameOf(changed, 220u, 160u, 242u, 184u);
+    if (reportBackendError(harness, "hd texture unaligned cell changed"))
+        return false;
+    if (hdTexRgbDiffers(changedReference, changedFrame) != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture unaligned cell: a changed cell was drawn from its old replacement\n");
+        return false;
+    }
+
+    // Whole cells are captured while the pack only captures: one file per cell, none for the part.
+    const std::filesystem::path captures = folder / "captures";
+    std::filesystem::create_directories(captures, ec);
+    useHdTexPack(harness, folder, false);
+    harness.gpu->setHdTextureCaptureFolder(captures.string());
+    const uint64_t capturesBefore = harness.gpu->stats().hdTextureCaptures;
+    frameOf(glyph, 220u, 160u, 242u, 184u);
+    frameOf(glyph, 0u, 160u, 22u, 184u);
+    frameOf(glyph, 80u, 68u, 96u, 88u);
+    frameOf(glyph, 220u, 160u, 231u, 184u);
+    if (reportBackendError(harness, "hd texture unaligned cell capture"))
+        return false;
+    if (fileCount(captures / "glifos") != 2u || fileCount(captures / "moedas") != 1u ||
+        harness.gpu->stats().hdTextureCaptures - capturesBefore != 3u) {
+        std::fprintf(stderr, "FAIL: hd texture unaligned cell: captures %u glifos, %u moedas, %llu captured (want 2, 1, 3)\n",
+                     fileCount(captures / "glifos"), fileCount(captures / "moedas"),
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureCaptures - capturesBefore));
+        return false;
+    }
+    return true;
+}
+
+// The top-left 8 x 8 texels of content 1: a whole cell of the 16 x 16 indexed texture that
+// writeHdIndexedTexture writes, so its key is that of these texels.
+std::vector<uint32_t> hdTexCornerContent() {
+    const std::vector<uint32_t> content = hdTexContent(1u);
+    std::vector<uint32_t> corner(8u * 8u);
+    for (uint32_t y = 0u; y < 8u; ++y)
+        for (uint32_t x = 0u; x < 8u; ++x)
+            corner[y * 8u + x] = content[y * kHdTexSide + x];
+    return corner;
+}
+
+// A parcial 16 x 16 region declared first, and a whole 8 x 8 region of the same texture, both with
+// art. A sprite over exactly the 8 x 8 cell takes the whole region's art, and a capture of it writes
+// that region's group only: the parcial region is neither read nor captured for the sprite.
+bool hdTexWholeBeatsPartialCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("whole-beats-partial");
+    {
+        std::ofstream regions(folder / "regioes.txt", std::ios::binary);
+        regions << "version 1\n" << "g 16 16 0 0 16 16 16 16 nearest parcial\n"
+                << "h 16 16 0 0 8 8 8 8 nearest\n";
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(folder / "h", ec);
+    const std::vector<uint32_t> corner = hdTexCornerContent();
+    if (!writePartArt(folder, 1u, [](uint32_t x, uint32_t y) { return hdTexArt(1u, x, y); }) ||
+        !writeHdTexCellArt(folder, "h", 8u, 8u, corner, 2u)) {
+        std::fprintf(stderr, "FAIL: hd texture whole beats partial: the test PNGs could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    writeHdIndexedTexture(harness, 1u);
+    submitIndexedRect(harness, 0u, 0u, 8u, 8u, 0.0f, 0.0f, 8.0f, 8.0f, false);
+    const PresentationFrame frame = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture whole beats partial"))
+        return false;
+    if (hdTexRectArtMismatches(frame, 2u, 8u * kHdTexScale, 8u * kHdTexScale, 0u, 0u,
+                               "hd texture whole beats partial") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture whole beats partial: the sprite was not drawn from the whole 8 x 8 cell\n");
+        return false;
+    }
+
+    const std::filesystem::path captures = folder / "captures";
+    std::filesystem::create_directories(captures, ec);
+    useHdTexPack(harness, folder, false);
+    harness.gpu->setHdTextureCaptureFolder(captures.string());
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    writeHdIndexedTexture(harness, 1u);
+    submitIndexedRect(harness, 0u, 0u, 8u, 8u, 0.0f, 0.0f, 8.0f, 8.0f, false);
+    presentFrame(harness);
+    if (reportBackendError(harness, "hd texture whole beats partial capture"))
+        return false;
+    if (fileCount(captures / "g") != 0u || fileCount(captures / "h") != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture whole beats partial: the capture wrote %u files to g and %u to h (want 0 and 1)\n",
+                     fileCount(captures / "g"), fileCount(captures / "h"));
+        return false;
+    }
+    return true;
+}
+
+// Two whole 8 x 8 regions of the texture, each declared with the cell's span: the first of them with
+// art takes the sprite. With art for the second only, the second takes it.
+bool hdTexWholeOrderCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::vector<uint32_t> corner = hdTexCornerContent();
+    const auto makeOrderFolder = [](const char *name) {
+        const std::filesystem::path folder = makeHdTexFolder(name);
+        {
+            std::ofstream regions(folder / "regioes.txt", std::ios::binary);
+            regions << "version 1\n" << "h 16 16 0 0 8 8 8 8 nearest\n" << "k 16 16 0 0 8 8 8 8 nearest\n";
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(folder / "h", ec);
+        std::filesystem::create_directories(folder / "k", ec);
+        return folder;
+    };
+    const auto drawCorner = [&harness](const std::filesystem::path &folder) {
+        useHdTexPack(harness, folder, true);
+        harness.gpu->setResolutionScale(kHdTexScale);
+        harness.begin();
+        writeHdIndexedTexture(harness, 1u);
+        submitIndexedRect(harness, 0u, 0u, 8u, 8u, 0.0f, 0.0f, 8.0f, 8.0f, false);
+        return presentFrame(harness);
+    };
+
+    const std::filesystem::path both = makeOrderFolder("whole-order");
+    if (!writeHdTexCellArt(both, "h", 8u, 8u, corner, 2u) || !writeHdTexCellArt(both, "k", 8u, 8u, corner, 3u)) {
+        std::fprintf(stderr, "FAIL: hd texture whole order: the test PNGs could not be written\n");
+        return false;
+    }
+    const PresentationFrame first = drawCorner(both);
+    if (reportBackendError(harness, "hd texture whole order first"))
+        return false;
+    if (hdTexRectArtMismatches(first, 2u, 8u * kHdTexScale, 8u * kHdTexScale, 0u, 0u,
+                               "hd texture whole order first") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture whole order: the first whole region with art did not take the sprite\n");
+        return false;
+    }
+
+    const std::filesystem::path second = makeOrderFolder("whole-second");
+    if (!writeHdTexCellArt(second, "k", 8u, 8u, corner, 3u)) {
+        std::fprintf(stderr, "FAIL: hd texture whole order: the second test PNG could not be written\n");
+        return false;
+    }
+    const PresentationFrame onlySecond = drawCorner(second);
+    if (reportBackendError(harness, "hd texture whole order second"))
+        return false;
+    if (hdTexRectArtMismatches(onlySecond, 3u, 8u * kHdTexScale, 8u * kHdTexScale, 0u, 0u,
+                               "hd texture whole order second") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture whole order: the second whole region, the only one with art, did not take the sprite\n");
+        return false;
+    }
+    return true;
+}
+
+// A gradient whose channels track the texel's position, so a blend of texels shows as their mean.
+uint32_t hdTexGradient(uint32_t x, uint32_t y) {
+    return rgba(static_cast<uint8_t>(x * 3u), static_cast<uint8_t>(y * 3u), 0x40u, 0xffu);
+}
+
+// A linear sprite at 2x over the gradient replacement. A sprite samples each host pixel at its
+// top-left corner, where four PNG texels of the 4x replacement meet (the convention the 1x
+// bilinear texel-centre case and the PS2 path at 2x both follow). The bilinear filter returns
+// the mean of those four texels, to one step.
+bool hdTexLinearGradientCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("linear-gradient");
+    if (!writeHdTexPng(dq8::gfx::gsTexturePackPngPath(folder, "g", hdTexKey(hdTexContent(1u))),
+                       kHdTexPngSide, kHdTexPngSide, hdTexGradient)) {
+        std::fprintf(stderr, "FAIL: hd texture linear gradient: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(2u);
+    harness.begin();
+    writeHdTexels(harness, hdTexContent(1u));
+    submitHdTexSprite(harness, true);
+    const PresentationFrame frame = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture linear gradient"))
+        return false;
+    const uint32_t side = kHdTexSide * 2u;
+    uint32_t mismatches = 0u;
+    for (uint32_t y = 0u; y < side; ++y)
+        for (uint32_t x = 0u; x < side; ++x) {
+            const uint32_t got = hostPixel(frame, x, y);
+            for (uint32_t c = 0u; c < 3u; ++c) {
+                uint32_t sum = 0u;
+                for (uint32_t dy = 0u; dy < 2u; ++dy)
+                    for (uint32_t dx = 0u; dx < 2u; ++dx)
+                        sum += channel(hdTexGradient(2u * x + kHdTexScale - 1u + dx, 2u * y + kHdTexScale - 1u + dy),
+                                       8u * c);
+                const uint32_t want = sum / 4u;
+                const uint32_t value = channel(got, 8u * c);
+                const uint32_t error = value > want ? value - want : want - value;
+                if (error > 1u) {
+                    if (mismatches == 0u)
+                        std::fprintf(stderr, "FAIL: hd texture linear gradient: first mismatch at (%u,%u) got %06x want channel %u = %u\n",
+                                     x, y, got & 0x00ffffffu, c, want);
+                    ++mismatches;
+                    break;
+                }
+            }
+        }
+    if (mismatches != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture linear gradient: %u host pixels are not the mean of their texels\n", mismatches);
+        return false;
+    }
+    return true;
+}
+
+// A sprite whose texels run backwards draws the texture mirrored: the replacement's columns run
+// the other way, host column x showing replacement column K - x for one constant K. A sprite
+// samples each host pixel at its corner, so K is one host pixel off the mirror image of the
+// normal frame, and K is found from the frame rather than assumed. Host columns 0 and 63 are the
+// sprite's edge, where the texel sampled lies outside the sprite, and are not checked.
+bool hdTexMirroredSpriteCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makeHdTexFolder("mirrored");
+    if (!writeHdTexArt(folder, 1u)) {
+        std::fprintf(stderr, "FAIL: hd texture mirrored: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    writeHdTexels(harness, hdTexContent(1u));
+    submitHdTexSprite(harness, false);
+    const PresentationFrame normal = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture mirrored normal"))
+        return false;
+    if (hdTexArtMismatches(normal, 1u, "hd texture mirrored normal") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture mirrored: the normal sprite was not drawn from the replacement\n");
+        return false;
+    }
+
+    submitHdTexRect(harness, kHdTexBlock, kHdTexSide, kHdTexSide, kHdTexSide, 0u, 0u, kHdTexSide,
+                    0.0f, 0.0f, static_cast<float>(kHdTexSide), static_cast<float>(kHdTexSide), false);
+    const PresentationFrame mirrored = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture mirrored"))
+        return false;
+    // Host column 32 shows replacement column K - 32, which fixes the run's constant K.
+    const uint32_t centre = hostPixel(mirrored, 32u, 0u) & 0x00ffffffu;
+    int32_t runSum = -1;
+    for (uint32_t column = 0u; column < kHdTexPngSide; ++column)
+        if ((hdTexArt(1u, column, kHdTexScale) & 0x00ffffffu) == centre) {
+            runSum = static_cast<int32_t>(column) + 32;
+            break;
+        }
+    if (runSum < 0) {
+        std::fprintf(stderr, "FAIL: hd texture mirrored: host column 32 (%06x) is not a replacement column\n", centre);
+        return false;
+    }
+    uint32_t mismatches = 0u;
+    for (uint32_t y = 0u; y < kHdTexHostSide; ++y)
+        for (uint32_t x = 1u; x + 1u < kHdTexHostSide; ++x) {
+            const int32_t column = runSum - static_cast<int32_t>(x);
+            const uint32_t want = column < 0 || column >= static_cast<int32_t>(kHdTexPngSide)
+                                      ? 0u
+                                      : hdTexArt(1u, static_cast<uint32_t>(column), y + kHdTexScale) & 0x00ffffffu;
+            const uint32_t got = hostPixel(mirrored, x, y) & 0x00ffffffu;
+            if (got != want) {
+                if (mismatches == 0u)
+                    std::fprintf(stderr, "FAIL: hd texture mirrored: first mismatch at (%u,%u) got %06x want %06x\n",
+                                 x, y, got, want);
+                ++mismatches;
+            }
+        }
+    if (mismatches != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture mirrored: %u host pixels are not the replacement run reversed\n", mismatches);
+        return false;
+    }
+    return true;
+}
+
+// A sprite that ends inside the scissor's last column and row (scissor ends are inclusive).
+// The GS fills that column and row, so the strips that finish them must too. Flat: the whole
+// scissor takes the sprite's colour. Textured: the last column takes the texel at the scissor's
+// edge sample. Every check runs at 1x, 2x and 4x.
+bool spriteFarEdgeCoverageCase(Harness &harness) {
+    const uint32_t kFill = rgba(0x20u, 0x40u, 0x60u, 0x80u);
+    const uint32_t kSprite = rgba(0xe0u, 0xc0u, 0x40u, 0x80u);
+    constexpr uint32_t kLastColumn = 63u;
+    constexpr uint32_t kLastRow = 31u;
+    constexpr uint32_t kTexBlock = 200u << 5u;
+    constexpr uint32_t kTexW = 64u;
+    constexpr uint32_t kTexH = 32u;
+    const uint32_t scales[] = {1u, 2u, 4u};
+    auto nearly = [](uint32_t a, uint32_t b) {
+        for (uint32_t shift = 0u; shift < 32u; shift += 8u)
+            if (std::abs(static_cast<int>(channel(a, shift)) - static_cast<int>(channel(b, shift))) > 2)
+                return false;
+        return true;
+    };
+
+    // Flat: a fill over the whole scissor, then a sprite that ends 0.25 into pixel 63 and into
+    // row 31. It starts at -0.75, so pixel 0 and row 0 are covered in full.
+    for (uint32_t scale : scales) {
+        harness.gpu->setResolutionScale(scale);
+        harness.begin();
+        if (harness.gpu->resolutionScale() != scale) {
+            std::fprintf(stderr, "FAIL: sprite far edge coverage: asked for %ux\n", scale);
+            return false;
+        }
+        GSDrawState state = baseState();
+        state.context.scissor = {0u, kLastColumn, 0u, kLastRow};
+        harness.submit(spriteBatch(state, 0.0f, 0.0f, 64.0f, 32.0f, kFill));
+        harness.submit(spriteBatch(state, -0.75f, -0.75f, 63.25f, 31.25f, kSprite));
+        harness.finish();
+        if (reportBackendError(harness, "sprite far edge coverage"))
+            return false;
+        uint32_t missing = 0u;
+        for (uint32_t y = 0u; y <= kLastRow; ++y)
+            for (uint32_t x = 0u; x <= kLastColumn; ++x)
+                if ((x == kLastColumn || y == kLastRow) && !nearly(harness.gpuPixel(x, y), kSprite))
+                    ++missing;
+        if (missing != 0u) {
+            std::fprintf(stderr, "FAIL: sprite far edge coverage: flat at %ux: %u edge pixels not drawn\n",
+                         scale, missing);
+            harness.gpu->setResolutionScale(1u);
+            return false;
+        }
+    }
+
+    // Textured: texel column u holds (4u, 0x20, 0x40). The sprite maps one texel per pixel,
+    // s = x + 0.75, so the last column's edge sample is s = 63.75, texel 63. A sample one
+    // column further (s = 64, wrapping to texel 0) would show a different colour.
+    const uint32_t texelEdge = rgba(static_cast<uint8_t>((kLastColumn) * 4u), 0x20u, 0x40u, 0x80u);
+    for (uint32_t scale : scales) {
+        harness.gpu->setResolutionScale(scale);
+        harness.begin();
+        for (uint32_t y = 0u; y < kTexH; ++y)
+            for (uint32_t x = 0u; x < kTexW; ++x)
+                harness.gpu->WriteVram(GS_PSM_CT32, kTexBlock, 1u, x, y,
+                                       rgba(static_cast<uint8_t>(x * 4u), 0x20u, 0x40u, 0x80u));
+        GSDrawState tex = baseState();
+        tex.context.scissor = {0u, kLastColumn, 0u, kLastRow};
+        tex.prim.tme = true;
+        tex.prim.fst = true;
+        tex.context.tex0.tbp0 = kTexBlock;
+        tex.context.tex0.tbw = 1u;
+        tex.context.tex0.psm = GS_PSM_CT32;
+        tex.context.tex0.tw = 6u;
+        tex.context.tex0.th = 5u;
+        tex.context.tex0.tfx = 1u;
+        tex.context.tex0.tcc = 1u;
+        tex.textureWidth = static_cast<uint16_t>(kTexW);
+        tex.textureHeight = static_cast<uint16_t>(kTexH);
+        GSPrimitiveBatch batch = spriteBatch(tex, -0.75f, -0.75f, 63.25f, 31.25f,
+                                             rgba(0x80u, 0x80u, 0x80u, 0x80u));
+        batch.vertices[0].u = 0u;
+        batch.vertices[0].v = 0u;
+        batch.vertices[1].u = static_cast<uint16_t>(kTexW * 16u);
+        batch.vertices[1].v = static_cast<uint16_t>(kTexH * 16u);
+        harness.submit(batch);
+        harness.finish();
+        if (reportBackendError(harness, "sprite far edge coverage"))
+            return false;
+        uint32_t wrong = 0u;
+        for (uint32_t y = 0u; y <= kLastRow; ++y)
+            if (!nearly(harness.gpuPixel(kLastColumn, y), texelEdge))
+                ++wrong;
+        if (wrong != 0u) {
+            std::fprintf(stderr, "FAIL: sprite far edge coverage: textured at %ux: %u column pixels off\n",
+                         scale, wrong);
+            harness.gpu->setResolutionScale(1u);
+            return false;
+        }
+    }
+    harness.gpu->setResolutionScale(1u);
+    std::printf("sprite far edge coverage: ok\n");
+    return true;
+}
+
+// The textured edge again, with a texel that varies in both directions: texel (u, v) holds
+// (4u, 8v, 0x40, 0x80). The last row must take texel row 31 and the last column texel column 63
+// at every scale, so the corner is texel (63, 31). Every check runs at 1x, 2x and 4x.
+bool spriteFarEdgeTexelGridCase(Harness &harness) {
+    constexpr uint32_t kLastColumn = 63u;
+    constexpr uint32_t kLastRow = 31u;
+    constexpr uint32_t kTexBlock = 200u << 5u;
+    constexpr uint32_t kTexW = 64u;
+    constexpr uint32_t kTexH = 32u;
+    const uint32_t scales[] = {1u, 2u, 4u};
+    auto nearly = [](uint32_t a, uint32_t b) {
+        for (uint32_t shift = 0u; shift < 32u; shift += 8u)
+            if (std::abs(static_cast<int>(channel(a, shift)) - static_cast<int>(channel(b, shift))) > 2)
+                return false;
+        return true;
+    };
+    auto texel = [](uint32_t u, uint32_t v) {
+        return rgba(static_cast<uint8_t>(u * 4u), static_cast<uint8_t>(v * 8u), 0x40u, 0x80u);
+    };
+
+    for (uint32_t scale : scales) {
+        harness.gpu->setResolutionScale(scale);
+        harness.begin();
+        for (uint32_t y = 0u; y < kTexH; ++y)
+            for (uint32_t x = 0u; x < kTexW; ++x)
+                harness.gpu->WriteVram(GS_PSM_CT32, kTexBlock, 1u, x, y, texel(x, y));
+        GSDrawState tex = baseState();
+        tex.context.scissor = {0u, kLastColumn, 0u, kLastRow};
+        tex.prim.tme = true;
+        tex.prim.fst = true;
+        tex.context.tex0.tbp0 = kTexBlock;
+        tex.context.tex0.tbw = 1u;
+        tex.context.tex0.psm = GS_PSM_CT32;
+        tex.context.tex0.tw = 6u;
+        tex.context.tex0.th = 5u;
+        tex.context.tex0.tfx = 1u;
+        tex.context.tex0.tcc = 1u;
+        tex.textureWidth = static_cast<uint16_t>(kTexW);
+        tex.textureHeight = static_cast<uint16_t>(kTexH);
+        GSPrimitiveBatch batch = spriteBatch(tex, -0.75f, -0.75f, 63.25f, 31.25f,
+                                             rgba(0x80u, 0x80u, 0x80u, 0x80u));
+        batch.vertices[0].u = 0u;
+        batch.vertices[0].v = 0u;
+        batch.vertices[1].u = static_cast<uint16_t>(kTexW * 16u);
+        batch.vertices[1].v = static_cast<uint16_t>(kTexH * 16u);
+        harness.submit(batch);
+        harness.finish();
+        if (reportBackendError(harness, "sprite far edge texel grid")) {
+            harness.gpu->setResolutionScale(1u);
+            return false;
+        }
+        uint32_t wrong = 0u;
+        for (uint32_t x = 0u; x < kLastColumn; ++x)
+            if (!nearly(harness.gpuPixel(x, kLastRow), texel(x, kLastRow)))
+                ++wrong;
+        for (uint32_t y = 0u; y < kLastRow; ++y)
+            if (!nearly(harness.gpuPixel(kLastColumn, y), texel(kLastColumn, y)))
+                ++wrong;
+        if (!nearly(harness.gpuPixel(kLastColumn, kLastRow), texel(kLastColumn, kLastRow)))
+            ++wrong;
+        if (wrong != 0u) {
+            std::fprintf(stderr, "FAIL: sprite far edge texel grid: textured at %ux: %u edge pixels off\n",
+                         scale, wrong);
+            harness.gpu->setResolutionScale(1u);
+            return false;
+        }
+    }
+    harness.gpu->setResolutionScale(1u);
+    std::printf("sprite far edge texel grid: ok\n");
+    return true;
+}
+
+// Four blur levels, each four 32-pixel sprites that read the frame they write: feedback, linear,
+// MODULATE and additive alpha, the shape the fused blur takes. The fused path records one render
+// pass per pair of levels, so a chain of four costs two passes at every scale. The second run
+// ends the last sprite at x = 127.5, inside column 127, so its edge strips join the blur span.
+// Each scene is drawn fused and then unfused (DQ8_GFX_DISABLE_FUSED_BLUR), and the whole surface
+// of the two runs must agree within kBlurTolerance per channel. A fused pass that decides coverage
+// at the sample point of a texel's centre, instead of the texel's own sample point, leaves row 31
+// and column 127 dark at the fractional edges 31.5 and 127.5, and fails here at every scale.
+// Skipped when the fused path is off or framebuffer fetch is on, which takes the blur out of this
+// path.
+bool fusedBlurPassCountCase(Harness &harness) {
+    if (const char *disable = std::getenv("DQ8_GFX_DISABLE_FUSED_BLUR");
+        disable && *disable && std::strcmp(disable, "0") != 0) {
+        std::printf("fused blur pass count: skipped (DQ8_GFX_DISABLE_FUSED_BLUR)\n");
+        return true;
+    }
+#if defined(__aarch64__)
+    if (harness.gpu->driverName() == "metal" && !std::getenv("DQ8_GFX_DISABLE_FRAMEBUFFER_FETCH")) {
+        std::printf("fused blur pass count: skipped (framebuffer fetch)\n");
+        return true;
+    }
+#endif
+    constexpr const char *disableVariable = "DQ8_GFX_DISABLE_FUSED_BLUR";
+    // The backend reads the C runtime's environment, so the switch goes through the same calls
+    // clearHdTexEnvironment uses. The variable is unset here (the case skipped otherwise).
+    const auto setDisabled = [disableVariable](bool disabled) {
+#ifdef _WIN32
+        _putenv_s(disableVariable, disabled ? "1" : "");
+#else
+        if (disabled) setenv(disableVariable, "1", 1);
+        else unsetenv(disableVariable);
+#endif
+    };
+    struct RestoreEnvironment {
+        const char *name;
+        ~RestoreEnvironment() {
+#ifdef _WIN32
+            _putenv_s(name, "");
+#else
+            unsetenv(name);
+#endif
+        }
+    } restore{disableVariable};
+    constexpr uint32_t kRow = 31u;
+    constexpr uint32_t kLevels = 4u;
+    constexpr uint32_t kBlurTolerance = 2u;
+    const uint32_t fill = rgba(0x10u, 0x18u, 0x20u, 0x40u);
+    const uint32_t level = rgba(0x40u, 0x40u, 0x40u, 0x80u);
+
+    struct BlurRun {
+        uint64_t passes = 0u;
+        std::vector<uint32_t> pixels;
+    };
+    const auto runScene = [&](float lastEdge, uint32_t scale, bool fused) {
+        setDisabled(!fused);
+        BlurRun run;
+        harness.gpu->setResolutionScale(scale);
+        harness.begin();
+        GSDrawState state = baseState();
+        state.context.scissor = {0u, 127u, 0u, static_cast<uint16_t>(kRow)};
+        harness.submit(spriteBatch(state, 0.0f, 0.0f, 128.0f, 32.0f, fill));
+        harness.gpu->Flush();
+        const uint64_t passesBefore = harness.gpu->stats().renderPasses;
+
+        GSDrawState blur = state;
+        blur.prim.tme = true;
+        blur.prim.fst = true;
+        blur.prim.abe = true;
+        blur.linearFilter = true;
+        blur.textureWidth = static_cast<uint16_t>(128u);
+        blur.textureHeight = static_cast<uint16_t>(32u);
+        blur.context.alpha = 0x68ull | (0x80ull << 32u);
+        blur.context.clamp = 5u;
+        blur.context.tex0.tbp0 = kFramePage << 5u;
+        blur.context.tex0.tbw = kFrameWidthBlocks;
+        blur.context.tex0.psm = GS_PSM_CT32;
+        blur.context.tex0.tfx = 0u;
+        blur.context.tex0.tcc = 1u;
+        for (uint32_t blurLevel = 0u; blurLevel < kLevels; ++blurLevel) {
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const float x0 = 32.0f * static_cast<float>(k);
+                const float x1 = (k == 3u) ? lastEdge : x0 + 32.0f;
+                GSPrimitiveBatch batch = spriteBatch(blur, x0, 0.0f, x1, 31.5f, level);
+                batch.vertices[0].u = static_cast<uint16_t>(x0 * 16.0f + 8.0f);
+                batch.vertices[0].v = 8u;
+                batch.vertices[1].u = static_cast<uint16_t>(x1 * 16.0f + 8.0f);
+                batch.vertices[1].v = static_cast<uint16_t>(31.5f * 16.0f + 8.0f);
+                harness.submit(batch);
+            }
+        }
+        harness.gpu->Flush();
+        run.passes = harness.gpu->stats().renderPasses - passesBefore;
+        harness.finish();
+        run.pixels.resize(size_t(kSurfaceWidth) * kSurfaceHeight);
+        for (uint32_t y = 0u; y < kSurfaceHeight; ++y)
+            for (uint32_t x = 0u; x < kSurfaceWidth; ++x)
+                run.pixels[size_t(y) * kSurfaceWidth + x] = harness.gpuPixel(x, y);
+        return run;
+    };
+    const auto channelDelta = [](uint32_t a, uint32_t b) {
+        uint32_t worst = 0u;
+        for (uint32_t shift = 0u; shift < 32u; shift += 8u) {
+            const int delta = std::abs(int((a >> shift) & 255u) - int((b >> shift) & 255u));
+            worst = std::max(worst, uint32_t(delta));
+        }
+        return worst;
+    };
+
+    uint32_t failures = 0u;
+    for (float lastEdge : {128.0f, 127.5f}) {
+        for (uint32_t scale : {1u, 2u, 4u}) {
+            const BlurRun fused = runScene(lastEdge, scale, true);
+            const BlurRun unfused = runScene(lastEdge, scale, false);
+            harness.gpu->setResolutionScale(1u);
+            if (reportBackendError(harness, "fused blur pass count")) {
+                return false;
+            }
+            // Every configuration runs, so one failing scale does not hide the others.
+            if (fused.passes != 2u) {
+                std::fprintf(stderr, "FAIL: fused blur pass count: edge=%.1f at %ux: %llu passes, want 2\n",
+                             lastEdge, scale, static_cast<unsigned long long>(fused.passes));
+                ++failures;
+            }
+            uint32_t differing = 0u;
+            uint32_t worst = 0u;
+            for (uint32_t y = 0u; y < kSurfaceHeight; ++y) {
+                for (uint32_t x = 0u; x < kSurfaceWidth; ++x) {
+                    const size_t index = size_t(y) * kSurfaceWidth + x;
+                    const uint32_t delta = channelDelta(fused.pixels[index], unfused.pixels[index]);
+                    worst = std::max(worst, delta);
+                    if (delta <= kBlurTolerance)
+                        continue;
+                    if (differing < 4u)
+                        std::fprintf(stderr, "  edge=%.1f at %ux: x=%u y=%u fused=%08x unfused=%08x\n",
+                                     lastEdge, scale, x, y, fused.pixels[index], unfused.pixels[index]);
+                    ++differing;
+                }
+            }
+            std::printf("fused blur pass count: edge=%.1f at %ux: %llu passes fused, %llu unfused, %u pixels differ, worst channel delta %u\n",
+                        lastEdge, scale, static_cast<unsigned long long>(fused.passes),
+                        static_cast<unsigned long long>(unfused.passes), differing, worst);
+            if (differing != 0u) {
+                std::fprintf(stderr, "FAIL: fused blur pass count: edge=%.1f at %ux: %u pixels differ from unfused\n",
+                             lastEdge, scale, differing);
+                ++failures;
+            }
+        }
+    }
+    if (failures != 0u) {
+        std::fprintf(stderr, "FAIL: fused blur pass count: %u configurations failed\n", failures);
+        return false;
+    }
+    std::printf("fused blur pass count: ok\n");
+    return true;
+}
+
+// The edge border cut (SdlGpuDisplayOptions::hideEdgeBorder) on each window presentation path. A
+// 128 x 64 frame has a one-pixel black frame around a coloured interior. It is shown at 1x with the
+// nearest filter, and at 4x with bilinear area downscaling into the same window. The window's
+// picture is read back with requestCapture: with the cut on, its four edges show the interior
+// colour, which the downscale must not mix with the border; with it off they show the border.
+// Each path is checked against its statistic, so the path that ran is the one named.
+bool edgeBorderWindowCase() {
+    using dq8::gfx::SdlGpuAspect;
+    using dq8::gfx::SdlGpuCapture;
+    using dq8::gfx::SdlGpuFilter;
+    using dq8::gfx::SdlGpuRect;
+    std::string error;
+    auto backend = dq8::gfx::createSdlGpuBackend(error);
+    if (!backend) {
+        std::printf("edge border window: skipped (%s)\n", error.c_str());
+        return true;
+    }
+    if (!backend->openWindow("DQ8 edge border test", 256u, 128u, error)) {
+        std::printf("edge border window: skipped (%s)\n", error.c_str());
+        return true;
+    }
+    // The backend reads the C runtime's environment, so the switch goes through _putenv_s.
+    constexpr const char *disableVariable = "DQ8_GFX_DISABLE_GPU_COMPOSE";
+    const auto setGpuCompose = [disableVariable](bool enabled) {
+#ifdef _WIN32
+        _putenv_s(disableVariable, enabled ? "" : "1");
+#else
+        if (enabled) unsetenv(disableVariable);
+        else setenv(disableVariable, "1", 1);
+#endif
+    };
+    struct RestoreEnvironment {
+        const char *name;
+        ~RestoreEnvironment() {
+#ifdef _WIN32
+            _putenv_s(name, "");
+#else
+            unsetenv(name);
+#endif
+        }
+    } restore{disableVariable};
+    const uint32_t interior = rgba(200u, 120u, 40u, 255u);
+    const uint32_t black = rgba(0u, 0u, 0u, 255u);
+    const auto display = [](uint32_t width, uint32_t height) {
+        return (uint64_t(width - 1u) << 32u) | (uint64_t(height - 1u) << 44u);
+    };
+    const auto buffer = [](uint32_t page, uint32_t psm, uint32_t x, uint32_t y) {
+        return uint64_t(page) | (uint64_t(kFrameWidthBlocks) << 9u) |
+               (uint64_t(psm) << 15u) | (uint64_t(x) << 32u) | (uint64_t(y) << 43u);
+    };
+    const auto request = [&](bool dual) {
+        GSPresentationRequest r{};
+        r.pmode = dual ? 3u : 1u;
+        r.smode2 = 0u;
+        r.bgcolor = rgba(0u, 0u, 0u, 0u);
+        r.dispfb1 = buffer(kFramePage, GS_PSM_CT32, 0u, 0u);
+        r.display1 = display(kSurfaceWidth, kSurfaceHeight);
+        r.dispfb2 = buffer(kFramePage, GS_PSM_CT32, 0u, 0u);
+        r.display2 = display(kSurfaceWidth, kSurfaceHeight);
+        return r;
+    };
+    const auto channelDelta = [](uint32_t a, uint32_t b) {
+        uint32_t worst = 0u;
+        for (uint32_t shift = 0u; shift < 24u; shift += 8u) {
+            const int delta = std::abs(int((a >> shift) & 255u) - int((b >> shift) & 255u));
+            worst = std::max(worst, uint32_t(delta));
+        }
+        return worst;
+    };
+    const auto pixelAt = [](const SdlGpuCapture &c, uint32_t x, uint32_t y) {
+        const uint8_t *p = c.rgba.data() + (size_t(y) * c.width + x) * 4u;
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8u) | (uint32_t(p[2]) << 16u);
+    };
+
+    std::vector<uint8_t> vram(kVramBytes);
+    backend->Initialize(vram.data(), kVramBytes);
+    const auto drawFrame = [&]() {
+        const GSDrawState state = baseState();
+        backend->Submit(spriteBatch(state, 0.0f, 0.0f, 128.0f, 64.0f, interior));
+        backend->Submit(spriteBatch(state, 0.0f, 0.0f, 1.0f, 64.0f, black));
+        backend->Submit(spriteBatch(state, 127.0f, 0.0f, 128.0f, 64.0f, black));
+        backend->Submit(spriteBatch(state, 0.0f, 0.0f, 128.0f, 1.0f, black));
+        backend->Submit(spriteBatch(state, 0.0f, 63.0f, 128.0f, 64.0f, black));
+    };
+
+    struct Scenario {
+        const char *name;
+        uint32_t scale;
+        SdlGpuFilter filter;
+        bool area;
+    };
+    const Scenario scenarios[] = {
+        {"1x nearest", 1u, SdlGpuFilter::Nearest, false},
+        {"4x bilinear area", 4u, SdlGpuFilter::Smooth, true},
+    };
+    struct Path {
+        const char *name;
+        bool dual;
+        bool gpuCompose;
+    };
+    const Path paths[] = {
+        {"native", false, true},
+        {"gpu-composed", true, true},
+        {"cpu-composed", true, false},
+    };
+    uint32_t failures = 0u;
+    for (const Scenario &scenario : scenarios) {
+        backend->setResolutionScale(scenario.scale);
+        // The first presentation applies the scale; it draws nothing.
+        setGpuCompose(true);
+        backend->Present(request(false));
+        for (const Path &path : paths) {
+            setGpuCompose(path.gpuCompose);
+            SdlGpuRect rectOff{};
+            for (const bool hide : {false, true}) {
+                dq8::gfx::SdlGpuDisplayOptions options;
+                options.aspect = SdlGpuAspect::Stretch;
+                options.filter = scenario.filter;
+                options.areaDownscale = scenario.area;
+                options.hideEdgeBorder = hide;
+                backend->setDisplayOptions(options);
+                drawFrame();
+                SdlGpuCapture shot;
+                bool captured = false;
+                backend->requestCapture(false, [&](SdlGpuCapture c) {
+                    shot = std::move(c);
+                    captured = true;
+                });
+                const dq8::gfx::SdlGpuStats before = backend->stats();
+                backend->Present(request(path.dual));
+                const dq8::gfx::SdlGpuStats after = backend->stats();
+                if (!backend->lastError().empty()) {
+                    std::fprintf(stderr, "FAIL: edge border window: backend error: %s\n",
+                                 backend->lastError().c_str());
+                    return false;
+                }
+                const bool tookPath = path.dual
+                    ? (path.gpuCompose ? after.gpuComposedPresents > before.gpuComposedPresents
+                                       : after.composedPresents > before.composedPresents)
+                    : after.nativePresents > before.nativePresents;
+                const uint32_t w = shot.width, h = shot.height;
+                if (!captured || w < 4u || h < 4u || shot.rgba.size() != size_t(w) * h * 4u) {
+                    std::fprintf(stderr, "FAIL: edge border %s %s hide=%d: no picture was captured\n",
+                                 scenario.name, path.name, hide ? 1 : 0);
+                    ++failures;
+                    continue;
+                }
+                const uint32_t edges[] = {pixelAt(shot, 0u, h / 2u), pixelAt(shot, w - 1u, h / 2u),
+                                          pixelAt(shot, w / 2u, 0u), pixelAt(shot, w / 2u, h - 1u)};
+                const uint32_t centre = pixelAt(shot, w / 2u, h / 2u);
+                bool ok = tookPath && channelDelta(centre, interior) <= 2u;
+                for (uint32_t edge : edges)
+                    ok = ok && (hide ? channelDelta(edge, interior) <= 2u : channelDelta(edge, interior) > 2u);
+                if (!hide) rectOff = backend->displayRect();
+                else if (!(backend->displayRect() == rectOff)) {
+                    std::fprintf(stderr, "FAIL: edge border %s %s: the picture rectangle changed\n",
+                                 scenario.name, path.name);
+                    ++failures;
+                }
+                if (!ok) {
+                    std::fprintf(stderr,
+                                 "FAIL: edge border %s %s hide=%d: path=%d edges=%06x %06x %06x %06x centre=%06x\n",
+                                 scenario.name, path.name, hide ? 1 : 0, tookPath ? 1 : 0, edges[0], edges[1],
+                                 edges[2], edges[3], centre);
+                    ++failures;
+                }
+            }
+        }
+    }
+    backend->setResolutionScale(1u);
+    if (failures != 0u) {
+        std::fprintf(stderr, "FAIL: edge border window: %u checks failed\n", failures);
+        return false;
+    }
+    std::printf("edge border window: ok\n");
+    return true;
+}
+
+// --- Anisotropic filter (gs_anisotropy.h, DQ8_ENABLE_ANISO) ---------------------
+//
+// The reference is a supersampled average: a pixel takes the mean of bilinear texel
+// samples over a square, on a kAnisoGrid x kAnisoGrid lattice, with the GS wrap
+// applied per texel index. The square is centred on the point the GS samples for the
+// pixel. At scale 1 that point is the pixel's integer coordinate (x, y) in the field's
+// space and the square is one pixel wide. At scale s the host sub-sample that the
+// NEAREST resolve keeps is s/2 device pixels into the native pixel (observed on this
+// GPU), which puts the point (s/2)/s native pixels in, and the square is 1/s wide.
+// Off takes one bilinear sample at that point, the aliased picture the filter exists
+// to improve on a steep plane.
+
+using Anisotropy = dq8::gfx::SdlGpuAnisotropy;
+
+constexpr uint32_t kAnisoTexels = 32u;  // a power of two, as REPEAT needs
+constexpr uint32_t kAnisoGrid = 16u;    // supersamples per pixel side in the reference
+constexpr uint32_t kWrapRepeatMode = 0u;
+constexpr uint32_t kWrapClampMode = 1u;
+constexpr uint32_t kWrapRegionClampMode = 2u;
+constexpr uint32_t kWrapRegionRepeatMode = 3u;
+constexpr uint32_t kAnisoNeutral = 0x80808080u;  // DECAL ignores the vertex colour
+
+struct AnisoTexture {
+    std::vector<uint32_t> palette;  // 256 CT32 colours
+    std::vector<uint8_t> indices;   // kAnisoTexels^2 texel indices, row-major
+};
+
+// Indices 1 and 2 form a 4-texel checker, 3 and 4 are neighbour colours for the tile
+// case, and 5 is the colour of the deferred upload. `alpha` gives the checker two alphas.
+AnisoTexture checkerTexture(bool alpha = false) {
+    AnisoTexture tex;
+    tex.palette.assign(256u, 0u);
+    tex.palette[1] = rgba(0xf0u, 0x30u, 0x20u, alpha ? 0x80u : 0xffu);
+    tex.palette[2] = rgba(0x20u, 0x40u, 0xf0u, alpha ? 0x40u : 0xffu);
+    tex.palette[3] = rgba(0x20u, 0xf0u, 0x30u, 0xffu);
+    tex.palette[4] = rgba(0xf0u, 0xf0u, 0x20u, 0xffu);
+    tex.palette[5] = rgba(0x90u, 0x10u, 0x90u, 0xffu);
+    tex.indices.resize(kAnisoTexels * kAnisoTexels);
+    for (uint32_t y = 0u; y < kAnisoTexels; ++y)
+        for (uint32_t x = 0u; x < kAnisoTexels; ++x)
+            tex.indices[y * kAnisoTexels + x] = static_cast<uint8_t>(((x >> 2u) + (y >> 2u)) & 1u ? 1u : 2u);
+    return tex;
+}
+
+// The checker inside texels 7..21 (the bounds of a sprite reading 8..20) and `outside`
+// everywhere else.
+AnisoTexture tileTexture(uint8_t outside) {
+    AnisoTexture tex = checkerTexture();
+    for (uint32_t y = 0u; y < kAnisoTexels; ++y)
+        for (uint32_t x = 0u; x < kAnisoTexels; ++x)
+            if (x < 7u || x > 21u || y < 7u || y > 21u)
+                tex.indices[y * kAnisoTexels + x] = outside;
+    return tex;
+}
+
+void writeAnisoTexture(Harness &harness, const AnisoTexture &tex) {
+    writePaletteTexture(harness, tex.palette, kAnisoTexels, kAnisoTexels,
+                        [&tex](uint32_t x, uint32_t y) -> uint32_t {
+                            return tex.indices[y * kAnisoTexels + x];
+                        });
+}
+
+// The GS CLAMP register: WMS and WMT, then the region bounds in texels at bits 4, 14, 24 and 34.
+struct AnisoWrap {
+    uint32_t wrapU = kWrapRepeatMode;
+    uint32_t wrapV = kWrapRepeatMode;
+    uint32_t minU = 0u, maxU = 0u, minV = 0u, maxV = 0u;
+    uint64_t clampWord() const {
+        return uint64_t(wrapU) | (uint64_t(wrapV) << 2u) | (uint64_t(minU) << 4u) |
+               (uint64_t(maxU) << 14u) | (uint64_t(minV) << 24u) | (uint64_t(maxV) << 34u);
+    }
+};
+
+// One texel index through a GS wrap mode, then into the texture, as gs_draw.frag does.
+int wrapIndex(int index, uint32_t mode, int regionMin, int regionMax) {
+    const int size = static_cast<int>(kAnisoTexels);
+    switch (mode) {
+    case kWrapClampMode: index = std::clamp(index, 0, size - 1); break;
+    case kWrapRegionClampMode: index = std::clamp(index, regionMin, regionMax); break;
+    case kWrapRegionRepeatMode: index = (index & regionMin) | regionMax; break;
+    default: index = index & (size - 1); break;
+    }
+    return std::clamp(index, 0, size - 1);
+}
+
+std::array<float, 3> colourOf(uint32_t pixel) {
+    return {float(pixel & 0xffu), float((pixel >> 8u) & 0xffu), float((pixel >> 16u) & 0xffu)};
+}
+
+// The bilinear sample at a texel position, taken as the GS and gs_draw.frag take it.
+std::array<float, 3> bilinearAt(const AnisoTexture &tex, const AnisoWrap &wrap, float tu, float tv) {
+    const float bu = tu - 0.5f, bv = tv - 0.5f;
+    const float floorU = std::floor(bu), floorV = std::floor(bv);
+    const int cu = static_cast<int>(floorU), cv = static_cast<int>(floorV);
+    const float fu = bu - floorU, fv = bv - floorV;
+    const auto fetch = [&](int x, int y) {
+        const int wx = wrapIndex(x, wrap.wrapU, int(wrap.minU), int(wrap.maxU));
+        const int wy = wrapIndex(y, wrap.wrapV, int(wrap.minV), int(wrap.maxV));
+        return colourOf(tex.palette[tex.indices[size_t(wy) * kAnisoTexels + size_t(wx)]]);
+    };
+    const auto c00 = fetch(cu, cv), c10 = fetch(cu + 1, cv);
+    const auto c01 = fetch(cu, cv + 1), c11 = fetch(cu + 1, cv + 1);
+    std::array<float, 3> out{};
+    for (size_t k = 0u; k < 3u; ++k) {
+        const float top = c00[k] + (c10[k] - c00[k]) * fu;
+        const float bottom = c01[k] + (c11[k] - c01[k]) * fu;
+        out[k] = top + (bottom - top) * fv;
+    }
+    return out;
+}
+
+// Texture coordinates that are affine in screen space, which is how the GS interpolates
+// s, t and q. A pixel's texel is (s/q, t/q) times the texture size.
+struct AffineStq {
+    float s0 = 0.0f, sx = 0.0f, sy = 0.0f;
+    float t0 = 0.0f, tx = 0.0f, ty = 0.0f;
+    float q0 = 1.0f, qx = 0.0f, qy = 0.0f;
+    float s(float x, float y) const { return s0 + sx * x + sy * y; }
+    float t(float x, float y) const { return t0 + tx * x + ty * y; }
+    float q(float x, float y) const { return q0 + qx * x + qy * y; }
+};
+
+// The mean over the square of side `side` whose corner is (px, py), on the kAnisoGrid lattice.
+std::array<float, 3> referenceAt(const AnisoTexture &tex, const AnisoWrap &wrap, const AffineStq &field,
+                                 float px, float py, float side) {
+    std::array<double, 3> sum{};
+    for (uint32_t j = 0u; j < kAnisoGrid; ++j) {
+        for (uint32_t i = 0u; i < kAnisoGrid; ++i) {
+            const float x = px + (float(i) + 0.5f) / float(kAnisoGrid) * side;
+            const float y = py + (float(j) + 0.5f) / float(kAnisoGrid) * side;
+            const float q = field.q(x, y);
+            const auto c = bilinearAt(tex, wrap, field.s(x, y) / q * float(kAnisoTexels),
+                                      field.t(x, y) / q * float(kAnisoTexels));
+            for (size_t k = 0u; k < 3u; ++k)
+                sum[k] += c[k];
+        }
+    }
+    const double n = double(kAnisoGrid) * double(kAnisoGrid);
+    return {float(sum[0] / n), float(sum[1] / n), float(sum[2] / n)};
+}
+
+// The grazing plane. Its top edge is far (Q 0.25) and its bottom near (Q 1), so at the top
+// a pixel's footprint is about 8 texels long along V and 1 along U.
+constexpr float kPlaneX0 = 8.0f, kPlaneY0 = 8.0f, kPlaneX1 = 120.0f, kPlaneY1 = 56.0f;
+constexpr uint32_t kInnerX0 = 10u, kInnerY0 = 10u, kInnerX1 = 118u, kInnerY1 = 54u;
+
+AffineStq grazingField() {
+    AffineStq field;
+    field.sx = 1.0f / 128.0f;  // s = x / 128
+    field.t0 = 1.0f;           // t = 1, so texel V = 32 / q
+    field.q0 = 0.125f;         // q = 0.125 + y / 64
+    field.qy = 1.0f / 64.0f;
+    return field;
+}
+
+struct AnisoFrame {
+    std::vector<uint32_t> pixels;  // kSurfaceWidth x kSurfaceHeight at native size
+    uint64_t draws = 0u;           // the backend's anisotropicDraws for the frame
+};
+
+// The state the filter takes: an indexed texture through a linear filter, STQ, and a depth
+// test that is not ALWAYS.
+GSDrawState anisoState(const AnisoWrap &wrap) {
+    GSDrawState state = paletteState(kAnisoTexels, kAnisoTexels);
+    state.prim.fst = false;
+    state.linearFilter = true;
+    state.context.test = kDepthGEqual;
+    state.context.clamp = wrap.clampWord();
+    return state;
+}
+
+void setAnisotropy(Harness &harness, Anisotropy level) {
+    dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+    options.anisotropy = level;
+    harness.gpu->setDisplayOptions(options);
+}
+
+// Returns the filter to Off, and the scale to native, when a case ends.
+struct AnisoOffOnExit {
+    explicit AnisoOffOnExit(Harness &h) : harness(h) {}
+    ~AnisoOffOnExit() {
+        setAnisotropy(harness, Anisotropy::Off);
+        harness.gpu->setResolutionScale(1u);
+    }
+    Harness &harness;
+};
+
+void beginAnisoFrame(Harness &harness, Anisotropy level, uint32_t scale, const AnisoTexture &tex) {
+    setAnisotropy(harness, level);
+    harness.gpu->setResolutionScale(scale);
+    harness.begin();
+    writeAnisoTexture(harness, tex);
+}
+
+AnisoFrame finishFrame(Harness &harness) {
+    harness.finish();
+    AnisoFrame frame;
+    frame.pixels.resize(size_t(kSurfaceWidth) * kSurfaceHeight);
+    for (uint32_t y = 0u; y < kSurfaceHeight; ++y)
+        for (uint32_t x = 0u; x < kSurfaceWidth; ++x)
+            frame.pixels[size_t(y) * kSurfaceWidth + x] = harness.gpuPixel(x, y);
+    frame.draws = harness.gpu->stats().anisotropicDraws;
+    return frame;
+}
+
+// Mean absolute error per colour channel over the rows [yFrom, yTo) of the inner area of the
+// grazing plane, or -1 when a pixel there is empty. At `scale` the reference square is the
+// pixel's sample square (see the header): side 1/scale, its corner half a side before the
+// sample point.
+double bandError(const std::vector<uint32_t> &pixels, const AnisoTexture &tex, const AnisoWrap &wrap,
+                 const AffineStq &field, uint32_t scale, uint32_t yFrom, uint32_t yTo) {
+    double total = 0.0;
+    uint64_t samples = 0u;
+    const float side = 1.0f / float(scale);
+    const float subSample = float(scale / 2u) / float(scale);  // the NEAREST resolve's sub-sample
+    for (uint32_t y = yFrom; y < yTo; ++y) {
+        for (uint32_t x = kInnerX0; x < kInnerX1; ++x) {
+            const uint32_t got = pixels[size_t(y) * kSurfaceWidth + x];
+            if ((got & 0x00ffffffu) == 0u)
+                return -1.0;
+            const auto want = referenceAt(tex, wrap, field, float(x) + subSample - 0.5f * side,
+                                          float(y) + subSample - 0.5f * side, side);
+            for (uint32_t k = 0u; k < 3u; ++k)
+                total += std::fabs(float(channel(got, 8u * k)) - want[k]);
+            samples += 3u;
+        }
+    }
+    return total / double(samples);
+}
+
+// The whole inner area of the grazing plane.
+double planeError(const std::vector<uint32_t> &pixels, const AnisoTexture &tex, const AnisoWrap &wrap,
+                  const AffineStq &field, uint32_t scale) {
+    return bandError(pixels, tex, wrap, field, scale, kInnerY0, kInnerY1);
+}
+
+GSVertex stqVertex(float x, float y, float s, float t, float q, uint32_t color) {
+    GSVertex result = vertex(x, y, 1u, color);
+    result.s = s;
+    result.t = t;
+    result.q = q;
+    return result;
+}
+
+GSVertex stqCorner(const AffineStq &field, float x, float y) {
+    return stqVertex(x, y, field.s(x, y), field.t(x, y), field.q(x, y), kAnisoNeutral);
+}
+
+GSPrimitiveBatch stqTriangle(const GSDrawState &state, const GSVertex &a, const GSVertex &b,
+                             const GSVertex &c) {
+    GSPrimitiveBatch batch{};
+    batch.vertexCount = 3u;
+    batch.vertices = {a, b, c};
+    batch.state = state;
+    batch.state.prim.type = GS_PRIM_TRIANGLE;
+    return batch;
+}
+
+// Two triangles over the screen rectangle [x0,x1) x [y0,y1), each corner taking the field.
+void submitStqQuad(Harness &harness, const GSDrawState &state, const AffineStq &field,
+                   float x0, float y0, float x1, float y1) {
+    const GSVertex a = stqCorner(field, x0, y0), b = stqCorner(field, x1, y0);
+    const GSVertex c = stqCorner(field, x1, y1), d = stqCorner(field, x0, y1);
+    harness.gpu->Submit(stqTriangle(state, a, b, c));
+    harness.gpu->Submit(stqTriangle(state, a, c, d));
+}
+
+struct PlaneRun {
+    double error = -1.0;
+    uint64_t draws = 0u;
+    bool ok = false;
+    std::vector<uint32_t> pixels;
+};
+
+PlaneRun runPlane(Harness &harness, const char *caseName, Anisotropy level, uint32_t scale,
+                  const AnisoTexture &tex, const AnisoWrap &wrap, const AffineStq &field) {
+    PlaneRun run;
+    beginAnisoFrame(harness, level, scale, tex);
+    submitStqQuad(harness, anisoState(wrap), field, kPlaneX0, kPlaneY0, kPlaneX1, kPlaneY1);
+    const AnisoFrame frame = finishFrame(harness);
+    harness.gpu->setResolutionScale(1u);
+    if (reportBackendError(harness, caseName))
+        return run;
+    run.draws = frame.draws;
+    run.pixels = frame.pixels;
+    run.error = planeError(frame.pixels, tex, wrap, field, scale);
+    if (run.error < 0.0) {
+        std::fprintf(stderr, "FAIL: %s: an empty pixel inside the plane (level %d, scale %u)\n",
+                     caseName, static_cast<int>(level), scale);
+        return run;
+    }
+    run.ok = true;
+    return run;
+}
+
+struct AnisoRect {
+    uint32_t x0, y0, x1, y1;
+};
+
+// Pixels of `a` and `b` that differ in `rect`. `drawn` counts the non-empty pixels of `a`.
+uint32_t mismatches(const AnisoFrame &a, const AnisoFrame &b, AnisoRect rect, uint32_t &drawn) {
+    uint32_t differing = 0u;
+    drawn = 0u;
+    for (uint32_t y = rect.y0; y < rect.y1; ++y) {
+        for (uint32_t x = rect.x0; x < rect.x1; ++x) {
+            const size_t i = size_t(y) * kSurfaceWidth + x;
+            if (a.pixels[i] != b.pixels[i])
+                ++differing;
+            if (a.pixels[i] != 0u)
+                ++drawn;
+        }
+    }
+    return differing;
+}
+
+// The grazing plane at every filter level: each level must draw both triangles, Off must
+// draw none, and 16x must sit closer to the reference than Off.
+bool anisoGrazingCase(Harness &harness) {
+    AnisoOffOnExit restore(harness);
+    const AnisoTexture tex = checkerTexture();
+    const AffineStq field = grazingField();
+    const AnisoWrap wrap{};
+    const Anisotropy levels[] = {Anisotropy::Off, Anisotropy::X2, Anisotropy::X4, Anisotropy::X8,
+                                 Anisotropy::X16};
+    PlaneRun runs[5];
+    for (size_t i = 0u; i < 5u; ++i) {
+        runs[i] = runPlane(harness, "anisotropic grazing", levels[i], 1u, tex, wrap, field);
+        if (!runs[i].ok)
+            return false;
+    }
+    std::printf("anisotropic grazing: MAE off=%.2f 2x=%.2f 4x=%.2f 8x=%.2f 16x=%.2f draws off=%llu 16x=%llu\n",
+                runs[0].error, runs[1].error, runs[2].error, runs[3].error, runs[4].error,
+                static_cast<unsigned long long>(runs[0].draws),
+                static_cast<unsigned long long>(runs[4].draws));
+    for (size_t i = 0u; i < 5u; ++i) {
+        const uint64_t expected = i == 0u ? 0u : 2u;
+        if (runs[i].draws != expected) {
+            std::fprintf(stderr, "FAIL: anisotropic grazing: level %zu drew %llu filtered triangles, want %llu\n",
+                         i, static_cast<unsigned long long>(runs[i].draws),
+                         static_cast<unsigned long long>(expected));
+            return false;
+        }
+    }
+    if (!(runs[4].error < runs[0].error)) {
+        std::fprintf(stderr, "FAIL: anisotropic grazing: 16x (%.2f) is not closer to the reference than off (%.2f)\n",
+                     runs[4].error, runs[0].error);
+        return false;
+    }
+    return true;
+}
+
+// The same plane at 2x, 4x and 8x resolution, each against its own reference (planeError).
+// 16x must be closer than Off at 2x and 4x. At 8x a device pixel is a sub-texel footprint,
+// so the filter takes the plain bilinear sample nearly everywhere and 16x may only match Off.
+bool anisoScaleCase(Harness &harness) {
+    AnisoOffOnExit restore(harness);
+    const AnisoTexture tex = checkerTexture();
+    const AffineStq field = grazingField();
+    const AnisoWrap wrap{};
+    for (const uint32_t scale : {2u, 4u, 8u}) {
+        const PlaneRun off = runPlane(harness, "anisotropic scale", Anisotropy::Off, scale, tex, wrap, field);
+        const PlaneRun on = runPlane(harness, "anisotropic scale", Anisotropy::X16, scale, tex, wrap, field);
+        if (!off.ok || !on.ok)
+            return false;
+        uint32_t differing = 0u;
+        for (size_t i = 0u; i < off.pixels.size(); ++i)
+            if (off.pixels[i] != on.pixels[i])
+                ++differing;
+        std::printf("anisotropic scale %ux: MAE off=%.2f 16x=%.2f differing pixels=%u draws off=%llu 16x=%llu\n",
+                    scale, off.error, on.error, differing, static_cast<unsigned long long>(off.draws),
+                    static_cast<unsigned long long>(on.draws));
+        if (off.draws != 0u || on.draws != 2u) {
+            std::fprintf(stderr, "FAIL: anisotropic scale %ux: draws off=%llu 16x=%llu, want 0 and 2\n", scale,
+                         static_cast<unsigned long long>(off.draws), static_cast<unsigned long long>(on.draws));
+            return false;
+        }
+        const bool closer = scale == 8u ? on.error <= off.error : on.error < off.error;
+        if (!closer) {
+            std::fprintf(stderr, "FAIL: anisotropic scale %ux: 16x (%.2f) is not %s off (%.2f)\n", scale,
+                         on.error, scale == 8u ? "within" : "closer than", off.error);
+            return false;
+        }
+    }
+    return true;
+}
+
+// A plane enlarged 2x: a pixel spans half a texel, so the footprint stays under one texel
+// and the filter must take the plain bilinear sample. The picture must equal Off.
+bool anisoFrontalCase(Harness &harness) {
+    AnisoOffOnExit restore(harness);
+    const AnisoTexture tex = checkerTexture();
+    AffineStq field;
+    field.sx = 1.0f / 64.0f;  // s = x / 64: half a texel per pixel
+    field.ty = 1.0f / 64.0f;  // t = y / 64
+    const AnisoWrap wrap{};
+    beginAnisoFrame(harness, Anisotropy::Off, 1u, tex);
+    submitStqQuad(harness, anisoState(wrap), field, 8.0f, 8.0f, 56.0f, 56.0f);
+    const AnisoFrame off = finishFrame(harness);
+    beginAnisoFrame(harness, Anisotropy::X16, 1u, tex);
+    submitStqQuad(harness, anisoState(wrap), field, 8.0f, 8.0f, 56.0f, 56.0f);
+    const AnisoFrame on = finishFrame(harness);
+    if (reportBackendError(harness, "anisotropic frontal"))
+        return false;
+    uint32_t drawn = 0u;
+    const uint32_t differing = mismatches(off, on, {8u, 8u, 56u, 56u}, drawn);
+    std::printf("anisotropic frontal: drawn=%u differing=%u draws 16x=%llu\n", drawn, differing,
+                static_cast<unsigned long long>(on.draws));
+    if (drawn != 48u * 48u || differing != 0u) {
+        std::fprintf(stderr, "FAIL: anisotropic frontal: %u of %u pixels differ from Off\n", differing, drawn);
+        return false;
+    }
+    return true;
+}
+
+// FST coordinates are not STQ, so the filter does not apply: a sprite and a triangle read
+// with FST must be the same at 16x as at Off, and draw nothing anisotropically.
+bool anisoFstCase(Harness &harness) {
+    AnisoOffOnExit restore(harness);
+    const AnisoTexture tex = checkerTexture();
+    const auto render = [&](Anisotropy level) {
+        beginAnisoFrame(harness, level, 1u, tex);
+        GSDrawState state = anisoState(AnisoWrap{});
+        state.prim.fst = true;
+        harness.gpu->Submit(texelSprite(state, 8.0f, 8.0f, 40.0f, 40.0f, 16.0f, 16.0f));
+        GSPrimitiveBatch triangle = triangleBatch(state, 60.0f, 8.0f, 120.0f, 8.0f, 120.0f, 56.0f,
+                                                  kAnisoNeutral);
+        triangle.vertices[1].u = static_cast<uint16_t>(256u);
+        triangle.vertices[2].u = static_cast<uint16_t>(256u);
+        triangle.vertices[2].v = static_cast<uint16_t>(256u);
+        harness.gpu->Submit(triangle);
+        return finishFrame(harness);
+    };
+    const AnisoFrame off = render(Anisotropy::Off);
+    const AnisoFrame on = render(Anisotropy::X16);
+    if (reportBackendError(harness, "anisotropic fst"))
+        return false;
+    uint32_t drawn = 0u;
+    const uint32_t differing = mismatches(off, on, {0u, 0u, kSurfaceWidth, kSurfaceHeight}, drawn);
+    std::printf("anisotropic fst: drawn=%u differing=%u draws off=%llu 16x=%llu\n", drawn, differing,
+                static_cast<unsigned long long>(off.draws), static_cast<unsigned long long>(on.draws));
+    if (drawn == 0u || differing != 0u || off.draws != 0u || on.draws != 0u) {
+        std::fprintf(stderr, "FAIL: anisotropic fst: differing=%u draws 16x=%llu, want 0 and 0\n", differing,
+                     static_cast<unsigned long long>(on.draws));
+        return false;
+    }
+    return true;
+}
+
+// A small grazing quad reads texels 8..20 of a texture whose other texels are a contrasting
+// colour. The taps stop at the sprite's bounds (texels 7..21), so the quad must not change
+// when those outside texels change. A REPEAT quad first makes the cache hold the whole
+// texture, so an outside texel that a tap reads would show.
+bool anisoTileCase(Harness &harness) {
+    AnisoOffOnExit restore(harness);
+    AffineStq field;
+    field.s0 = -0.0625f;   // s = x / 64 - 1/16: texel U 8 at x 20, 20 at x 44
+    field.sx = 1.0f / 64.0f;
+    field.t0 = -2.5625f;   // t = 3y / 32 - 82 / 32: texel V 8 at y 30, 20 at y 34
+    field.ty = 3.0f / 32.0f;
+    const AnisoWrap clamp{kWrapClampMode, kWrapClampMode};
+    const auto render = [&](Anisotropy level, uint8_t outside) {
+        beginAnisoFrame(harness, level, 1u, tileTexture(outside));
+        submitStqQuad(harness, anisoState(AnisoWrap{}), grazingField(), 0.0f, 0.0f, 6.0f, 6.0f);
+        submitStqQuad(harness, anisoState(clamp), field, 20.0f, 30.0f, 44.0f, 34.0f);
+        return finishFrame(harness);
+    };
+    const AnisoFrame onA = render(Anisotropy::X16, 3u);
+    const AnisoFrame onB = render(Anisotropy::X16, 4u);
+    const AnisoFrame offA = render(Anisotropy::Off, 3u);
+    const AnisoFrame offB = render(Anisotropy::Off, 4u);
+    if (reportBackendError(harness, "anisotropic tile"))
+        return false;
+    const AnisoRect quad{20u, 30u, 44u, 34u};
+    // The control: the REPEAT quad reads every texel, so the outside texels must show there.
+    // Without that, equal quads would prove nothing about the bounds.
+    const AnisoRect control{0u, 0u, 6u, 6u};
+    uint32_t drawnOn = 0u, drawnOff = 0u, drawnControl = 0u;
+    const uint32_t differingOn = mismatches(onA, onB, quad, drawnOn);
+    const uint32_t differingOff = mismatches(offA, offB, quad, drawnOff);
+    const uint32_t controlDiffering = mismatches(onA, onB, control, drawnControl);
+    std::printf("anisotropic tile: drawn=%u differing 16x=%u off=%u control=%u draws 16x=%llu/%llu off=%llu\n",
+                drawnOn, differingOn, differingOff, controlDiffering, static_cast<unsigned long long>(onA.draws),
+                static_cast<unsigned long long>(onB.draws), static_cast<unsigned long long>(offA.draws));
+    if (controlDiffering == 0u) {
+        std::fprintf(stderr, "FAIL: anisotropic tile: the control shows no outside texel, the check proves nothing\n");
+        return false;
+    }
+    if (drawnOn == 0u || drawnOff == 0u || differingOn != 0u || differingOff != 0u || onA.draws != 4u ||
+        onB.draws != 4u || offA.draws != 0u) {
+        std::fprintf(stderr, "FAIL: anisotropic tile: the quad depends on texels outside its bounds\n");
+        return false;
+    }
+    return true;
+}
+
+// The wrap cases' texture: the checker with one more term, bit 4 of the texel column. The plain
+// checker repeats every 16 texels, so REGION_REPEAT (an offset of 16 for the masked texels)
+// would draw exactly as REPEAT does.
+AnisoTexture wrapTexture() {
+    AnisoTexture tex = checkerTexture();
+    for (uint32_t y = 0u; y < kAnisoTexels; ++y)
+        for (uint32_t x = 0u; x < kAnisoTexels; ++x)
+            tex.indices[y * kAnisoTexels + x] =
+                static_cast<uint8_t>((((x >> 2u) + (y >> 2u) + (x >> 4u)) & 1u) ? 1u : 2u);
+    return tex;
+}
+
+// The wrap plane. Its texel V runs from 6 at the bottom to 120 at the top, so the top rows
+// pass the texture's edge at 31 (CLAMP and REPEAT differ there) and the region's bounds, and
+// the texels of the region and the wrap are all read. The footprint is up to 47.5 texels
+// along V. (The grazing plane has V from 32 up, so CLAMP and REGION_* would read one edge texel.)
+AffineStq wrapField() {
+    AffineStq field;
+    field.sx = 1.0f / 2560.0f;                   // s = x / 2560: texel U from 2 to 30 at the top
+    field.t0 = 0.1875f;                          // t = 3/16, so texel V = 6 / q
+    field.q0 = 0.05f - 8.0f * (0.95f / 48.0f);   // q = 0.05 at y = 8 and 1 at y = 56
+    field.qy = 0.95f / 48.0f;
+    return field;
+}
+
+// Each GS wrap mode on the wrap plane: the taps must wrap, clamp or repeat within the region
+// as the GS does, so 16x stays closer to the reference than Off.
+bool anisoWrapCase(Harness &harness) {
+    AnisoOffOnExit restore(harness);
+    const AnisoTexture tex = wrapTexture();
+    const AffineStq field = wrapField();
+    const AnisoWrap variants[] = {
+        {kWrapRepeatMode, kWrapRepeatMode},
+        {kWrapClampMode, kWrapClampMode},
+        {kWrapRegionClampMode, kWrapRegionClampMode, 4u, 20u, 4u, 20u},
+        {kWrapRegionRepeatMode, kWrapRegionRepeatMode, 0x0fu, 0x10u, 0x0fu, 0x10u},
+    };
+    const char *names[] = {"REPEAT", "CLAMP", "REGION_CLAMP", "REGION_REPEAT"};
+    // Every mode runs, so a failing mode does not hide the others.
+    bool ok = true;
+    PlaneRun repeatOff;
+    for (size_t i = 0u; i < 4u; ++i) {
+        const PlaneRun off = runPlane(harness, "anisotropic wrap", Anisotropy::Off, 1u, tex, variants[i], field);
+        const PlaneRun on = runPlane(harness, "anisotropic wrap", Anisotropy::X16, 1u, tex, variants[i], field);
+        if (!off.ok || !on.ok)
+            return false;
+        if (i == 0u)
+            repeatOff = off;
+        if (i == 1u || i == 3u) {
+            // The controls: CLAMP and REGION_REPEAT must draw differently from REPEAT here,
+            // or those modes are not tested.
+            uint32_t differing = 0u;
+            for (size_t p = 0u; p < off.pixels.size(); ++p)
+                if (off.pixels[p] != repeatOff.pixels[p])
+                    ++differing;
+            std::printf("anisotropic wrap control: REPEAT and %s differ in %u pixels (Off)\n", names[i], differing);
+            if (differing == 0u) {
+                std::fprintf(stderr, "FAIL: anisotropic wrap: %s draws as REPEAT, the case proves nothing\n", names[i]);
+                ok = false;
+            }
+        }
+        std::printf("anisotropic wrap %s: MAE off=%.2f 16x=%.2f draws 16x=%llu\n", names[i], off.error,
+                    on.error, static_cast<unsigned long long>(on.draws));
+        if (off.draws != 0u || on.draws != 2u) {
+            std::fprintf(stderr, "FAIL: anisotropic wrap %s: draws off=%llu 16x=%llu, want 0 and 2\n", names[i],
+                         static_cast<unsigned long long>(off.draws), static_cast<unsigned long long>(on.draws));
+            ok = false;
+        }
+        if (!(on.error < off.error)) {
+            std::fprintf(stderr, "FAIL: anisotropic wrap %s: 16x (%.2f) is not closer than off (%.2f)\n",
+                         names[i], on.error, off.error);
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+// The filter changes colour only: each pixel's alpha at 16x equals its alpha at Off.
+bool anisoAlphaCase(Harness &harness) {
+    AnisoOffOnExit restore(harness);
+    const AnisoTexture tex = checkerTexture(true);
+    const AffineStq field = grazingField();
+    const AnisoWrap wrap{};
+    beginAnisoFrame(harness, Anisotropy::Off, 1u, tex);
+    submitStqQuad(harness, anisoState(wrap), field, kPlaneX0, kPlaneY0, kPlaneX1, kPlaneY1);
+    const AnisoFrame off = finishFrame(harness);
+    beginAnisoFrame(harness, Anisotropy::X16, 1u, tex);
+    submitStqQuad(harness, anisoState(wrap), field, kPlaneX0, kPlaneY0, kPlaneX1, kPlaneY1);
+    const AnisoFrame on = finishFrame(harness);
+    if (reportBackendError(harness, "anisotropic alpha"))
+        return false;
+    uint32_t differentAlpha = 0u, differentColour = 0u;
+    for (size_t i = 0u; i < off.pixels.size(); ++i) {
+        if ((off.pixels[i] >> 24u) != (on.pixels[i] >> 24u))
+            ++differentAlpha;
+        if ((off.pixels[i] & 0x00ffffffu) != (on.pixels[i] & 0x00ffffffu))
+            ++differentColour;
+    }
+    std::printf("anisotropic alpha: differing alpha=%u differing colour=%u draws 16x=%llu\n", differentAlpha,
+                differentColour, static_cast<unsigned long long>(on.draws));
+    if (differentAlpha != 0u || differentColour == 0u || on.draws != 2u) {
+        std::fprintf(stderr, "FAIL: anisotropic alpha: alpha differs %u pixels, colour differs %u, draws %llu\n",
+                     differentAlpha, differentColour, static_cast<unsigned long long>(on.draws));
+        return false;
+    }
+    return true;
+}
+
+// The level changes between two draws of one state while the first is still in the open
+// batch. The second draw must take the level it was submitted with, in every direction
+// between Off, 4x and 16x.
+bool anisoMidBatchCase(Harness &harness) {
+    AnisoOffOnExit restore(harness);
+    const AnisoTexture tex = checkerTexture();
+    const AffineStq field = grazingField();
+    const GSDrawState state = anisoState(AnisoWrap{});
+    const auto leftPlane = [&]() {
+        submitStqQuad(harness, state, field, 4.0f, 8.0f, 60.0f, 56.0f);
+    };
+    const auto rightPlane = [&]() {
+        submitStqQuad(harness, state, field, 68.0f, 8.0f, 124.0f, 56.0f);
+    };
+    const auto alone = [&](Anisotropy level) {
+        beginAnisoFrame(harness, level, 1u, tex);
+        rightPlane();
+        return finishFrame(harness);
+    };
+    const auto mixed = [&](Anisotropy first, Anisotropy second) {
+        beginAnisoFrame(harness, first, 1u, tex);
+        leftPlane();
+        setAnisotropy(harness, second);
+        rightPlane();
+        return finishFrame(harness);
+    };
+    const AnisoFrame offAlone = alone(Anisotropy::Off);
+    const AnisoFrame x4Alone = alone(Anisotropy::X4);
+    const AnisoFrame onAlone = alone(Anisotropy::X16);
+    const AnisoFrame onThenOff = mixed(Anisotropy::X16, Anisotropy::Off);
+    const AnisoFrame offThenOn = mixed(Anisotropy::Off, Anisotropy::X16);
+    const AnisoFrame onThenX4 = mixed(Anisotropy::X16, Anisotropy::X4);
+    const AnisoFrame x4ThenOn = mixed(Anisotropy::X4, Anisotropy::X16);
+    if (reportBackendError(harness, "anisotropic mid-batch"))
+        return false;
+    const AnisoRect right{64u, 0u, kSurfaceWidth, kSurfaceHeight};
+    uint32_t drawnOnOff = 0u, drawnOffOn = 0u, drawnOnX4 = 0u, drawnX4On = 0u, drawnControl = 0u;
+    const uint32_t differingOnOff = mismatches(onThenOff, offAlone, right, drawnOnOff);
+    const uint32_t differingOffOn = mismatches(offThenOn, onAlone, right, drawnOffOn);
+    const uint32_t differingOnX4 = mismatches(onThenX4, x4Alone, right, drawnOnX4);
+    const uint32_t differingX4On = mismatches(x4ThenOn, onAlone, right, drawnX4On);
+    // The control: the level must change the right plane at all, or matching proves nothing.
+    // 4x and 16x must differ there too, or the 4x cases prove nothing.
+    const uint32_t controlDiffering = mismatches(onAlone, offAlone, right, drawnControl);
+    uint32_t drawnControlX4 = 0u;
+    const uint32_t controlX4 = mismatches(x4Alone, onAlone, right, drawnControlX4);
+    std::printf("anisotropic mid-batch: 16x->off differing=%u draws=%llu; off->16x differing=%u draws=%llu; "
+                "16x->4x differing=%u draws=%llu; 4x->16x differing=%u draws=%llu; "
+                "control (16x vs off alone) differing=%u; control (4x vs 16x alone) differing=%u\n",
+                differingOnOff, static_cast<unsigned long long>(onThenOff.draws), differingOffOn,
+                static_cast<unsigned long long>(offThenOn.draws), differingOnX4,
+                static_cast<unsigned long long>(onThenX4.draws), differingX4On,
+                static_cast<unsigned long long>(x4ThenOn.draws), controlDiffering, controlX4);
+    if (controlDiffering == 0u || controlX4 == 0u || drawnOnOff == 0u || drawnOffOn == 0u ||
+        drawnOnX4 == 0u || drawnX4On == 0u) {
+        std::fprintf(stderr, "FAIL: anisotropic mid-batch: the level does not change the plane, the check proves nothing\n");
+        return false;
+    }
+    if (differingOnOff != 0u || differingOffOn != 0u || differingOnX4 != 0u || differingX4On != 0u ||
+        onThenOff.draws != 2u || offThenOn.draws != 2u || onThenX4.draws != 4u || x4ThenOn.draws != 4u) {
+        std::fprintf(stderr, "FAIL: anisotropic mid-batch: a draw after the level change took the old level\n");
+        return false;
+    }
+    return true;
+}
+
+// A host upload of one index into the texture rectangle at (x0, y0), w x h, as a transfer.
+void uploadIndexRect(Harness &harness, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, uint8_t index) {
+    GSTransferCommand command{};
+    command.direction = 0u;
+    command.bitbltbuf.dbp = kSmoothTextureBlock;
+    command.bitbltbuf.dbw = 1u;
+    command.bitbltbuf.dpsm = GS_PSM_T8;
+    command.trxpos.dsax = static_cast<uint16_t>(x0);
+    command.trxpos.dsay = static_cast<uint16_t>(y0);
+    command.trxreg.rrw = static_cast<uint16_t>(w);
+    command.trxreg.rrh = static_cast<uint16_t>(h);
+    const std::vector<uint8_t> payload(size_t(w) * h, index);
+    harness.gpu->BeginTransfer(command);
+    for (size_t offset = 0u; offset < payload.size();) {
+        const size_t count = std::min<size_t>(71u, payload.size() - offset);
+        harness.gpu->UploadImage(payload.data() + offset, static_cast<uint32_t>(count));
+        offset += count;
+    }
+}
+
+// A host upload between two identical quads, into texel rows 19 to 31, which lie past the first
+// quad's texel rectangle along V, the direction the taps run. The first quad spans V 2 to 17
+// (rows 30 to 31.25), so its rectangle is V 1 to 18. Row 31 has V 14: its taps without the limit
+// run 12 texels along V, from 8.5 to 19.5, and read texel 19, which the upload changed. With the
+// limit they run from 9.875 to 18.125 and read no texel past 18, so the second quad must match
+// the first. The second quad is drawn after the upload, so an unlimited read would see the
+// uploaded texels. The control draws the same quads REPEAT with no limit: row 31 must show the
+// upload, which is what the unlimited taps read.
+bool anisoDeferredUploadCase(Harness &harness) {
+    AnisoOffOnExit restore(harness);
+    const AnisoTexture tex = checkerTexture();
+    // Texel U = x / 2 - 8 and V = 12 y - 358: row 30 is V 2 and row 31 is V 14. The second quad
+    // is the same texels 20 rows lower.
+    AffineStq first;
+    first.s0 = -0.25f;
+    first.sx = 1.0f / 64.0f;
+    first.t0 = -11.1875f;
+    first.ty = 0.375f;
+    AffineStq second = first;
+    second.t0 -= 20.0f * second.ty;
+    const AnisoWrap clamp{kWrapClampMode, kWrapClampMode};
+    const AnisoWrap repeat{};
+    // The upload covers texel rows 19 to 31 across the whole width, between the two quads.
+    const auto render = [&](const AnisoWrap &wrap) {
+        beginAnisoFrame(harness, Anisotropy::X16, 1u, tex);
+        submitStqQuad(harness, anisoState(wrap), first, 20.0f, 30.0f, 44.0f, 31.25f);
+        uploadIndexRect(harness, 0u, 19u, 32u, 13u, 5u);
+        submitStqQuad(harness, anisoState(wrap), second, 20.0f, 50.0f, 44.0f, 51.25f);
+        return finishFrame(harness);
+    };
+    // Rows y and y + 20 of the same frame, for y from yFrom up to yTo, over columns 20 to 43.
+    const auto compare = [](const AnisoFrame &frame, uint32_t yFrom, uint32_t yTo, uint32_t &drawn) {
+        uint32_t differing = 0u;
+        drawn = 0u;
+        for (uint32_t y = yFrom; y < yTo; ++y) {
+            for (uint32_t x = 20u; x < 44u; ++x) {
+                const uint32_t a = frame.pixels[size_t(y) * kSurfaceWidth + x];
+                const uint32_t b = frame.pixels[size_t(y + 20u) * kSurfaceWidth + x];
+                if (a != b)
+                    ++differing;
+                if (a != 0u)
+                    ++drawn;
+            }
+        }
+        return differing;
+    };
+    const AnisoFrame frame = render(clamp);
+    const AnisoFrame control = render(repeat);
+    if (reportBackendError(harness, "anisotropic deferred upload"))
+        return false;
+    uint32_t drawn = 0u, drawnControl = 0u, drawnControlRow30 = 0u;
+    const uint32_t differing = compare(frame, 30u, 32u, drawn);
+    const uint32_t controlDiffering = compare(control, 31u, 32u, drawnControl);
+    const uint32_t controlRow30 = compare(control, 30u, 31u, drawnControlRow30);
+    std::printf("anisotropic deferred upload: drawn=%u differing=%u draws=%llu; "
+                "control (REPEAT, no limit) row 31 differing=%u, row 30 differing=%u\n",
+                drawn, differing, static_cast<unsigned long long>(frame.draws), controlDiffering, controlRow30);
+    if (controlDiffering == 0u) {
+        std::fprintf(stderr, "FAIL: anisotropic deferred upload: the upload is not within the unlimited taps, the check proves nothing\n");
+        return false;
+    }
+    if (drawn != 48u || differing != 0u || frame.draws != 4u) {
+        std::fprintf(stderr, "FAIL: anisotropic deferred upload: drawn %u of 48, the second quad differs in %u pixels (draws %llu)\n",
+                     drawn, differing, static_cast<unsigned long long>(frame.draws));
+        return false;
+    }
+    return true;
+}
+
+// The subdivided plane's field: U is the constant 18, and V runs 6 texels per row, from 1.5 at
+// the top row to 31.5 at the bottom (q = 1). The footprint is 6 texels along V, so the filter
+// takes six taps. U 18 sits inside the column band 16..19: at U 16 the bilinear pair straddles
+// two bands of opposite colour and the plane would come out a constant mix whatever V does.
+AffineStq subdividedField() {
+    AffineStq field;
+    field.s0 = 18.0f / 32.0f;   // s = 18/32: U = 32 s = 18
+    field.t0 = -46.5f / 32.0f;  // t = (6y - 46.5) / 32: V = 6(y - 8) + 1.5
+    field.ty = 6.0f / 32.0f;
+    return field;
+}
+
+// The centre probe: the checker in red and blue, and in green a ramp of 8 per texel row. The
+// ramp is linear, so the mean of symmetric taps reads back the centre row, and the green of a
+// filtered sample shows where its taps were centred. Each index is 2 * row + the checker bit.
+// The palette writer puts entry k at k, but the texture cache reads index j from entry j with
+// bits 3 and 4 swapped (CSM1). The probe's indices reach 63, so entry k holds the colour of
+// index k with those bits swapped, as writeHdIndexedTexture does; the two swaps cancel.
+AnisoTexture probeTexture() {
+    AnisoTexture tex;
+    tex.palette.assign(256u, 0u);
+    tex.indices.resize(kAnisoTexels * kAnisoTexels);
+    for (uint32_t y = 0u; y < kAnisoTexels; ++y) {
+        for (uint32_t x = 0u; x < kAnisoTexels; ++x) {
+            const uint32_t bit = ((x >> 2u) + (y >> 2u)) & 1u;
+            tex.indices[y * kAnisoTexels + x] = static_cast<uint8_t>(2u * y + bit);
+        }
+    }
+    for (uint32_t k = 0u; k < 2u * kAnisoTexels; ++k) {
+        const uint32_t index = (k & ~0x18u) | ((k & 0x08u) << 1u) | ((k & 0x10u) >> 1u);
+        const uint32_t row = index >> 1u;
+        const uint32_t bit = index & 1u;
+        tex.palette[k] = rgba(bit != 0u ? 0xf0u : 0x20u, static_cast<uint8_t>(8u * row), 0x40u, 0xffu);
+    }
+    return tex;
+}
+
+// The mean green of the inner columns of row y.
+double greenAverage(const std::vector<uint32_t> &pixels, uint32_t y) {
+    double total = 0.0;
+    uint32_t count = 0u;
+    for (uint32_t x = kInnerX0; x < kInnerX1; ++x) {
+        total += channel(pixels[size_t(y) * kSurfaceWidth + x], 8u);
+        ++count;
+    }
+    return total / double(count);
+}
+
+// The six-row plane cut at row 10 into two strips of two triangles each. The backend sees each
+// triangle as its own draw with its own texel rectangle, so the seam is where the rectangle
+// changes. A row is sampled at its own integer coordinate, which for row 10 is the top edge of
+// the lower strip: its taps reach 3 texels up, past that strip's rectangle, and the limit cuts
+// them to 1 texel either side. The rows at the seam (8 to 10) must be closer to the reference at
+// 16x than Off, or the filter jumps there. The centre probe checks the centre itself: the green
+// of a filtered sample must stay at the green of the unfiltered sample on the same rows.
+bool anisoSubdividedCase(Harness &harness) {
+    AnisoOffOnExit restore(harness);
+    const AnisoTexture tex = checkerTexture();
+    const AnisoTexture probe = probeTexture();
+    const AffineStq field = subdividedField();
+    const AnisoWrap clamp{kWrapClampMode, kWrapClampMode};
+    const GSDrawState state = anisoState(clamp);
+    const float edges[] = {8.0f, 10.0f, 13.0f};
+    const auto render = [&](const AnisoTexture &texture, Anisotropy level, bool strips) {
+        beginAnisoFrame(harness, level, 1u, texture);
+        if (strips) {
+            for (size_t k = 0u; k < 2u; ++k)
+                submitStqQuad(harness, state, field, kPlaneX0, edges[k], kPlaneX1, edges[k + 1u]);
+        } else {
+            submitStqQuad(harness, state, field, kPlaneX0, edges[0], kPlaneX1, edges[2]);
+        }
+        return finishFrame(harness);
+    };
+    const AnisoFrame off = render(tex, Anisotropy::Off, false);
+    const AnisoFrame single = render(tex, Anisotropy::X16, false);
+    const AnisoFrame strips = render(tex, Anisotropy::X16, true);
+    const AnisoFrame probeOff = render(probe, Anisotropy::Off, true);
+    const AnisoFrame probeOn = render(probe, Anisotropy::X16, true);
+    if (reportBackendError(harness, "anisotropic subdivided"))
+        return false;
+    // The plane's rows 10 to 12 are the error area: the rows 8 to 10 hold the seam.
+    const double offError = bandError(off.pixels, tex, clamp, field, 1u, 10u, 13u);
+    const double singleError = bandError(single.pixels, tex, clamp, field, 1u, 10u, 13u);
+    const double stripError = bandError(strips.pixels, tex, clamp, field, 1u, 10u, 13u);
+    const double offSeam = bandError(off.pixels, tex, clamp, field, 1u, 8u, 11u);
+    const double singleSeam = bandError(single.pixels, tex, clamp, field, 1u, 8u, 11u);
+    const double stripSeam = bandError(strips.pixels, tex, clamp, field, 1u, 8u, 11u);
+    if (offError < 0.0 || singleError < 0.0 || stripError < 0.0 || offSeam < 0.0 || singleSeam < 0.0 ||
+        stripSeam < 0.0) {
+        std::fprintf(stderr, "FAIL: anisotropic subdivided: an empty pixel inside the plane\n");
+        return false;
+    }
+    const AnisoRect band{8u, 8u, 120u, 13u};
+    uint32_t drawn = 0u, drawnStrips = 0u;
+    // The control: the filter must act on this plane at all, or matching proves nothing.
+    const uint32_t differingSingle = mismatches(off, single, band, drawn);
+    // The seam's effect: the strips take their own rectangles, so their pixels may differ.
+    const uint32_t differingStrips = mismatches(single, strips, band, drawnStrips);
+    std::printf("anisotropic subdivided: MAE off=%.2f 16x quad=%.2f 16x strips=%.2f; "
+                "seam rows off=%.2f 16x quad=%.2f 16x strips=%.2f; differing quad/off=%u quad/strips=%u "
+                "draws quad=%llu strips=%llu\n",
+                offError, singleError, stripError, offSeam, singleSeam, stripSeam, differingSingle,
+                differingStrips, static_cast<unsigned long long>(single.draws),
+                static_cast<unsigned long long>(strips.draws));
+    if (differingSingle == 0u) {
+        std::fprintf(stderr, "FAIL: anisotropic subdivided: the filter does not act on this plane, the case proves nothing\n");
+        return false;
+    }
+    if (single.draws != 2u || strips.draws != 4u) {
+        std::fprintf(stderr, "FAIL: anisotropic subdivided: draws quad=%llu strips=%llu, want 2 and 4\n",
+                     static_cast<unsigned long long>(single.draws), static_cast<unsigned long long>(strips.draws));
+        return false;
+    }
+    if (!(stripSeam < offSeam)) {
+        std::fprintf(stderr, "FAIL: anisotropic subdivided: 16x at the strip seams (%.2f) is not closer than off (%.2f)\n",
+                     stripSeam, offSeam);
+        return false;
+    }
+    if (!(stripError < offError)) {
+        std::fprintf(stderr, "FAIL: anisotropic subdivided: 16x strips (%.2f) is not closer than off (%.2f)\n",
+                     stripError, offError);
+        return false;
+    }
+    // The centre probe. Rows 9 to 11 straddle the seam; the probe's green ramp must span them,
+    // or a flat result would prove nothing about the centre.
+    double greenDrift = 0.0;
+    for (uint32_t y = 9u; y < 12u; ++y) {
+        const double drift = std::fabs(greenAverage(probeOn.pixels, y) - greenAverage(probeOff.pixels, y));
+        if (drift > greenDrift)
+            greenDrift = drift;
+    }
+    const double rampSpan = greenAverage(probeOff.pixels, 11u) - greenAverage(probeOff.pixels, 9u);
+    std::printf("anisotropic subdivided centre probe: green drift 16x strips vs off=%.2f; "
+                "off green rows 9/10/11=%.1f/%.1f/%.1f\n",
+                greenDrift, greenAverage(probeOff.pixels, 9u), greenAverage(probeOff.pixels, 10u),
+                greenAverage(probeOff.pixels, 11u));
+    if (rampSpan < 64.0) {
+        std::fprintf(stderr, "FAIL: anisotropic subdivided: the centre probe's green ramp is flat (%.1f), the check proves nothing\n",
+                     rampSpan);
+        return false;
+    }
+    if (greenDrift > 2.0) {
+        std::fprintf(stderr, "FAIL: anisotropic subdivided: the filtered centre moves at the seam (green drift %.2f)\n",
+                     greenDrift);
+        return false;
+    }
+    return true;
+}
+
+// A frontal plane minified 2x in both directions. Its footprint is isotropic at two texels, so
+// the filter takes one tap at the pixel centre, the bilinear sample itself: 16x must equal Off.
+bool anisoMinifiedFrontalCase(Harness &harness) {
+    AnisoOffOnExit restore(harness);
+    const AnisoTexture tex = checkerTexture();
+    AffineStq field;
+    field.sx = 1.0f / 16.0f;  // s = x / 16: two texels per pixel across
+    field.ty = 1.0f / 16.0f;  // t = y / 16: and down
+    const AnisoWrap wrap{};
+    beginAnisoFrame(harness, Anisotropy::Off, 1u, tex);
+    submitStqQuad(harness, anisoState(wrap), field, 8.0f, 8.0f, 56.0f, 56.0f);
+    const AnisoFrame off = finishFrame(harness);
+    beginAnisoFrame(harness, Anisotropy::X16, 1u, tex);
+    submitStqQuad(harness, anisoState(wrap), field, 8.0f, 8.0f, 56.0f, 56.0f);
+    const AnisoFrame on = finishFrame(harness);
+    if (reportBackendError(harness, "anisotropic minified frontal"))
+        return false;
+    uint32_t drawn = 0u;
+    const uint32_t differing = mismatches(off, on, {8u, 8u, 56u, 56u}, drawn);
+    std::printf("anisotropic minified frontal: drawn=%u differing=%u draws 16x=%llu\n", drawn, differing,
+                static_cast<unsigned long long>(on.draws));
+    if (drawn != 48u * 48u || differing != 0u || on.draws != 2u) {
+        std::fprintf(stderr, "FAIL: anisotropic minified frontal: %u of %u pixels differ from Off (draws %llu)\n",
+                     differing, drawn, static_cast<unsigned long long>(on.draws));
+        return false;
+    }
+    return true;
+}
+
+// The render target case's texture: CT32 at the target page, read as a 32 x 32 texture.
+GSDrawState targetState(const AnisoWrap &wrap, uint64_t test) {
+    GSDrawState state = baseState();
+    state.prim.tme = true;
+    state.prim.fst = false;
+    state.linearFilter = true;
+    state.context.tex0.tbp0 = kSmoothTargetPage << 5u;
+    state.context.tex0.tbw = 2u;
+    state.context.tex0.psm = GS_PSM_CT32;
+    state.context.tex0.tfx = 1u;
+    state.context.tex0.tcc = 1u;
+    state.textureWidth = 32u;
+    state.textureHeight = 32u;
+    state.context.clamp = wrap.clampWord();
+    state.context.test = test;
+    return state;
+}
+
+// A plane that reads a render target. The texture is not from the cache, so no draw may take
+// the filter: 16x must equal Off, with a zero draw count. With `alphaTest` the alpha test
+// rejects the target's 0x40 texels, and that must be the same at both levels.
+bool renderTargetFilterCase(Harness &harness, bool alphaTest, const char *label) {
+    AnisoOffOnExit restore(harness);
+    const AnisoWrap wrap{};
+    // ATE on, ATST GEQUAL (5) against 0x60: texel alpha 0x40 fails, 0x80 passes.
+    const uint64_t test = kDepthGEqual | (alphaTest ? (1ull | (5ull << 1u) | (0x60ull << 4u)) : 0ull);
+    const AffineStq field = grazingField();
+    const AnisoRect plane{8u, 8u, 120u, 56u};
+    const auto render = [&](Anisotropy level) {
+        beginAnisoFrame(harness, level, 1u, checkerTexture());
+        // The target: 4 x 4 pixel cells over 32 x 32, with colours and alphas that vary by cell.
+        GSDrawState target = baseState();
+        target.context.frame.fbp = kSmoothTargetPage;
+        for (uint32_t cy = 0u; cy < 8u; ++cy) {
+            for (uint32_t cx = 0u; cx < 8u; ++cx) {
+                const uint8_t alpha = ((cx + cy) & 1u) != 0u ? 0x80u : 0x40u;
+                harness.gpu->Submit(spriteBatch(
+                    target, cx * 4.0f, cy * 4.0f, cx * 4.0f + 4.0f, cy * 4.0f + 4.0f,
+                    rgba(static_cast<uint8_t>(cx * 32u), static_cast<uint8_t>(cy * 32u),
+                         static_cast<uint8_t>((cx ^ cy) * 16u), alpha)));
+            }
+        }
+        submitStqQuad(harness, targetState(wrap, test), field, kPlaneX0, kPlaneY0, kPlaneX1, kPlaneY1);
+        return finishFrame(harness);
+    };
+    const AnisoFrame off = render(Anisotropy::Off);
+    const AnisoFrame on = render(Anisotropy::X16);
+    if (reportBackendError(harness, label))
+        return false;
+    uint32_t drawn = 0u;
+    const uint32_t differing = mismatches(off, on, plane, drawn);
+    // The control: the target must vary across the plane, or matching proves nothing. With the
+    // alpha test on, it must also reject part of the plane.
+    uint32_t reference = 0u, varied = 0u;
+    for (uint32_t y = plane.y0; y < plane.y1; ++y) {
+        for (uint32_t x = plane.x0; x < plane.x1; ++x) {
+            const uint32_t pixel = on.pixels[size_t(y) * kSurfaceWidth + x];
+            if (pixel == 0u)
+                continue;
+            if (reference == 0u)
+                reference = pixel;
+            else if (pixel != reference)
+                ++varied;
+        }
+    }
+    const uint32_t area = (plane.x1 - plane.x0) * (plane.y1 - plane.y0);
+    std::printf("%s: drawn=%u of %u differing=%u varied=%u draws off=%llu 16x=%llu\n", label, drawn, area,
+                differing, varied, static_cast<unsigned long long>(off.draws),
+                static_cast<unsigned long long>(on.draws));
+    if (varied == 0u || (alphaTest && drawn == area)) {
+        std::fprintf(stderr, "FAIL: %s: the target shows no variation or the alpha test rejects nothing, the case proves nothing\n",
+                     label);
+        return false;
+    }
+    if (drawn == 0u || differing != 0u || off.draws != 0u || on.draws != 0u) {
+        std::fprintf(stderr, "FAIL: %s: %u pixels differ from Off, draws %llu, want 0\n", label, differing,
+                     static_cast<unsigned long long>(on.draws));
+        return false;
+    }
+    return true;
+}
+
+bool anisoRenderTargetCase(Harness &harness) {
+    return renderTargetFilterCase(harness, false, "anisotropic render target");
+}
+
+bool anisoRenderTargetAlphaCase(Harness &harness) {
+    return renderTargetFilterCase(harness, true, "anisotropic render target alpha test");
+}
+
+// Runs every anisotropy case, so one failing case does not hide the others.
+bool runAnisoCases(Harness &harness) {
+    using Case = bool (*)(Harness &);
+    const Case cases[] = {anisoGrazingCase, anisoScaleCase, anisoFrontalCase, anisoFstCase,
+                          anisoTileCase, anisoWrapCase, anisoAlphaCase, anisoMidBatchCase,
+                          anisoDeferredUploadCase, anisoSubdividedCase, anisoMinifiedFrontalCase,
+                          anisoRenderTargetCase, anisoRenderTargetAlphaCase};
+    bool ok = true;
+    for (const Case check : cases)
+        ok = check(harness) && ok;
+    return ok;
+}
+
+} // namespace
+
 int main() {
     std::string error;
     std::unique_ptr<dq8::gfx::SdlGpuBackend> backend = dq8::gfx::createSdlGpuBackend(error);
@@ -3310,6 +9203,7 @@ int main() {
         return kSkipped;
     }
     const std::string driver = backend->driverName();
+    clearHdTexEnvironment();
 
     Harness harness(std::move(backend));
     if (!orientationCase(harness) || !colorRoundTripCase(harness) ||
@@ -3345,7 +9239,48 @@ int main() {
         !disjointHostInvalidationCase(harness) ||
         !paddedLiveTargetCase(harness) ||
         !partialTargetRefreshCase(harness) || !independentTargetResolveCase(harness) ||
-        !opaqueSpriteRefreshCase(harness))
+        !opaqueSpriteRefreshCase(harness) ||
+        !buttonIconsUnrecognisedAtlasCase(harness) ||
+        !buttonIconsFirstBuildCase(harness) || !buttonIconsResendCase(harness) ||
+        !buttonIconsRenderTargetCase(harness) || !buttonIconsRenderTargetElsewhereCase(harness) ||
+        !buttonIconsOriginalCase(harness) ||
+        !hdFontGlyphCase(harness) || !hdFontGlyphHlCase(harness) ||
+        !hdFontUnchangedCase(harness) ||
+        !hdFontScaleOneCase(harness) || !hdFontScaleFxCase(harness) ||
+        !hdFontWriteBelowCase(harness) || !hdFontPaletteCase(harness) ||
+        !hdFontOutsideGridCase(harness) || !hdFontOutsideGridVCase(harness) ||
+        !hudCellCase(harness) || !hudText18Case(harness) || !hudReducedCase(harness) ||
+        !hudScaleOneCase(harness) || !hudUnknownCase(harness) ||
+        !hudOutsideCellCase(harness) || !hudIconStylesCase(harness) ||
+        !hudAlternateCase(harness) || !hudBuildLimitCase(harness) ||
+        !hudTwoXCase(harness) || !hudEightXCase(harness) || !hudScaleFxCase(harness) ||
+        !hudWrapCase(harness) || !hudTitlesCase(harness) ||
+        !hdTexNearestCase(harness) || !hdTexOffCase(harness) ||
+        !hdTexAlternateCase(harness) || !hdTexRevertCase(harness) ||
+        !hdTexBadPngCase(harness) || !hdTexLinearCase(harness) ||
+        !hdTexDownscaleCase(harness) ||
+        !hdTexDecodeReservationCase(harness) || !buttonIconsHdTexPackCase(harness) ||
+        !buttonIconsHdXboxCase(harness) || !buttonIconsHdNintendoCase(harness) ||
+        !buttonIconsHdOffCase(harness) || !buttonIconsHdRevertCase(harness) ||
+        !buttonIconsHdSlotsCase(harness) ||
+        !hdTexAsyncCase(harness) || !hdTexUploadBudgetCase(harness) ||
+        !hdTexEvictFlushCase(harness) || !hdTexDecodeBudgetCase(harness) ||
+        !hdTexDropPendingCase(harness) || !hdTexNoTileHashCase(harness) ||
+        !hdTexOffsetRegionCase(harness) || !hdTexPartialSpriteCase(harness) ||
+        !hdTexPartialIndexedCase(harness) || !hdTexPartialMirroredCase(harness) ||
+        !hdTexPartialStretchedCase(harness) ||
+        !hdTexWholeBeatsPartialCase(harness) || !hdTexWholeOrderCase(harness) ||
+        !hdTexUnalignedCellCase(harness) ||
+        !hdTexLinearGradientCase(harness) ||
+        !hdTexMirroredSpriteCase(harness) ||
+        !hdTexCaptureCase(harness) || !hdTexCaptureHighAlphaCase(harness) ||
+        !hdTexBuiltinRegionsCase(harness) || !hdTexReloadCase(harness) ||
+        !hdTexRefreshCase(harness) || !hdTexRegionsChangedCase(harness) ||
+        !hdTexFullReloadCase(harness) ||
+        !hdTexManyTargetRegionsCase(harness) || !spriteFarEdgeCoverageCase(harness) ||
+        !spriteFarEdgeTexelGridCase(harness) || !fusedBlurPassCountCase(harness) ||
+        !runAnisoCases(harness) ||
+        !edgeBorderWindowCase())
         return 1;
 
     const dq8::gfx::SdlGpuStats stats = harness.gpu->stats();

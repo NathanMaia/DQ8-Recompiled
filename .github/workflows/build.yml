@@ -206,13 +206,23 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         run: brew install ninja pkg-config glslang spirv-cross zstd xz
 
-      - name: Check out SDL
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: libsdl-org/SDL
-          ref: fa2c02bb6e21974a89ea9824bc53c9932abe5f9c # release-3.4.16
-          path: build/SDL
-          persist-credentials: false
+      - name: Extract SDL source archive
+        run: |
+          archive=thirdparty/archives/SDL3-3.4.16-trimmed.tar.gz
+          expected=d613bac91d02b98b5a89b083cd6463f69757634aa1a8cdd4f754058dff5bfd76
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual=$(sha256sum "$archive" | cut -d ' ' -f 1)
+          else
+            actual=$(shasum -a 256 "$archive" | cut -d ' ' -f 1)
+          fi
+          if [[ "$actual" != "$expected" ]]; then
+            echo "SHA-256 mismatch for $archive: $actual" >&2
+            exit 1
+          fi
+          rm -rf build/SDL
+          mkdir -p build/SDL
+          tar -xzf "$archive" -C build/SDL --strip-components=1
+          test -f build/SDL/CMakeLists.txt
 
       - name: Build SDL
         run: |
@@ -230,7 +240,8 @@ jobs:
           cmake --build build/ci-gpu --target dq8-gsreplay dq8-gs-trace-replay \
             dq8-gs-threaded-tests dq8-gs-transfer-tests dq8-sdlgpu-input-tests \
             dq8-sdlgpu-raster-tests dq8-movie-upload-tests dq8-resample-tests \
-            dq8-ui-tests dq8-ui-preview dq8-gs-2d-tests dq8-video-enhance-tests dq8-scalefx-tests
+            dq8-ui-tests dq8-ui-preview dq8-gs-2d-tests dq8-video-enhance-tests dq8-scalefx-tests \
+            dq8-hd-font-tests dq8-texture-pack-tests
 
       - name: Run graphics tests
         run: |
@@ -303,13 +314,23 @@ jobs:
       - name: Check out Dear ImGui
         run: git submodule update --init --depth 1 thirdparty/imgui
 
-      - name: Check out SDL
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: libsdl-org/SDL
-          ref: fa2c02bb6e21974a89ea9824bc53c9932abe5f9c # release-3.4.16
-          path: build/SDL
-          persist-credentials: false
+      - name: Extract SDL source archive
+        run: |
+          archive=thirdparty/archives/SDL3-3.4.16-trimmed.tar.gz
+          expected=d613bac91d02b98b5a89b083cd6463f69757634aa1a8cdd4f754058dff5bfd76
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual=$(sha256sum "$archive" | cut -d ' ' -f 1)
+          else
+            actual=$(shasum -a 256 "$archive" | cut -d ' ' -f 1)
+          fi
+          if [[ "$actual" != "$expected" ]]; then
+            echo "SHA-256 mismatch for $archive: $actual" >&2
+            exit 1
+          fi
+          rm -rf build/SDL
+          mkdir -p build/SDL
+          tar -xzf "$archive" -C build/SDL --strip-components=1
+          test -f build/SDL/CMakeLists.txt
 
       # The Visual Studio generator finds MSVC without a developer prompt.
       - name: Build SDL

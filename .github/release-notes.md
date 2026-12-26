@@ -2,11 +2,17 @@ Built from @COMMIT@ on `main`.
 
 ## What's New
 
+- **Sharper game art (optional, Windows only):** the launcher, or the F1 menu inside the game, can now make high definition versions of the text, menus, icons, portraits and maps on your own computer, from your own disc. It takes a few minutes, and a progress bar shows how far it got. The Windows download already includes the upscaler.
+- **Updating your HD art:** when a later version improves how it is made, press **Update HD art** to redo only what changed.
+- **Controller buttons:** the game's prompts can show Xbox or Nintendo button icons, to match your controller.
+- **Sharper textures at an angle:** a new anisotropic filtering setting, up to 16x.
+- **Walking diagonally** with the left stick now works as expected.
+- **Built to last:** copies of the libraries the game is built from are now kept inside the project, so it does not depend on those libraries' websites staying online. Some downloads, such as FFmpeg and the build tools, are still fetched from their own sites.
 - **No Apple silicon download in this release:** GitHub had no macOS ARM64 machine to build it on. On a Mac with Apple silicon, use release `aa84ff2`, which has it.
-- **Easy setup in Quiver and RecompLauncher:** pick your disc image and the launcher builds the game, then starts it from the game's page. Saves, settings and mods stay in the `recompdata` folder.
-- **No more console windows on Windows:** opening the launcher, checking the tools, building, cancelling and starting the game no longer flash or leave a command prompt window.
-- **Linux AppImage:** Linux gets an AppImage download that runs without unpacking.
-- **Build fix for long folder paths on Windows:** one translated function's name is shorter, so the build fits Windows' path limit inside a launcher's folder.
+
+The full list is in [CHANGELOG.md](https://github.com/NathanMaia/DQ8-Recompiled/blob/main/CHANGELOG.md).
+
+This is a modified fork of [Sinan-Karakaya/DQ8-Recompiled](https://github.com/Sinan-Karakaya/DQ8-Recompiled); the original work is theirs. Free and non-commercial. Not affiliated with Square Enix or Level-5.
 
 ---
 
@@ -32,7 +38,7 @@ These downloads build Dragon Quest VIII from your own disc: the launcher transla
 
 Also attached:
 
-- `DQ8Recomp-@VERSION@-source.tar.gz`: the source with its submodules, which GitHub's own source archives leave out.
+- `DQ8Recomp-@VERSION@-source.tar.gz`: the source with its submodules, which GitHub's own source archives leave out. It also has the source archives of the libraries it builds from (`thirdparty/archives`) and the upscaler's files (`tools/upscaler`), so these need no download. (The Windows build still takes `vcomp140.dll` from the official Real-ESRGAN download.)
 - `@FFMPEG_SOURCE@`: the source of the FFmpeg libraries in the macOS and Linux downloads, under the LGPL 2.1.
 - `SHA256SUMS.txt`: the SHA-256 of every file.
 

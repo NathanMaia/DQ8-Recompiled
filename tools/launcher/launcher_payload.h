@@ -26,6 +26,10 @@ struct Payload {
     // ps2_recomp, built from `source`; empty when the payload has none, or no
     // longer has it, and the launcher builds it then.
     std::filesystem::path recompiler;
+    // The HD art upscaler (realesrgan-ncnn-vulkan) from paths.upscaler, and its
+    // models folder, which sits beside it. Empty when the payload has no upscaler,
+    // or no longer has the file: the HD art is then unavailable, not the payload.
+    std::filesystem::path upscaler, models;
     std::vector<std::pair<std::string, std::string>> versions; // {"CMake", "4.4.4"}
     std::vector<std::string> fetched;                          // "glslang-src"
 };
@@ -83,5 +87,18 @@ struct FutureFiles {
     std::filesystem::path firstFailed;
 };
 FutureFiles settleFutureFiles(const std::vector<std::filesystem::path> &dirs);
+
+// The HD art generator's locator: hdart-tools.txt beside the game's settings.ini, which
+// src/ui/hdart_job.h reads. It is rewritten at each start. A release gives its own Python,
+// script and upscaler. A checkout gives the system's Python, and its upscaler only where it
+// has one at tools/upscaler; without one it writes nothing, and says NotConfigured. Defined in
+// launcher_tools.cpp.
+enum class HdArtTools : uint8_t { Written, NotConfigured, Failed };
+HdArtTools writeHdArtTools(const std::filesystem::path &settingsFile, const Payload *payload,
+                           const std::filesystem::path &checkout, std::string &error);
+// The first file called `name` in the folders of searchPath (PATH's form, with the platform's
+// separator), as a full path; empty when none. Windows' Store alias for python.exe is skipped,
+// since it opens the Store and runs nothing.
+std::filesystem::path findProgram(const std::string &name, const std::string &searchPath);
 
 } // namespace dq8::launcher

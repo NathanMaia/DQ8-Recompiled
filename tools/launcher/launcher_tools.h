@@ -5,22 +5,39 @@
 #include "launcher_payload.h"
 #include "launcher_process.h"
 
+#include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dq8::launcher {
 
 struct ToolCheck {
     std::string name;    // "CMake"
-    std::string purpose; // "Configures the build"
+    std::string purpose; // "Configures the build", and where it comes from when found
     bool found = false;
     std::string version; // "3.31.6", or what was found instead
+    std::string path;    // the full path it runs from, where the launcher found it by one
     std::string problem; // why it does not do, when found but unsuitable
     bool optional = false;
     bool included = false; // ships with the launcher
     bool usable() const { return found && problem.empty(); }
 };
+
+// A program found by its full path, and where that came from ("Visual Studio",
+// "PATH", ...); empty path when none was.
+struct FoundProgram {
+    std::filesystem::path path;
+    std::string origin;
+    std::string version;
+};
+// The first of `candidates` (origin, full path) that is a file outside any Cygwin
+// or MSYS folder, and for which `works` returns its version; `works` returns an
+// empty string for a program that does not work.
+FoundProgram firstWorkingProgram(const std::vector<std::pair<std::string, std::filesystem::path>> &candidates,
+                                 const std::function<std::string(const std::filesystem::path &)> &works);
 
 // What "Install for me" runs: the system's own installer for what is missing.
 struct InstallAction {
@@ -68,6 +85,16 @@ WindowsInstall windowsInstall(bool compilerMissing, bool sdkMissing, bool payloa
 #if defined(_WIN32)
 // Visual Studio's installation folder for the latest C++ toolset, or empty.
 std::string visualStudioInstallPath(const ChildEnvironment &environment);
+
+// The CMake and Ninja a Windows build runs, each by full path. The payload's come
+// first when there is one, then Visual Studio's (which come with its C++ tools),
+// then Program Files' and PATH's. A copy from a Cygwin or MSYS folder is never
+// taken, and a CMake must be a Windows build (it has the NMake generators).
+struct WindowsBuildTools {
+    FoundProgram cmake, ninja;
+    bool ready() const { return !cmake.path.empty() && !ninja.path.empty(); }
+};
+WindowsBuildTools windowsBuildTools(const ChildEnvironment &environment, const Payload *payload);
 #endif
 
 // Linux: the headers the game's window builds against that `include`,

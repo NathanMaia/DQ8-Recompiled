@@ -138,6 +138,10 @@ if(DQ8_LINK_GENERATED AND NOT DQ8_BUILD_PS2RECOMP)
         "Build the PS2Recomp submodule (forced on by DQ8_LINK_GENERATED)." FORCE)
 endif()
 
+# The fetched dependencies, from thirdparty/archives where they are. Included
+# before the first declaration of any of them: below, and in PS2Recomp.
+include(cmake/Dq8Archives.cmake)
+
 # SIMDe supplies the generated x86 intrinsic operations on ARM64 hosts.
 add_library(dq8_simde INTERFACE)
 include(cmake/Dq8HostSimd.cmake)

@@ -3,22 +3,98 @@ DQ8Recomp
 
 Project source is licensed under GNU GPL version 3; see LICENSE. This license
 does not cover the original game, disc contents, BIOS, or other third-party
-material used locally to build and test the project.
+material used locally to build and test the project. Nor does it cover the
+4x-FSMangaV2 model in thirdparty/fsmangav2, which is under CC BY-NC-SA 4.0 and may
+be used only non-commercially; see Image upscaling.
 
 DQ8Recomp is independent of Square Enix, Level-5, and Sony. Product names and
 trademarks remain the property of their respective owners. No affiliation or
 endorsement is implied.
 
+Credits
+-------
+
+The game: Dragon Quest VIII: Journey of the Cursed King, developed by Level-5
+  and published by Square Enix. (c) 2004 Armor Project/Bird Studio/Level-5/
+  Square Enix. Series created by Yuji Horii, with character design by Akira
+  Toriyama and music by Koichi Sugiyama. All game code, art, text and audio
+  belong to their respective owners.
+The original recompilation project: Sinan Karakaya,
+  https://github.com/Sinan-Karakaya/DQ8-Recompiled
+A modified fork of the project above: https://github.com/NathanMaia/DQ8-Recompiled
+PS2Recomp, the static recompiler the project is built on: ran-j and its
+  contributors, https://github.com/ran-j/PS2Recomp
+
+This is a non-commercial fan project.
+
+Image upscaling
+---------------
+
+The optional HD art is produced on the user's machine, from the user's own copy
+of the game, with these tools. The upscaler and its Real-ESRGAN models
+(tools/upscaler), the scripts that drive them (tools/hdtex) and the models in
+thirdparty/ are part of this repository; the game and the resulting images are
+not. The Windows release download carries the upscaler and Pillow listed below,
+unchanged, so the HD art needs nothing else installed.
+
+Real-ESRGAN, including the realesrgan-x4plus and realesrgan-x4plus-anime
+  models: by Xintao Wang and contributors (BSD 3-Clause)
+  https://github.com/xinntao/Real-ESRGAN
+Real-ESRGAN-ncnn-vulkan, the command line upscaler: by Xintao Wang and
+  contributors (MIT)
+  https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan
+ncnn, the inference framework it uses: by Tencent (BSD 3-Clause)
+  https://github.com/Tencent/ncnn
+glslang, built into the upscaler (BSD, MIT, Apache 2.0 and others)
+  https://github.com/KhronosGroup/glslang
+libwebp, built into the upscaler: by Google (BSD 3-Clause)
+  https://github.com/webmproject/libwebp
+  The license texts of the upscaler and these libraries are in
+  tools/launcher/upscaler-licenses.
+Pillow, used to read and write the images (MIT-CMU)
+  https://github.com/python-pillow/Pillow
+vcomp140.dll, the OpenMP runtime the upscaler uses, in the Windows download: by
+  Microsoft, redistributed under the Visual C++ redistributable terms
+4x-FSMangaV2, the model the item icon and portrait recipe upscales with, in
+  thirdparty/fsmangav2: by Jacob, as listed on OpenModelDB
+  (https://openmodeldb.info/models/4x-FSMangaV2), converted to ncnn fp16. Its
+  topology is Real-ESRGAN's x4plus, listed above. License: CC BY-NC-SA 4.0, in
+  thirdparty/fsmangav2/LICENSE.txt. It is not covered by this project's GPL 3: it
+  may be used only non-commercially, with attribution, and any adaptation must
+  keep this license. A commercial distribution must remove thirdparty/fsmangav2
+  first.
+
 Dependencies
 ------------
 
-PS2Recomp: https://github.com/ran-j/PS2Recomp (GNU GPL v3)
-  Local integration fork: https://github.com/Sinan-Karakaya/PS2Recomp
+Libraries whose source archives are kept in thirdparty/archives (licenses in
+thirdparty/archives/README.md), with their authors:
+  SDL3: Sam Lantinga and contributors
+  raylib: Ramon Santamaria and contributors
+  fmt: Victor Zverovich and contributors
+  nlohmann/json: Niels Lohmann
+  toml11: Toru Niina
+  ELFIO: Serge Lamikhov-Center
+  libdwarf: David Anderson and contributors
+  rabbitizer: Angheloalf and the Decompollaborate contributors
+  sse2neon: the DLTcollab contributors
+  glslang: The Khronos Group and contributors
+  SPIRV-Cross: Hans-Kristian Arntzen and The Khronos Group
+SIMDe is by Evan Nemerson and contributors; Dear ImGui is by Omar Cornut and
+contributors.
+
+PS2Recomp: https://github.com/ran-j/PS2Recomp (GNU GPL v3), by ran-j and its contributors
+  Fork used by this project (submodule thirdparty/PS2Recomp):
+  https://github.com/NathanMaia/PS2Recomp
+  Origin of that fork, the local integration fork: https://github.com/Sinan-Karakaya/PS2Recomp
   License: thirdparty/PS2Recomp/LICENSE
 SIMDe: https://github.com/simd-everywhere/simde (MIT)
   License: thirdparty/simde/COPYING
 Dear ImGui: https://github.com/ocornut/imgui (MIT)
   License: thirdparty/imgui/LICENSE.txt
+stb_truetype 1.26, as copied and modified by Dear ImGui in imstb_truetype.h, which
+  rasterises the HD font (src/gfx/gs/gs_hd_font.cpp): by Sean Barrett and RAD Game
+  Tools, public domain. The license is stated in the header of thirdparty/imgui/imstb_truetype.h.
 AMD FidelityFX Super Resolution 1 (FSR 1), ffx_a.h and ffx_fsr1.h:
   https://github.com/GPUOpen-Effects/FidelityFX-FSR (MIT)
   License: thirdparty/fsr1/LICENSE.txt
@@ -26,6 +102,10 @@ Anime4K v4.0 Restore CNN (L) and v3.2 Upscale CNN x2 (L), adapted to Vulkan GLSL
   in src/gfx/backends/sdlgpu/shaders/gs_video_restore.frag and
   gs_video_upscale.frag: by bloc97, Copyright (c) 2019 bloc97 (MIT)
   https://github.com/bloc97/Anime4K (MIT notice kept in each shader header)
+Anime4K Upscale CNN x2 (VL), the other model of the item icon and portrait recipe:
+  a copy of the shader and its ncnn conversion, in thirdparty/anime4k. By bloc97,
+  Copyright (c) 2019-2021 bloc97 (MIT), https://github.com/bloc97/Anime4K.
+  License: thirdparty/anime4k/LICENSE.txt
 MMPX pixel-art scaler, ported to GLSL in src/gfx/backends/sdlgpu/shaders/gs_draw.frag
   (sampleMmpx): by Morgan McGuire and Mara Gagiu, adapted for GLSL by hunterk
   https://casual-effects.com/research/McGuire2021PixelArt/ (MIT)
@@ -42,12 +122,54 @@ its notices when importing code. Local reference captures are not distributed.
 
 Builds also use dependencies selected by CMake and the host package manager,
 including SDL3, raylib, sse2neon, FFmpeg, glslang, SPIRV-Cross, ELFIO, toml11,
-fmt, libdwarf, and Rabbitizer. Their copyright notices and license files remain
-with their source distributions. The wiki's Licensing page documents their
-roles and license locations:
+fmt, libdwarf, Rabbitizer and nlohmann_json. The source archives of all of them
+except FFmpeg are kept in thirdparty/archives, with their versions and licenses
+listed in its README.md. FFmpeg is not kept there: the payload build downloads
+it, pinned by SHA-256.
+
+The raylib archive there is a trimmed copy (its examples and projects folders
+are removed) and is marked as modified, as its zlib license requires. libdwarf's
+library is LGPL version 2.1, and its LGPL.txt is in the archive; the GPL-2.0
+dwarfdump tool is not built.
+
+Their copyright notices and license files remain with their source
+distributions. The wiki's Licensing page documents their roles and license
+locations:
 https://github.com/Sinan-Karakaya/DQ8-Recompiled/wiki/Licensing
 
 When distributing project tools, retain the applicable notices and comply with
 the licenses of the exact dependency versions and build options used. A local
 game-linked executable includes generated game code and is not a project-only
 tool release.
+
+Tools in the release
+--------------------
+
+The release downloads carry the tools below, each under its own license. The
+release's licenses/README.txt lists the ones it covers.
+
+Python 3.12, by the Python Software Foundation, PSF License: 3.12.10 on Windows, from
+  python.org's build; 3.12.15 on macOS and Linux, from python-build-standalone
+  (https://github.com/astral-sh/python-build-standalone), which also bundles OpenSSL,
+  SQLite, libffi, zlib and others under their own licenses.
+CMake 4.4.4, by Kitware, BSD 3-Clause (with the libraries it bundles), from PyPI:
+  https://pypi.org/project/cmake/
+Ninja 1.13.2, by the Ninja-build project, Apache License 2.0, from PyPI:
+  https://pypi.org/project/ninja/
+pkgconf 3.0.7, ISC License, from PyPI: https://pypi.org/project/pkgconf/
+SDL3 3.4.16, zlib License, built by tools/launcher/payload.py: https://github.com/libsdl-org/SDL
+FFmpeg 7.1.5, LGPL 2.1 or later, in the macOS and Linux downloads (not Windows); its
+  source is published with each release: https://ffmpeg.org
+Visual C++ runtime (the msvcp*.dll and vcruntime*.dll that dq8-launcher.exe imports), by
+  Microsoft: copied beside the Windows launcher by .github/workflows/release.yml, under
+  the Visual C++ Redistributable terms.
+AppImage type2-runtime, release 20251108, the runtime of the Linux AppImage: from
+  https://github.com/AppImage/type2-runtime. The build downloads it and checks its SHA-256
+  (tools/appimage/runtime.lock). The runtime is not kept in this repository, so its license
+  is not restated here.
+
+Developer tools (not in the release)
+------------------------------------
+
+Ghidra, with the ghidra-emotionengine-reloaded extension, runs the scripts in tools/ghidra
+  that make the function maps. Developers install both separately.

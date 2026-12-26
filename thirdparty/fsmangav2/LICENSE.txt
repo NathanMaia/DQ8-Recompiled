@@ -1,0 +1,27 @@
+4x-FSMangaV2 model: license
+
+License: Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)
+
+Full legal text: https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode
+Human-readable summary: https://creativecommons.org/licenses/by-nc-sa/4.0/
+
+This file is a summary of the terms. It is not the license itself. The license text at
+the link above governs.
+
+Summary of the terms
+- Attribution (BY): credit the author, give a link to the license, and indicate whether
+  changes were made. Do not suggest that the author endorses your use.
+- NonCommercial (NC): no use primarily intended for or directed toward commercial
+  advantage or monetary compensation.
+- ShareAlike (SA): if you remix, transform or build upon the material, distribute your
+  contribution under the same license.
+- No additional restrictions: do not apply legal terms or technical measures that prevent
+  others from doing what the license permits.
+
+Author: Jacob (as listed on OpenModelDB: https://openmodeldb.info/models/4x-FSMangaV2)
+Original download: Google Drive file ID 1uraeNuUPx46HKZ77xUI1PCBBoH-LhikY
+
+The topology file models/4x-FSMangaV2.param is a copy of realesrgan-x4plus.param from
+Real-ESRGAN (by Xintao Wang and contributors, BSD 3-Clause, https://github.com/xinntao/Real-ESRGAN).
+The full text of that license is in Real-ESRGAN-LICENSE.txt in this folder. The NOTICE file at the
+repository root lists it too.

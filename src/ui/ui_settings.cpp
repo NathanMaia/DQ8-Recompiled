@@ -13,6 +13,7 @@ namespace dq8::ui {
 namespace {
 using gfx::ControllerSelection;
 using gfx::PadInput;
+using gfx::SdlGpuAnisotropy;
 using gfx::SdlGpuAspect;
 using gfx::SdlGpuFilter;
 using gfx::SdlGpuSmooth2d;
@@ -28,6 +29,9 @@ constexpr Named<SdlGpuAspect> kAspects[] = {
     {SdlGpuAspect::Native, "native"}, {SdlGpuAspect::Stretch, "stretch"}};
 constexpr Named<SdlGpuFilter> kFilters[] = {
     {SdlGpuFilter::Sharp, "sharp"}, {SdlGpuFilter::Smooth, "smooth"}, {SdlGpuFilter::Nearest, "nearest"}};
+constexpr Named<SdlGpuAnisotropy> kAnisotropies[] = {
+    {SdlGpuAnisotropy::Off, "off"}, {SdlGpuAnisotropy::X2, "2x"}, {SdlGpuAnisotropy::X4, "4x"},
+    {SdlGpuAnisotropy::X8, "8x"}, {SdlGpuAnisotropy::X16, "16x"}};
 constexpr Named<SdlGpuSmooth2d> kSmooth2dModes[] = {
     {SdlGpuSmooth2d::Off, "off"}, {SdlGpuSmooth2d::Bicubic, "bicubic"}, {SdlGpuSmooth2d::BicubicSharp, "sharp"},
     {SdlGpuSmooth2d::Mmpx, "mmpx"}, {SdlGpuSmooth2d::ScaleFx, "scalefx"}};
@@ -43,6 +47,9 @@ constexpr Named<ControllerSelection> kSelections[] = {
 constexpr Named<Corner> kCorners[] = {
     {Corner::TopLeft, "top-left"}, {Corner::TopRight, "top-right"},
     {Corner::BottomLeft, "bottom-left"}, {Corner::BottomRight, "bottom-right"}};
+constexpr Named<ButtonIcons> kButtonIcons[] = {
+    {ButtonIcons::Auto, "auto"}, {ButtonIcons::PlayStation, "playstation"},
+    {ButtonIcons::Xbox, "xbox"}, {ButtonIcons::Nintendo, "nintendo"}};
 
 template <typename T, size_t N>
 const char *nameOf(const Named<T> (&table)[N], T value) {
@@ -93,6 +100,16 @@ void parseVideoQuality(const std::string &text, SdlGpuVideoQuality &out) {
     else parseNamed(kVideoQualities, text, out);
 }
 
+// Accepts names (off/2x/4x/8x/16x) or the sample counts (0, 1 = off; 2, 4, 8, 16).
+void parseAnisotropy(const std::string &text, SdlGpuAnisotropy &out) {
+    if (text == "0" || text == "1") out = SdlGpuAnisotropy::Off;
+    else if (text == "2") out = SdlGpuAnisotropy::X2;
+    else if (text == "4") out = SdlGpuAnisotropy::X4;
+    else if (text == "8") out = SdlGpuAnisotropy::X8;
+    else if (text == "16") out = SdlGpuAnisotropy::X16;
+    else parseNamed(kAnisotropies, text, out);
+}
+
 template <typename T>
 void parseNumber(const std::string &text, T &out, T low, T high) {
     char *end = nullptr;
@@ -125,10 +142,13 @@ void apply(Settings &s, const std::string &section, const std::string &key, cons
         if (key == "scale") parseNumber(value, s.resolutionScale, 1u, 8u);
         else if (key == "aspect") parseNamed(kAspects, value, s.display.aspect);
         else if (key == "filter") parseNamed(kFilters, value, s.display.filter);
+        else if (key == "anisotropic_filter") parseAnisotropy(value, s.display.anisotropy);
         else if (key == "integer_scale") parseBool(value, s.display.integerScale);
         else if (key == "remove_line_blend") parseBool(value, s.display.removeLineBlend);
         else if (key == "area_downscale") parseBool(value, s.display.areaDownscale);
+        else if (key == "hide_edge_border") parseBool(value, s.display.hideEdgeBorder);
         else if (key == "smooth_2d") parseSmooth2d(value, s.display.smooth2d);
+        else if (key == "hd_font") parseBool(value, s.display.hdFont);
         else if (key == "video_quality") parseVideoQuality(value, s.display.videoQuality);
         else if (key == "enhance_video") {
             if (value == "1" || value == "true" || value == "yes")
@@ -138,6 +158,9 @@ void apply(Settings &s, const std::string &section, const std::string &key, cons
         }
         else if (key == "hd_movies") parseBool(value, s.display.hdMovies);
         else if (key == "hd_movies_dir") s.hdMoviesDir = value;
+        else if (key == "hd_textures") parseBool(value, s.display.hdTextures);
+        else if (key == "hd_textures_dir") s.hdTexturesDir = value;
+        else if (key == "hd_textures_capture") parseBool(value, s.hdTexturesCapture);
         else if (key == "present") parseNamed(kPresentModes, value, s.display.presentMode);
     } else if (section == "sound") {
         if (key == "volume") parseNumber(value, s.volume, 0, 100);
@@ -172,6 +195,7 @@ void apply(Settings &s, const std::string &section, const std::string &key, cons
         else if (key == "pause_in_background") parseBool(value, s.pauseInBackground);
         else if (key == "hide_idle_cursor") parseBool(value, s.hideIdleCursor);
         else if (key == "debug_hotkeys") parseBool(value, s.debugHotkeys);
+        else if (key == "button_icons") parseNamed(kButtonIcons, value, s.buttonIcons);
     } else if (section == "game") {
         if (key == "fast_forward_speed") parseNumber(value, s.fastForwardSpeed, 0.0f, 16.0f);
     }
@@ -186,14 +210,21 @@ std::string serializeSettings(const Settings &s) {
         << "\nheight = " << s.windowHeight << "\n\n"
         << "[display]\nscale = " << s.resolutionScale << "\naspect = " << nameOf(kAspects, s.display.aspect)
         << "\nfilter = " << nameOf(kFilters, s.display.filter)
+        << "\nanisotropic_filter = " << nameOf(kAnisotropies, s.display.anisotropy)
         << "\ninteger_scale = " << flag(s.display.integerScale)
         << "\nremove_line_blend = " << flag(s.display.removeLineBlend)
         << "\narea_downscale = " << flag(s.display.areaDownscale)
+        << "\nhide_edge_border = " << flag(s.display.hideEdgeBorder)
         << "\nsmooth_2d = " << nameOf(kSmooth2dModes, s.display.smooth2d)
+        << "\nhd_font = " << flag(s.display.hdFont)
         << "\nvideo_quality = " << nameOf(kVideoQualities, s.display.videoQuality)
         << "\nhd_movies = " << flag(s.display.hdMovies);
     if (!s.hdMoviesDir.empty())
         out << "\nhd_movies_dir = " << s.hdMoviesDir;
+    out << "\nhd_textures = " << flag(s.display.hdTextures);
+    if (!s.hdTexturesDir.empty())
+        out << "\nhd_textures_dir = " << s.hdTexturesDir;
+    out << "\nhd_textures_capture = " << flag(s.hdTexturesCapture);
     out << "\npresent = " << nameOf(kPresentModes, s.display.presentMode) << "\n\n"
         << "[sound]\nvolume = " << s.volume << "\nmuted = " << flag(s.muted)
         << "\nmute_in_background = " << flag(s.muteInBackground) << "\n\n"
@@ -220,7 +251,8 @@ std::string serializeSettings(const Settings &s) {
         << "\npause_in_menu = " << flag(s.pauseInMenu)
         << "\npause_in_background = " << flag(s.pauseInBackground)
         << "\nhide_idle_cursor = " << flag(s.hideIdleCursor)
-        << "\ndebug_hotkeys = " << flag(s.debugHotkeys) << '\n'
+        << "\ndebug_hotkeys = " << flag(s.debugHotkeys)
+        << "\nbutton_icons = " << nameOf(kButtonIcons, s.buttonIcons) << '\n'
         << "\n[game]\nfast_forward_speed = " << s.fastForwardSpeed << '\n';
     return out.str();
 }

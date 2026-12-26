@@ -2,7 +2,20 @@
 # at the end of ps2xRecomp's project() call: what the recompiler needs here,
 # with the submodule unchanged.
 
+include("${CMAKE_CURRENT_LIST_DIR}/Dq8Archives.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/Dq8Icon.cmake")
+
+# toml11's git clone would also fetch the submodules of its tests and docs, whose
+# files run past Windows' 260-character paths. The recompiler needs the library
+# alone. Dq8Archives.cmake, included above, declares toml11 first with the same
+# options (from its archive, or from git with no submodules), so FetchContent
+# keeps that one and this declaration only repeats it. The tag comes from
+# thirdparty/archives/index.json, which must agree with ps2xRecomp's.
+include(FetchContent)
+FetchContent_Declare(toml11
+    GIT_REPOSITORY https://github.com/ToruNiina/toml11.git
+    GIT_TAG v4.4.0
+    GIT_SUBMODULES "")
 
 function(dq8_adjust_recompiler)
     # The project's icon, like the launcher's and the game's.

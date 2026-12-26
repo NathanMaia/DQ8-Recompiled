@@ -90,12 +90,19 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
     static constexpr gfx::SdlGpuAspect kAspectValues[] = {gfx::SdlGpuAspect::Auto, gfx::SdlGpuAspect::Standard,
                                                           gfx::SdlGpuAspect::Wide, gfx::SdlGpuAspect::Native,
                                                           gfx::SdlGpuAspect::Stretch};
+    static constexpr const char *kButtonIconNames[] = {"auto", "playstation", "xbox", "nintendo"};
+    static constexpr ButtonIcons kButtonIconValues[] = {ButtonIcons::Auto, ButtonIcons::PlayStation,
+                                                        ButtonIcons::Xbox, ButtonIcons::Nintendo};
     static constexpr const char *kFilters[] = {"sharp", "smooth", "nearest"};
     static constexpr gfx::SdlGpuFilter kFilterValues[] = {gfx::SdlGpuFilter::Sharp, gfx::SdlGpuFilter::Smooth,
                                                           gfx::SdlGpuFilter::Nearest};
+    static constexpr const char *kAnisotropyNames[] = {"off", "2x", "4x", "8x", "16x"};
+    static constexpr gfx::SdlGpuAnisotropy kAnisotropyValues[] = {
+        gfx::SdlGpuAnisotropy::Off, gfx::SdlGpuAnisotropy::X2, gfx::SdlGpuAnisotropy::X4,
+        gfx::SdlGpuAnisotropy::X8, gfx::SdlGpuAnisotropy::X16};
     SettingsPage page{};
     // Settings the script changes are saved as the menu's own changes are.
-    static constexpr const char *kSaved[] = {"aspect", "filter", "integer", "supersample", "smooth2d", "videoenhance", "videoquality", "hdmovies", "scale", "fps", "speed"};
+    static constexpr const char *kSaved[] = {"aspect", "filter", "anisotropic", "integer", "supersample", "edgeborder", "smooth2d", "hdfont", "hdtextures", "videoenhance", "videoquality", "hdmovies", "scale", "fps", "speed", "buttonicons"};
     if (std::find(std::begin(kSaved), std::end(kSaved), command) != std::end(kSaved))
         markDirty();
     if (command == "menu") {
@@ -121,11 +128,20 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
         m_backend.setDisplayOptions(m_settings.display);
     } else if (command == "filter" && pick(first, kFilters, kFilterValues, m_settings.display.filter)) {
         m_backend.setDisplayOptions(m_settings.display);
+    } else if (command == "anisotropic" &&
+               pick(first, kAnisotropyNames, kAnisotropyValues, m_settings.display.anisotropy)) {
+        m_backend.setDisplayOptions(m_settings.display);
+    } else if (command == "buttonicons" &&
+               pick(first, kButtonIconNames, kButtonIconValues, m_settings.buttonIcons)) {
+        // resolvedButtonIcons() applies the choice on the next frame.
     } else if (command == "integer") {
         m_settings.display.integerScale = on;
         m_backend.setDisplayOptions(m_settings.display);
     } else if (command == "supersample") {
         m_settings.display.areaDownscale = on;
+        m_backend.setDisplayOptions(m_settings.display);
+    } else if (command == "edgeborder") {
+        m_settings.display.hideEdgeBorder = on;
         m_backend.setDisplayOptions(m_settings.display);
     } else if (command == "smooth2d") {
         static constexpr const char *kSmooth2dModes[] = {"off", "bicubic", "sharp", "mmpx", "scalefx"};
@@ -135,6 +151,12 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
         // "on" and any other word mean sharp, as the old on/off switch did.
         if (!pick(first, kSmooth2dModes, kSmooth2dValues, m_settings.display.smooth2d))
             m_settings.display.smooth2d = gfx::SdlGpuSmooth2d::BicubicSharp;
+        m_backend.setDisplayOptions(m_settings.display);
+    } else if (command == "hdfont") {
+        m_settings.display.hdFont = on;
+        m_backend.setDisplayOptions(m_settings.display);
+    } else if (command == "hdtextures") {
+        m_settings.display.hdTextures = on;
         m_backend.setDisplayOptions(m_settings.display);
     } else if (command == "videoenhance" || command == "videoquality") {
         static constexpr const char *kQualNames[] = {"off", "low", "medium", "high", "ultra"};
@@ -184,6 +206,18 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
         takeScreenshot(first == "menu");
     } else if (command == "notify") {
         notify(joined(step.arguments));
+    } else if (command == "hdart") {
+        // The HD art section: show it, open its confirmation (the Generate button), then start or cancel.
+        if (first == "show")
+            showHdArt();
+        else if (first == "confirm")
+            showHdArtConfirm();
+        else if (first == "start")
+            startHdArt();
+        else if (first == "cancel")
+            cancelHdArt();
+        else
+            std::fprintf(stderr, "[ui] DQ8_UI_SCRIPT: cannot do 'hdart %s'\n", first.c_str());
     } else if (command == "quit") {
         SDL_Event quit{};
         quit.type = SDL_EVENT_QUIT;

@@ -77,8 +77,42 @@ namespace
         return {height * 4u / 3u, height};
     }
 
+    // The game data as a path: cd_root or, when that is empty, the ELF's own folder, as the runtime resolves
+    // it after loadELF(). The HD art generator reads it, as UTF-8. Both are made absolute first: the generator
+    // runs in its own work folder, where a relative path would mean something else.
+    std::filesystem::path gameDataPath(const std::string &cdRoot, const std::string &elfPath)
+    {
+        std::error_code ec;
+        if (!cdRoot.empty())
+        {
+            const std::filesystem::path root = std::filesystem::absolute(cdRoot, ec);
+            return ec ? std::filesystem::path(cdRoot) : root;
+        }
+        const std::filesystem::path elf = std::filesystem::absolute(elfPath, ec);
+        return (ec ? std::filesystem::path(elfPath) : elf).parent_path();
+    }
+
+    // The same folder as text, as the texture pack's path (hdTexturesFolder) has always been built from it.
+    std::string gameDataFolder(const std::string &cdRoot, const std::string &elfPath)
+    {
+        return gameDataPath(cdRoot, elfPath).string();
+    }
+
+    // The HD interface art's texture pack (sdlgpu_texpack.h): hd_textures_dir when it is set, else
+    // mods/textures beside the game data.
+    std::string hdTexturesFolder(const dq8::ui::Settings &settings, const std::string &cdRoot,
+                                 const std::string &elfPath)
+    {
+        if (!settings.hdTexturesDir.empty())
+        {
+            return settings.hdTexturesDir;
+        }
+        return (std::filesystem::path(gameDataFolder(cdRoot, elfPath)) / "mods" / "textures").string();
+    }
+
     std::unique_ptr<dq8::ui::Overlay> createMenu(PS2Runtime &runtime, dq8::gfx::SdlGpuBackend &backend,
                                                  dq8::ui::Settings settings, const std::string &settingsPath,
+                                                 const std::string &hdArtDataDir, const std::string &hdArtPackageDir,
                                                  bool sound
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
                                                  , bool savestatesEnabled, uint32_t entryPoint,
@@ -104,6 +138,8 @@ namespace
         };
         host.guestFrame = [] { return ps2PadCurrentGuestFrame(); };
         host.setHdMoviesEnabled = [](bool enabled) { ps2_stubs::setMpegHdMoviesEnabled(enabled); };
+        host.hdArtDataDir = hdArtDataDir;
+        host.hdArtPackageDir = hdArtPackageDir;
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
         if (savestatesEnabled)
         {
@@ -852,6 +888,21 @@ int main(int argc, char **argv)
 #endif
             ps2_stubs::setMpegHdMoviesEnabled(settings.display.hdMovies);
             ps2_stubs::setMpegHdMoviesDir(settings.hdMoviesDir);
+            // The pack folder is set whatever the option says, so the menu's toggle works without a
+            // restart. The capture folder comes from the setting only when it is on; otherwise the
+            // backend keeps DQ8_HD_TEXTURES_CAPTURE, if that is set.
+            const std::string hdTexturesDir = hdTexturesFolder(settings, cdRoot, elfPath);
+            // The HD art generator works from the game data, and writes the pack that hdTexturesDir names. It reads
+            // its paths as UTF-8, so they are passed that way; the texture loader keeps hdTexturesDir as it was.
+            const std::string hdArtDataDir = pathUtf8(gameDataPath(cdRoot, elfPath));
+            const std::string hdArtPackageDir = settings.hdTexturesDir.empty()
+                                                    ? pathUtf8(gameDataPath(cdRoot, elfPath) / "mods" / "textures")
+                                                    : hdTexturesDir;
+            sdlBackend->setHdTexturePackFolder(hdTexturesDir);
+            if (settings.hdTexturesCapture)
+            {
+                sdlBackend->setHdTextureCaptureFolder((std::filesystem::path(hdTexturesDir) / "_captura").string());
+            }
             // --scale is for this run; the saved setting stays as it was.
             sdlBackend->setResolutionScale(resolutionScale != 0u ? resolutionScale : settings.resolutionScale);
             const auto [width, height] = initialWindowSize(settings);
@@ -872,7 +923,8 @@ int main(int argc, char **argv)
             else
             {
                 runtime.setExternalPresenter(&pumpSdlGpuPresenter, sdlBackend.get());
-                menu = createMenu(runtime, *sdlBackend, std::move(settings), settingsPath, sound
+                menu = createMenu(runtime, *sdlBackend, std::move(settings), settingsPath, hdArtDataDir,
+                                  hdArtPackageDir, sound
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
                                   , savestatesEnabled, entryPoint, savestatePath, traceSlot, &restartRequested
 #endif

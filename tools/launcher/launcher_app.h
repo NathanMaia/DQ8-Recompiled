@@ -1,9 +1,10 @@
 // The launcher's window: from the player's disc image to a playable game in
-// five pages, drawn in the in-game menu's style.
+// six pages, drawn in the in-game menu's style.
 #pragma once
 
 #include "launcher_pipeline.h"
 #include "launcher_tools.h"
+#include "ui/hdart_job.h"
 #include "ui/ui_settings.h"
 
 #include <SDL3/SDL.h>
@@ -18,7 +19,7 @@
 
 namespace dq8::launcher {
 
-enum class Page : uint8_t { Disc, Tools, Options, Build, Play, Count };
+enum class Page : uint8_t { Disc, Tools, Options, Build, HdArt, Play, Count };
 
 // What the launcher remembers between runs, beside the game's settings.ini.
 struct LauncherConfig {
@@ -46,7 +47,8 @@ struct DialogPicks {
 
 // Fixed states for the screenshots, drawn with no live work behind them.
 enum class Preview : uint8_t {
-    DiscEmpty, DiscReady, ToolsReady, ToolsMissing, Options, Building, BuildFailed, Play, Count
+    DiscEmpty, DiscReady, ToolsReady, ToolsMissing, Options, Building, BuildFailed, HdArtIdle, HdArtBuilding,
+    HdArtInterrupted, HdArtNotResponding, HdArtFailed, HdArtReady, HdArtIncomplete, HdArtOutdated, Play, Count
 };
 const char *previewName(Preview preview);
 
@@ -75,6 +77,7 @@ private:
     void drawOptionsPage();
     void drawBuildPage();
     void drawLogTools();
+    void drawHdArtPage();
     void drawPlayPage();
     void drawFooter();
     // What a bug report needs: the launcher, the machine, the steps and the
@@ -94,7 +97,20 @@ private:
     void runInstall(const InstallAction &action);
     void startBuild();
     void launchGame();
+    // Reads the game's settings file into the page; writes the launcher's own
+    // choices over the file as it is now, so a change made in the game's menu survives.
+    void readGameSettings();
     void writeGameSettings();
+    // The HD art generator: start (or resume) a job.
+    void startHdArt();
+    // Ends the generator of a job that has stopped reporting; the images already made are kept.
+    void forceStopHdArt();
+    // The state the HD art page shows: the job the client watches (draw() keeps it on the texture
+    // folder's job), or the fixed state of a preview.
+    hdart::Snapshot hdArtShown() const;
+    // The game's data folder and the HD texture pack folder, worked out as the game does.
+    std::filesystem::path hdArtData() const;
+    std::filesystem::path hdArtPackage() const;
     bool pageReachable(Page page) const;
     bool pageDone(Page page) const;
     void goTo(Page page);
@@ -110,6 +126,7 @@ private:
     // itself: the install buttons stay hidden.
     bool m_recompLauncher = false;
     Page m_page = Page::Disc;
+    Page m_lastPage = Page::Disc; // the page last drawn, to act once when one opens
     bool m_live = true;
     bool m_persist = true;
     double m_time = 0.0;
@@ -140,6 +157,9 @@ private:
 
     // Options page: the game's own settings, written before it starts.
     ui::Settings m_gameSettings;
+    // The file's settings as the launcher last read or wrote them. A field of
+    // m_gameSettings that differs from these is the launcher's own choice.
+    ui::Settings m_gameSettingsSynced;
     std::string m_gameSettingsPath;
 
     // Build page.
@@ -160,6 +180,18 @@ private:
 
     // Play page.
     std::string m_launchError;
+
+    // HD art page. The generator's client lives as long as the window; closing
+    // the window leaves a started generator running. A job another launcher or
+    // the game's menu started is watched too, from the texture folder's status.
+    std::unique_ptr<hdart::HdArtJob> m_hdArt;
+    std::string m_hdArtSetupError; // the generator's locator could not be written
+    std::string m_hdArtError;      // a start that failed, shown with Try again
+    uint64_t m_hdArtErrorJob = 0;  // the job shown when that start failed; another job's id drops the error
+    bool m_hdArtCancelSent = false; // Cancel was asked of a hung job; shown while the job stays hung
+    std::string m_hdArtStopError;   // a Force stop that was refused, shown while the job stays hung
+    uint64_t m_hdArtFeedbackJob = 0; // the job Cancel or Force stop was asked of; another job drops that feedback
+    hdart::Snapshot m_previewHdArt;
 
     std::shared_ptr<DialogPicks> m_picks = std::make_shared<DialogPicks>();
     mutable bool m_built = false;

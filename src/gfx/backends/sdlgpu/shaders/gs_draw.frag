@@ -17,7 +17,7 @@ layout(location = 1) noperspective in float vQ;
 layout(location = 2) noperspective in vec4 vColor;
 layout(location = 3) noperspective in float vFog;
 // Packed texel rectangle of a smooth 2D sprite: x = minU + minV * 1024,
-// y = maxU + maxV * 1024. Only read with FLAG_SMOOTH_2D.
+// y = maxU + maxV * 1024, both inclusive. Read with FLAG_SMOOTH_2D and FLAG_ANISO.
 layout(location = 4) flat in vec2 vTexelRect;
 
 layout(set = 2, binding = 0) uniform sampler2D gsTexture;
@@ -59,6 +59,8 @@ const uint FLAG_LINEAR = 1u << 5u;
 const uint FLAG_NATIVE_GRID = 1u << 6u;
 const uint FLAG_SMOOTH_2D = 1u << 7u;
 const uint FLAG_HD_VIDEO = 1u << 10u;
+// HD HUD sprite: the taps clamp to the HD texels of its texel rectangle (region).
+const uint FLAG_HD_HUD_CLAMP = 1u << 11u;
 
 const uint WRAP_REPEAT = 0u;
 const uint WRAP_CLAMP = 1u;
@@ -509,6 +511,167 @@ vec4 sampleScaleFx(vec2 texel) {
 }
 #endif
 
+#ifdef DQ8_ENABLE_ANISO
+// Anisotropic filtering: bit 12 of control.x, with the tap count in bits 13-15
+// as log2 (1..4). There are no mipmaps. The pixel's footprint in texels is the
+// image of its screen square under the texel Jacobian; its longer axis gets
+// bilinear taps, so a surface seen at a grazing angle keeps its detail along
+// that axis. The taps stay inside the sprite's texel rectangle (vTexelRect,
+// maximum inclusive) when it is set; an inverted rectangle means no limit.
+// Alpha stays that of the central bilinear sample.
+const uint FLAG_ANISO = 1u << 12u;
+
+// The plain bilinear sample at the texel centre, taken as the path below takes
+// it, so the alpha of a filtered sample is the filter-off alpha.
+vec4 bilinearCentre(vec2 texel, ivec2 texDim) {
+    vec2 base = texel - 0.5;
+    if ((params.control.x & FLAG_FST) != 0u)
+        base = floor(base * 16.0 + 0.002) / 16.0;
+    const vec2 fraction = fract(base);
+    const ivec2 corner = ivec2(floor(base));
+    const vec4 c00 = fetchTexel(corner, texDim);
+    const vec4 c10 = fetchTexel(corner + ivec2(1, 0), texDim);
+    const vec4 c01 = fetchTexel(corner + ivec2(0, 1), texDim);
+    const vec4 c11 = fetchTexel(corner + ivec2(1, 1), texDim);
+    return mix(mix(c00, c10, fraction.x), mix(c01, c11, fraction.x), fraction.y);
+}
+
+// Narrows the interval [s0, s1] so that centre + dir * s stays within [lo, hi]
+// on one axis. The centre must lie in [lo, hi], so 0 stays inside [s0, s1] when
+// it did before.
+void anisoClipAxis(float centre, float dir, float lo, float hi, inout float s0, inout float s1) {
+    if (abs(dir) < 1.0e-6)
+        return;
+    const float t0 = (lo - centre) / dir;
+    const float t1 = (hi - centre) / dir;
+    s0 = max(s0, min(t0, t1));
+    s1 = min(s1, max(t0, t1));
+}
+
+// Writes the filtered RGB and returns true. Returns false when the plain
+// bilinear sample must stand: a footprint of one texel or less, non-finite or
+// degenerate derivatives, or |Q| near zero.
+bool anisotropicRgb(vec2 texel, ivec2 texDim, out vec3 rgb) {
+    // Derivatives come first, while every lane of the quad is still in step.
+    const vec2 dUvX = dFdx(vTexCoord);
+    const vec2 dUvY = dFdy(vTexCoord);
+    const float dQx = dFdx(vQ);
+    const float dQy = dFdy(vQ);
+
+    // Texel-space derivatives. STQ divides per pixel, so d(S/Q) = (dS - (S/Q) dQ) / Q,
+    // scaled by the texture size as the centre sample is.
+    vec2 dx;
+    vec2 dy;
+    if ((params.control.x & FLAG_FST) != 0u) {
+        dx = dUvX;
+        dy = dUvY;
+    } else {
+        if (!(abs(vQ) > 1.0e-8))
+            return false;
+        const float invQ = 1.0 / vQ;
+        const vec2 uv = vTexCoord * invQ;
+        dx = (dUvX - uv * dQx) * invQ * params.textureSize.xy;
+        dy = (dUvY - uv * dQy) * invQ * params.textureSize.xy;
+    }
+
+    // Texel Jacobian: rows u and v, columns x and y. rhoMax is its largest
+    // singular value in texels, by the formula of tools/gsdump/backend_trace_replay.cpp.
+    const float a = dx.x;
+    const float b = dy.x;
+    const float c = dx.y;
+    const float d = dy.y;
+    const float rhoMax = (length(vec2(a + d, c - b)) + length(vec2(a - d, c + b))) * 0.5;
+    // The bound keeps the tap positions inside the range an int can hold.
+    if (!(rhoMax > 1.0 && rhoMax < 4096.0))
+        return false;
+
+    // Major axis: the left singular vector, an eigenvector of J J^T for rhoMax^2.
+    const float A = a * a + b * b;
+    const float B = a * c + b * d;
+    const float C = c * c + d * d;
+    const float lambda = 0.5 * (A + C) + length(vec2(0.5 * (A - C), B));
+    const vec2 axisA = vec2(B, lambda - A);
+    const vec2 axisB = vec2(lambda - C, B);
+    const vec2 axis = dot(axisA, axisA) >= dot(axisB, axisB) ? axisA : axisB;
+    const float axisLength = length(axis);
+    if (!(axisLength > 1.0e-12))
+        return false;
+    const vec2 dir = axis / axisLength;
+
+    // Taps: the major axis over the minor one, rounded up, so an isotropic
+    // footprint takes one tap, the bilinear sample itself. The tolerance keeps
+    // float error in the minor axis from adding a tap.
+    const float sigmaMin = abs(a * d - b * c) / rhoMax;
+    const float tapRatio = ceil(rhoMax / max(sigmaMin, 1.0) - 1.0e-3);
+    const int maxTaps = 1 << clamp(int((params.control.x >> 13u) & 7u), 1, 4);
+    const int taps = clamp(int(min(tapRatio, 16.0)), 1, maxTaps);
+
+    // Sprite rectangle, maximum inclusive. A texel position in [min + 0.5, max + 0.5]
+    // makes its bilinear pair read texels min..max only.
+    const uint packedMin = uint(vTexelRect.x);
+    const uint packedMax = uint(vTexelRect.y);
+    const ivec2 rectMin = ivec2(int(packedMin & 1023u), int(packedMin >> 10u));
+    const ivec2 rectMax = ivec2(int(packedMax & 1023u), int(packedMax >> 10u));
+    const bool limited = all(lessThanEqual(rectMin, rectMax));
+    const vec2 boxLo = vec2(rectMin) + 0.5;
+    const vec2 boxHi = vec2(rectMax) + 0.5;
+
+    // The taps spread along the major axis, centred on the pixel, and the span
+    // is cut to the rectangle. The cut is measured from the centre moved into
+    // the rectangle. A pixel outside it along an axis the taps run along has its
+    // centre on that edge, so the span is zero and every tap lands on the clamped
+    // centre, which is the plain bilinear sample there. Only a pixel outside along
+    // an axis the taps do not run along keeps its spread. The span is then made
+    // symmetric: a one-sided cut would move the taps' midpoint off the pixel and
+    // seam neighbouring triangles. The taps stay centred on the pixel, and the
+    // clamp below holds them in the rectangle.
+    float s0 = -0.5 * rhoMax;
+    float s1 = 0.5 * rhoMax;
+    if (limited) {
+        const vec2 spanCentre = clamp(texel, boxLo, boxHi);
+        anisoClipAxis(spanCentre.x, dir.x, boxLo.x, boxHi.x, s0, s1);
+        anisoClipAxis(spanCentre.y, dir.y, boxLo.y, boxHi.y, s0, s1);
+        const float reach = min(-s0, s1);
+        s0 = -reach;
+        s1 = reach;
+    }
+
+    const bool tcc = (params.control.x & FLAG_TCC) != 0u;
+    const float spacing = (s1 - s0) / float(taps);
+    vec3 rgbSum = vec3(0.0);
+    vec3 rgbWeighted = vec3(0.0);
+    float alphaSum = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        if (i >= taps)
+            break;
+        vec2 p = texel + dir * (s0 + (float(i) + 0.5) * spacing);
+        if (limited)
+            p = clamp(p, boxLo, boxHi);
+        const vec2 base = p - 0.5;
+        const ivec2 corner = ivec2(floor(base));
+        const vec2 fraction = base - vec2(corner);
+        // The +1 neighbour stops at the rectangle's last texel. At that edge the
+        // fraction is zero, so the clamp changes no weight.
+        const ivec2 next = limited ? min(corner + 1, rectMax) : corner + 1;
+        const vec4 c00 = fetchTexel(corner, texDim);
+        const vec4 c10 = fetchTexel(ivec2(next.x, corner.y), texDim);
+        const vec4 c01 = fetchTexel(ivec2(corner.x, next.y), texDim);
+        const vec4 c11 = fetchTexel(next, texDim);
+        const vec4 tap = mix(mix(c00, c10, fraction.x), mix(c01, c11, fraction.x), fraction.y);
+        rgbSum += tap.rgb;
+        rgbWeighted += tap.rgb * tap.a;
+        alphaSum += tap.a;
+    }
+
+    // Texel alpha weights the average when it counts, as sampleSmooth2d does.
+    if (tcc && alphaSum >= 1.0 / 512.0)
+        rgb = rgbWeighted / alphaSum;
+    else
+        rgb = rgbSum / float(taps);
+    return true;
+}
+#endif
+
 vec4 sampleTexture() {
     vec2 texel;
     if ((params.control.x & FLAG_FST) != 0u) {
@@ -588,7 +751,7 @@ vec4 sampleTexture() {
         const ivec2 first = ivec2(floor(physical));
         const vec2 weight = physical - vec2(first);
         const ivec2 scaledSize = ivec2(params.textureSize.xy) * sourceScale;
-        if (uint(params.misc.z) == 0u &&
+        if (uint(params.misc.z) == 0u && (params.control.x & FLAG_HD_HUD_CLAMP) == 0u &&
             ((params.control.w & 2u) == 0u) && ((params.control.w & 8u) == 0u) &&
             all(greaterThanEqual(first, ivec2(0))) && all(lessThan(first + 1, scaledSize))) {
             const ivec2 bound = min(scaledSize, texDim) - 1;
@@ -598,9 +761,17 @@ vec4 sampleTexture() {
             const vec4 c11 = texelFetch(gsTexture, clamp(first + ivec2(1, 1), ivec2(0), bound), 0);
             return mix(mix(c00, c10, weight.x), mix(c01, c11, weight.x), weight.y);
         }
+        // HD HUD sprite: a tap past its texel rectangle takes the edge HD texel,
+        // which is the clamp at HD density. Clamping the GS texel alone would keep
+        // the tap's own quarter of the edge texel, inside the cell.
+        const bool hudClamp = (params.control.x & FLAG_HD_HUD_CLAMP) != 0u;
+        const ivec2 hudMin = ivec2(params.region.x, params.region.z) * sourceScale;
+        const ivec2 hudMax = ivec2(params.region.y, params.region.w) * sourceScale + (sourceScale - 1);
         vec4 taps[4];
         for (int i = 0; i < 4; ++i) {
-            const ivec2 p = first + ivec2(i & 1, i >> 1);
+            ivec2 p = first + ivec2(i & 1, i >> 1);
+            if (hudClamp)
+                p = clamp(p, hudMin, hudMax);
             // Integer floor division: exact at odd scales (a float divide by
             // 3 can land below a whole number), and texels left of zero wrap
             // like the GS's.
@@ -610,6 +781,15 @@ vec4 sampleTexture() {
         }
         return mix(mix(taps[0], taps[1], weight.x), mix(taps[2], taps[3], weight.x), weight.y);
     }
+
+#ifdef DQ8_ENABLE_ANISO
+    // Native-grid copies keep their sub-sample plane and stay bit-exact.
+    if ((params.control.x & FLAG_ANISO) != 0u && (params.control.x & FLAG_NATIVE_GRID) == 0u) {
+        vec3 filtered;
+        if (anisotropicRgb(texel, texDim, filtered))
+            return vec4(filtered, bilinearCentre(texel, texDim).a);
+    }
+#endif
 
     // Bilinear about the texel centre, matching the GS's half-texel offset.
     vec2 base = texel - 0.5;

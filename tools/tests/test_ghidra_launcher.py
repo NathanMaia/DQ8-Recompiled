@@ -6,24 +6,45 @@ import subprocess
 import tempfile
 import unittest
 
+from bash_locator import find_bash
+
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ghidra/run_analysis.sh"
 
 
+def bash_path(bash, path):
+    """Spell path the way bash reads it: /c/... rather than C:\\... on Git for Windows.
+
+    The script prepends $JAVA_HOME/bin to PATH, and the colon after a drive letter
+    would split that entry, so JAVA_HOME must already be in bash form.
+    """
+    return subprocess.run([bash, "-c", 'cd "$1" && pwd', "bash-path", str(path)],
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
 class GhidraLauncherTests(unittest.TestCase):
     def test_unknown_stage_fails_before_configuration(self):
-        result = subprocess.run(["bash", str(SCRIPT), "unknown"], capture_output=True, text=True)
+        bash = find_bash()
+        if bash is None:
+            self.skipTest("no working bash on this machine")
+        result = subprocess.run([bash, str(SCRIPT), "unknown"], capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn("usage:", result.stderr)
 
     def test_missing_explicit_inputs_fail(self):
+        bash = find_bash()
+        if bash is None:
+            self.skipTest("no working bash on this machine")
         environment = {k: v for k, v in os.environ.items() if k not in {"GHIDRA_HOME", "ELF"}}
-        result = subprocess.run(["bash", str(SCRIPT), "post"], env=environment,
+        result = subprocess.run([bash, str(SCRIPT), "post"], env=environment,
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn("set GHIDRA_HOME", result.stderr)
 
     def test_import_and_export_keep_paths_and_region_overlays(self):
+        bash = find_bash()
+        if bash is None:
+            self.skipTest("no working bash on this machine")
         with tempfile.TemporaryDirectory(prefix="dq8 tools ") as directory:
             root = Path(directory)
             launcher = root / "ghidra/support/analyzeHeadless"
@@ -49,18 +70,20 @@ class GhidraLauncherTests(unittest.TestCase):
             elf = disc / "SLUS_212.07"
             elf.write_bytes(blob)
             environment = {**os.environ, "GHIDRA_HOME": str(root / "ghidra"),
-                           "JAVA_HOME": str(root / "jdk"), "ELF": str(elf),
+                           "JAVA_HOME": bash_path(bash, root / "jdk"), "ELF": str(elf),
                            "PROJECT_DIR": str(root / "project"), "OUT_DIR": str(root / "csv"),
                            "COMMAND_LOG": str(root / "commands.jsonl")}
             environment.pop("OVERLAYS", None)
             environment.pop("BIN_DIR", None)
-            result = subprocess.run(["bash", str(SCRIPT), "all"], env=environment,
+            result = subprocess.run([bash, str(SCRIPT), "all"], env=environment,
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             commands = [json.loads(line) for line in (root / "commands.jsonl").read_text().splitlines()]
             self.assertEqual(len(commands), 3)
-            self.assertIn(str(elf), commands[0])
-            self.assertIn(str(disc / "BIN"), commands[0])
+            # The script joins some paths with "/" (e.g. $BIN_DIR), which Windows also accepts.
+            paths = [Path(arg) for arg in commands[0]]
+            self.assertIn(elf, paths)
+            self.assertIn(disc / "BIN", paths)
             self.assertIn("0x00100010", commands[0])
             self.assertIn("VIEWER", commands[0])
             self.assertIn("VIEWER", commands[2])

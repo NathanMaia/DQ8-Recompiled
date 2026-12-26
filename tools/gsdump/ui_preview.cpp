@@ -236,6 +236,9 @@ int main(int argc, char **argv) {
         last = ticks;
         return static_cast<uint64_t>(renders);
     };
+    // The HD art section draws from readings made up here, not from a generator.
+    auto hdReading = std::make_shared<ui::HdArtReading>();
+    host.hdArtReading = [hdReading] { return *hdReading; };
     ui::Overlay overlay(*backend, settings, settingsPath, host);
     if (!overlay.initialize(window, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, error)) {
         std::fprintf(stderr, "FAIL: %s\n", error.c_str());
@@ -381,6 +384,113 @@ int main(int argc, char **argv) {
     settle(20);
     shoot("shortcuts");
 
+    // The HD art section in each state, over a status made up for it. showHdArt scrolls the page to it.
+    overlay.setMenuOpen(false);
+    const auto hdArtShot = [&](const char *name, ui::HdArtReading reading, bool confirm) {
+        *hdReading = std::move(reading);
+        overlay.showHdArt();
+        if (confirm)
+            overlay.showHdArtConfirm();
+        settle(30);
+        shoot(name);
+    };
+    const auto madeUp = [](hdart::State state) {
+        ui::HdArtReading reading;
+        reading.available = true;
+        reading.tools.found = true;
+        reading.tools.upscaler = "upscaler.exe";
+        reading.snapshot.state = state;
+        return reading;
+    };
+    // A job that ends reads the HD art pack again, once: the backend counts the requests.
+    *hdReading = madeUp(hdart::State::Running);
+    settle(3);
+    const uint64_t reloadsBefore = backend->hdTextureReloadRequestsForTests();
+    *hdReading = madeUp(hdart::State::Done);
+    settle(10);
+    const uint64_t reloads = backend->hdTextureReloadRequestsForTests() - reloadsBefore;
+    if (reloads != 1) {
+        std::fprintf(stderr, "FAIL: a finished job asked for %llu pack reloads, not 1\n",
+                     static_cast<unsigned long long>(reloads));
+        ++failures;
+    }
+    hdArtShot("hdart-stopped", madeUp(hdart::State::None), false);
+    hdArtShot("hdart-confirm", madeUp(hdart::State::None), true);
+    {
+        ui::HdArtReading reading = madeUp(hdart::State::Running);
+        reading.snapshot.percent = 42;
+        reading.snapshot.detail = "17/40";
+        reading.snapshot.stage = "frames";
+        reading.snapshot.stageIndex = 2;
+        reading.snapshot.stageCount = 5;
+        reading.snapshot.elapsedMs = 65000;
+        reading.snapshot.hasEta = true;
+        reading.snapshot.etaMs = 240000;
+        hdArtShot("hdart-running", reading, false);
+    }
+    {
+        // No total yet: a sliding bar, and no estimate to show.
+        ui::HdArtReading reading = madeUp(hdart::State::Running);
+        reading.snapshot.elapsedMs = 9000;
+        hdArtShot("hdart-running-unknown", reading, false);
+    }
+    {
+        ui::HdArtReading reading = madeUp(hdart::State::Running);
+        reading.snapshot.interrupted = true;
+        reading.snapshot.percent = 42;
+        reading.snapshot.detail = "17/40";
+        hdArtShot("hdart-interrupted", reading, false);
+    }
+    {
+        ui::HdArtReading reading = madeUp(hdart::State::Error);
+        reading.snapshot.error = "disk full";
+        reading.snapshot.failed = 2;
+        hdArtShot("hdart-error", reading, false);
+    }
+    hdArtShot("hdart-ready", madeUp(hdart::State::Done), false);
+    {
+        // Made under an older recipe: still usable, with the Update HD art button.
+        ui::HdArtReading reading = madeUp(hdart::State::Done);
+        reading.snapshot.outdated = true;
+        hdArtShot("hdart-outdated", reading, false);
+    }
+    {
+        ui::HdArtReading reading;
+        reading.problem = "hdart-tools.txt was not found beside settings.ini, and DQ8_HDART_TOOLS names none.";
+        hdArtShot("hdart-unavailable", reading, false);
+    }
+    {
+        ui::HdArtReading reading;
+        reading.tools.found = true;
+        reading.problem = "hdart-tools.txt does not give a usable upscaler: ";
+        hdArtShot("hdart-no-upscaler", reading, false);
+    }
+    {
+        // The run ended, and some images were not made.
+        ui::HdArtReading reading = madeUp(hdart::State::Done);
+        reading.snapshot.failed = 2;
+        hdArtShot("hdart-incomplete", reading, false);
+    }
+    {
+        // Working, its beat stopped, and its lock is still held: the generator is hung.
+        ui::HdArtReading reading = madeUp(hdart::State::Running);
+        reading.snapshot.interrupted = true;
+        reading.snapshot.alive = true;
+        reading.snapshot.percent = 42;
+        reading.snapshot.detail = "17/40";
+        hdArtShot("hdart-not-responding", reading, false);
+    }
+    {
+        // The generator could not start: its message shows under the button.
+        *hdReading = madeUp(hdart::State::None);
+        overlay.showHdArt();
+        overlay.showHdArtConfirm();
+        overlay.startHdArt();
+        settle(30);
+        shoot("hdart-start-error");
+    }
+    overlay.setMenuOpen(false);
+
     // In play: no menu, the frame-rate counter, fast-forward and a notification.
     overlay.setMenuOpen(false);
     overlay.setFastForward(true);
@@ -399,6 +509,6 @@ int main(int argc, char **argv) {
         SDL_DetachVirtualJoystick(virtualId);
     SDL_ReleaseGPUTexture(device, backdrop);
     SDL_ReleaseGPUTexture(device, target);
-    std::puts(failures == 0 ? "PASS: menu preview drew every view" : "FAIL: some views were not saved");
+    std::puts(failures == 0 ? "PASS: menu preview drew every view" : "FAIL: some views were not saved, or a check failed");
     return failures == 0 ? 0 : 1;
 }

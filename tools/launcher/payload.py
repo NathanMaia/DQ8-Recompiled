@@ -6,7 +6,8 @@ C++ compiler, so a player downloads one archive and installs nothing else.
       source/        this checkout with its submodules, tracked files only
       fetch/         the sources CMake's FetchContent would clone with git
       tools/         Python, CMake, Ninja and pkgconf, relocatable, and the
-                     recompiler, built from source/
+                     recompiler, built from source/; on Windows also Pillow
+                     and the upscaler that make the HD art
       deps/          SDL3 (static) and FFmpeg (shared, MPEG-2 only)
       licenses/      the licenses of what tools/ and deps/ were built from
       payload.json   versions and where each tool lives
@@ -17,8 +18,9 @@ build fetches without them):
 
     python3 tools/launcher/payload.py --out build/payload
 
-Every download is pinned by SHA-256. Windows takes FFmpeg from PS2Recomp's own
-prebuilt download at build time, so its payload has no FFmpeg.
+Every download is pinned by SHA-256, and one that the checkout's thirdparty/archives
+holds is taken from there. Windows takes FFmpeg from PS2Recomp's own prebuilt
+download at build time, so its payload has no FFmpeg.
 """
 from __future__ import annotations
 
@@ -33,7 +35,7 @@ import sys
 import tarfile
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 PYTHON_RELEASE = "20261003"
 PYTHON_VERSION = "3.12.15"
@@ -104,8 +106,37 @@ WHEELS = {
     }),
 }
 
+# Windows only, for the HD art generator. Pillow is the wheel PyPI has for this
+# Python, and it goes into that Python's own site-packages, as an install would.
+PILLOW = ("13.0.0", "ff/cd/73a79ecdc822076002eb24b5e1e4a530b0bb5310fcb6d239abbec877110b/"
+          "pillow-13.0.0-cp312-cp312-win_amd64.whl",
+          "ff3fe9eb621fbb9db4c4be33ab946f6bac5f98ab50ca8d3260503653656c961b")
+# Windows only: the upscaler's files as the checkout's tools/upscaler keeps them,
+# each pinned by SHA-256. The payload ships these.
+UPSCALER_FILES = {
+    "realesrgan-ncnn-vulkan.exe": "07e49f7cbb4ede01ae4dd4c399d3a7e5846e3d2085c3128eff881e55cb7b1a0c",
+    "models/realesrgan-x4plus.bin": "713ee713b0353afaa27976f0563a64a5043bd70b9bd8936c2e26e25ebcdbcddf",
+    "models/realesrgan-x4plus.param": "35330ececcea33b6c397a72548e788d5d53becee4734c50b7fada36e89f10a86",
+    "models/realesrgan-x4plus-anime.bin": "fe01c269cfd10cdef8e018ab66ebe750cf79c7af4d1f9c16c737e1295229bacc",
+    "models/realesrgan-x4plus-anime.param": "2b8fb6e0ae4d2d85704ca08c119a2f5ea40add4f2ecd512eb7f4cd44b6127ed4",
+}
+# Microsoft's OpenMP runtime, which the upscaler loads. The repository does not keep it (it is
+# Microsoft's file), so the payload always takes it from the release zip below. The copy the
+# repository used to keep had SHA-256 8f72ef2e483465444b2059fc6744d6cb22cd8d8a27f6fa56befd2a42dcd0f78b.
+UPSCALER_RUNTIME = ("vcomp140.dll",)
+# Windows only, for a checkout that lacks some of UPSCALER_FILES, and for UPSCALER_RUNTIME:
+# Real-ESRGAN-ncnn-vulkan from its release zip, pinned whole. Only the members of UPSCALER_FILES
+# and UPSCALER_RUNTIME are kept: the demos, and vcomp140d.dll, the debug runtime.
+UPSCALER = ("0.2.5.0", "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/"
+            "realesrgan-ncnn-vulkan-20220424-windows.zip",
+            "abc02804e17982a3be33675e4d471e91ea374e65b70167abc09e31acb412802d")
+
 SDL3 = ("3.4.16", "https://github.com/libsdl-org/SDL/releases/download/release-3.4.16/SDL3-3.4.16.tar.gz",
         "7322236cd12090c3eb40b9728be4d49c76f66ad17d04369584d4ecad5cf77c68")
+# The checkout's copy of that archive, without test/sample.wav and test/sword.wav, which are
+# third-party recordings the build does not use (thirdparty/archives/README.md). It is taken
+# from thirdparty/archives only when its bytes match; otherwise SDL3 is downloaded from its URL.
+SDL3_COPY = ("SDL3-3.4.16-trimmed.tar.gz", "d613bac91d02b98b5a89b083cd6463f69757634aa1a8cdd4f754058dff5bfd76")
 # Pinned from ffmpeg.org over HTTPS; the release's PGP signature is not checked here.
 FFMPEG = ("7.1.5", "https://ffmpeg.org/releases/ffmpeg-7.1.5.tar.xz",
           "de668509caf9e35e3cd162473441fdb29538c6d96ed080292b3cf9e6fc5d558f")
@@ -182,10 +213,21 @@ def exe(name: str, target: str) -> str:
     return name + ".exe" if target.startswith("windows") else name
 
 
-def fetch(url: str, sha256: str, cache: Path) -> Path:
-    """Downloads url into cache once; refuses anything but the pinned bytes."""
+def fetch(url: str, sha256: str, cache: Path, archives: Path, copy: tuple[str, str] | None = None) -> Path:
+    """The pinned bytes of url: the file in archives with them, else the cache, else a
+    download into the cache once. The file in archives is the one of url's name, or
+    copy's (name, SHA-256) when the checkout keeps the archive in another form. Refuses
+    anything but the pinned bytes."""
+    name = url.rsplit("/", 1)[1].replace("%2B", "+")
+    local_name, local_sha256 = copy or (name, sha256)
+    local = archives / local_name
+    if local.is_file():
+        digest = hashlib.sha256(local.read_bytes()).hexdigest()
+        if digest == local_sha256:
+            return local
+        print(f"payload: {local} has SHA-256 {digest}, not the pinned {local_sha256}; not used", flush=True)
     cache.mkdir(parents=True, exist_ok=True)
-    path = cache / url.rsplit("/", 1)[1].replace("%2B", "+")
+    path = cache / name
     if not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != sha256:
         print(f"payload: downloading {url}", flush=True)
         partial = path.with_suffix(path.suffix + ".part")
@@ -222,6 +264,38 @@ def unpack_wheel(wheel: Path, prefix: str, dest: Path) -> None:
                 os.chmod(target, mode)
 
 
+def extract_members(archive: Path, names: list, dest: Path) -> None:
+    """Copies the named members of a zip into dest under the same paths. The rest
+    of the archive stays out of the payload."""
+    with zipfile.ZipFile(archive) as zipped:
+        listed = set(zipped.namelist())
+        missing = [name for name in names if name not in listed]
+        if missing:
+            sys.exit(f"payload: {archive.name} has no {', '.join(missing)}")
+        for name in names:
+            target = dest / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zipped.open(name) as source, open(target, "wb") as out:
+                shutil.copyfileobj(source, out)
+
+
+def copy_upscaler(checkout: Path, dest: Path, pins: dict) -> bool:
+    """Copies the upscaler's files from the checkout's tools/upscaler, each as its
+    SHA-256 pins it. Returns False, with nothing copied, when the checkout lacks one;
+    a file with other bytes stops the payload."""
+    if not all((checkout / name).is_file() for name in pins):
+        return False
+    for name, sha256 in pins.items():
+        digest = hashlib.sha256((checkout / name).read_bytes()).hexdigest()
+        if digest != sha256:
+            sys.exit(f"payload: {checkout / name} has SHA-256 {digest}, expected {sha256}")
+    for name in pins:
+        target = dest / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(checkout / name, target)
+    return True
+
+
 def run(args: list, cwd: Path | None = None, env: dict | None = None) -> None:
     print("payload: $ " + " ".join(str(a) for a in args), flush=True)
     subprocess.run([str(a) for a in args], cwd=cwd, env=env, check=True)
@@ -235,11 +309,24 @@ def checkout_version(repo: Path) -> str:
     return git("rev-parse", "--short=7", "HEAD") + ("-dirty" if dirty else "")
 
 
+def left_out_of_player_source(name: str) -> bool:
+    """Whether a player's copy leaves out a tracked file: the source archives, whose
+    index.json and README.md stay, and the upscaler, which the payload keeps under
+    tools/ of its own. The source release takes both from the checkout."""
+    path = PurePosixPath(name)
+    if path.parent == PurePosixPath("thirdparty/archives"):
+        return name.endswith(".tar.gz")
+    return path.parts[:2] == ("tools", "upscaler")
+
+
 def copy_source(repo: Path, dest: Path, version: str) -> None:
-    """The checkout's tracked files, submodules included, and its version."""
+    """The checkout's tracked files, submodules included, less those that
+    left_out_of_player_source names, and its version."""
     listing = subprocess.run(["git", "-C", repo, "ls-files", "--recurse-submodules", "-z"],
                              check=True, capture_output=True).stdout.decode()
     for name in filter(None, listing.split("\0")):
+        if left_out_of_player_source(name):
+            continue
         source = repo / name
         if source.is_dir() and not source.is_symlink():
             continue  # a submodule git did not recurse into
@@ -270,11 +357,20 @@ def keep_licenses(source: Path, names: list, dest: Path) -> None:
         shutil.copy2(source / name, dest / name)
 
 
+# The upscaler's zip carries no license texts, so copies are kept in the repository.
+UPSCALER_LICENSES = ["Real-ESRGAN-LICENSE.txt", "Real-ESRGAN-ncnn-vulkan-LICENSE.txt", "ncnn-LICENSE.txt",
+                     "glslang-LICENSE.txt", "libwebp-LICENSE.txt"]
+
+
 def notices(version: str, target: str) -> str:
     ffmpeg = ("" if target.startswith("windows") else
               f"  FFmpeg {FFMPEG[0]:<9} LGPL 2.1 or later. Its source is published with every\n"
               f"                   release, as DQ8Recomp-{version}-ffmpeg-source.tar.xz.\n")
-    python = (f"  Python {WINDOWS_PYTHON[0]:<9} PSF License. python.org's build also bundles OpenSSL,\n"
+    pillow = (f"  Pillow {PILLOW[0]:<9} MIT-CMU (HPND) License, with the licenses of the libraries it bundles\n"
+              f"  Real-ESRGAN-ncnn-vulkan {UPSCALER[0]} MIT, with Real-ESRGAN and its models and ncnn\n"
+              "                   (BSD 3-Clause), in Real-ESRGAN/.\n"
+              if target.startswith("windows") else "")
+    python =(f"  Python {WINDOWS_PYTHON[0]:<9} PSF License. python.org's build also bundles OpenSSL,\n"
               "                   SQLite, libffi and others, whose licenses follow Python's own.\n"
               if target.startswith("windows") else
               f"  Python {PYTHON_VERSION:<9} PSF License. The python-build-standalone build\n"
@@ -289,11 +385,18 @@ def notices(version: str, target: str) -> str:
             f"  Ninja {WHEELS['ninja'][0]:<10} Apache License 2.0\n"
             f"  pkgconf {WHEELS['pkgconf'][0]:<8} ISC License\n"
             f"  SDL3 {SDL3[0]:<11} zlib License\n"
-            + ffmpeg +
+            + ffmpeg + pillow +
             "\nsource/ is DQ8Recomp with its submodules, and fetch/ the sources CMake would\n"
             "download for the build; both keep their own license files. tools/ps2recomp\n"
             "is PS2Recomp (GPL 3), built from source/thirdparty/PS2Recomp with the ELFIO,\n"
-            "fmt, toml11, libdwarf (LGPL 2.1) and Rabbitizer sources in fetch/.\n")
+            "fmt, toml11, libdwarf (LGPL 2.1) and Rabbitizer sources in fetch/.\n"
+            "\nsource/thirdparty/fsmangav2 holds the 4x-FSMangaV2 model, by Jacob (as listed on\n"
+            "OpenModelDB), converted to ncnn. Its topology is Real-ESRGAN's x4plus (BSD 3-Clause, text in\n"
+            "source/thirdparty/fsmangav2/Real-ESRGAN-LICENSE.txt).\n"
+            "It is licensed CC BY-NC-SA 4.0: it is not under DQ8Recomp's GPL 3, and it may be used\n"
+            "only non-commercially, so a commercial distribution must remove that folder first.\n"
+            "source/thirdparty/anime4k holds the Anime4K Upscale CNN x2 (VL) shader by bloc97 and\n"
+            "its ncnn conversion, under the MIT License. Each folder keeps its LICENSE.txt.\n")
 
 
 def tools_env(tools: dict, deps: Path, target: str) -> dict:
@@ -350,7 +453,10 @@ def recompiler_args(source: Path, target: str) -> list:
             # Mac, for compressed debug sections, which no PS2 executable has.
             "-DENABLE_DECOMPRESSION=OFF",
             # The icon, and what GCC 11 needs to compile it, as the launcher adds.
-            f"-DCMAKE_PROJECT_PS2Recomp_INCLUDE={(source / 'cmake' / 'Dq8Recompiler.cmake').as_posix()}"]
+            f"-DCMAKE_PROJECT_PS2Recomp_INCLUDE={(source / 'cmake' / 'Dq8Recompiler.cmake').as_posix()}",
+            # The sources come from thirdparty/archives. This module runs before
+            # PS2Recomp's first FetchContent_Declare, sse2neon's on ARM64 among them.
+            f"-DCMAKE_PROJECT_INCLUDE_BEFORE={(source / 'cmake' / 'Dq8Archives.cmake').as_posix()}"]
     if target.startswith("windows"):
         # Visual Studio's compiler, as the launcher uses.
         args += ["-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl"]
@@ -404,9 +510,11 @@ def check_pruned(out: Path, work: Path, fetched: list, tools: dict, env: dict, t
     # As the launcher names them: "spirv_cross-src" stands in for SPIRV_CROSS.
     sources = [f"-DFETCHCONTENT_SOURCE_DIR_{name[:-4].upper()}={(out / 'fetch' / name).as_posix()}"
                for name in fetched]
+    # Offline: the configure reads fetch/ alone and downloads nothing.
+    offline = ["-DFETCHCONTENT_FULLY_DISCONNECTED=ON", "-DCMAKE_POLICY_DEFAULT_CMP0170=NEW"]
     try:
         configure(out / "source", work / "recomp-pruned", work / "game-pruned", work, tools, out / "deps", env,
-                  target, sources)
+                  target, sources + offline)
     except subprocess.CalledProcessError:
         sys.exit("payload: the build does not configure from the pruned sources in fetch/; "
                  "PRUNE takes something it reads.")
@@ -424,11 +532,13 @@ def check_pruned(out: Path, work: Path, fetched: list, tools: dict, env: dict, t
 
 
 def harvest_fetch(source: Path, work: Path, fetch_dir: Path, tools: dict, deps: Path, env: dict,
-                  target: str) -> list:
+                  target: str, archives: Path) -> list:
     """Configures the recompiler and the game, and keeps the sources
-    FetchContent cloned."""
+    FetchContent cloned. The copy's source has no archives, so they come from the
+    checkout's thirdparty/archives."""
     recomp, game = work / "recomp", work / "game"
-    configure(source, recomp, game, work, tools, deps, env, target, [])
+    configure(source, recomp, game, work, tools, deps, env, target,
+              [f"-DDQ8_ARCHIVES_DIR={archives.as_posix()}"])
     # This is the configure a player's build gets. Without FFmpeg the game still
     # builds and runs, and shows garbage for every movie, as Windows releases did.
     if not decodes_movies(game / "CMakeCache.txt"):
@@ -471,20 +581,39 @@ def main() -> None:
     work.mkdir(parents=True)
 
     print(f"payload: {target} into {out}", flush=True)
-    version = args.version or checkout_version(args.repo.resolve())
-    copy_source(args.repo.resolve(), out / "source", version)
+    repo = args.repo.resolve()
+    archives = repo / "thirdparty" / "archives"
+
+    def download(url: str, sha256: str, copy: tuple[str, str] | None = None) -> Path:
+        return fetch(url, sha256, cache, archives, copy)
+
+    version = args.version or checkout_version(repo)
+    copy_source(repo, out / "source", version)
 
     tools_dir = out / "tools"
     licenses = out / "licenses"
     if target.startswith("windows"):
         # A NuGet package is a zip; its tools/ is the installation.
-        unpack_wheel(fetch(WINDOWS_PYTHON[1], WINDOWS_PYTHON[2], cache), "tools/", tools_dir / "python")
+        unpack_wheel(download(WINDOWS_PYTHON[1], WINDOWS_PYTHON[2]), "tools/", tools_dir / "python")
+        # The HD art generator's Pillow: the wheel's own package and its .dist-info.
+        pillow = download(PYPI + PILLOW[1], PILLOW[2])
+        unpack_wheel(pillow, "", tools_dir / "python" / "Lib" / "site-packages")
+        wheel_licenses(pillow, licenses / "Pillow")
+        upscaler_dir = tools_dir / "upscaler"
+        if copy_upscaler(repo / "tools" / "upscaler", upscaler_dir, UPSCALER_FILES):
+            from_release = list(UPSCALER_RUNTIME)
+        else:
+            print("payload: the checkout's tools/upscaler lacks some of its files; "
+                  "taking the upscaler from its release", flush=True)
+            from_release = list(UPSCALER_FILES) + list(UPSCALER_RUNTIME)
+        extract_members(download(UPSCALER[1], UPSCALER[2]), from_release, upscaler_dir)
+        keep_licenses(Path(__file__).resolve().parent / "upscaler-licenses", UPSCALER_LICENSES, licenses / "Real-ESRGAN")
     else:
         triple, sha = PYTHON[target]
         name = f"cpython-{PYTHON_VERSION}+{PYTHON_RELEASE}-{triple}-install_only_stripped.tar.gz"
         url = (f"https://github.com/astral-sh/python-build-standalone/releases/download/{PYTHON_RELEASE}/"
                + name.replace("+", "%2B"))
-        untar(fetch(url, sha, cache), tools_dir)  # unpacks python/
+        untar(download(url, sha), tools_dir)  # unpacks python/
     # The shallowest one is CPython's own; deeper ones belong to bundled packages.
     found = sorted((tools_dir / "python").rglob("LICENSE.txt"), key=lambda path: len(path.parts))
     if not found:
@@ -493,7 +622,7 @@ def main() -> None:
     for tool, (tool_version, prefix, pins) in WHEELS.items():
         path, digest = pins.get(target) or pins["macos"]
         dest = tools_dir / tool / ("" if tool == "cmake" else "bin")
-        wheel = fetch(PYPI + path, digest, cache)
+        wheel = download(PYPI + path, digest)
         unpack_wheel(wheel, prefix, dest)
         wheel_licenses(wheel, licenses / {"cmake": "CMake", "ninja": "Ninja"}.get(tool, tool))
     # CMake's notices, its own and its bundled libraries', wherever the wheel
@@ -514,23 +643,26 @@ def main() -> None:
 
     deps = out / "deps"
     env = tools_env(tools, deps, target)
-    build_sdl3(fetch(SDL3[1], SDL3[2], cache), work, deps, tools, env, args.jobs)
+    build_sdl3(download(SDL3[1], SDL3[2], SDL3_COPY), work, deps, tools, env, args.jobs)
     keep_licenses(work / "SDL3-src", ["LICENSE.txt"], licenses / "SDL3")
     if not target.startswith("windows"):
-        build_ffmpeg(fetch(FFMPEG[1], FFMPEG[2], cache), work, deps, target, env, args.jobs)
+        build_ffmpeg(download(FFMPEG[1], FFMPEG[2]), work, deps, target, env, args.jobs)
         keep_licenses(work / f"ffmpeg-{FFMPEG[0]}", ["COPYING.LGPLv2.1", "LICENSE.md"], licenses / "FFmpeg")
     (licenses / "README.txt").write_text(notices(version, target))
     for unused in ("share/doc", "share/man", "share/ffmpeg"):
         shutil.rmtree(deps / unused, ignore_errors=True)
 
-    fetched = harvest_fetch(out / "source", work, out / "fetch", tools, deps, env, target)
+    fetched = harvest_fetch(out / "source", work, out / "fetch", tools, deps, env, target, archives)
     recompiler = build_recompiler(work / "recomp", tools_dir, tools, env, target, args.jobs)
     prune(out, target)
     # What the translation's scripts import, after the pruning: a release once
-    # went out without threading.
-    run([python, "-I", "-c", "import hashlib, json, subprocess, threading"])
+    # went out without threading. On Windows, the HD art generator's Pillow too:
+    # it finds site-packages only if the Python's ._pth file lets it.
+    modules = "hashlib, json, subprocess, threading" + (", PIL.Image" if target.startswith("windows") else "")
+    run([python, "-I", "-c", f"import {modules}"])
     check_pruned(out, work, fetched, tools, env, target)
 
+    upscaler = tools_dir / "upscaler" / "realesrgan-ncnn-vulkan.exe"
     manifest = {
         "version": version,
         "platform": target,
@@ -541,11 +673,12 @@ def main() -> None:
             "ninja": str(tools["ninja_bin"].relative_to(out).as_posix()),
             "pkgconf": str(pkgconf.relative_to(out).as_posix()),
             "recompiler": str(recompiler.relative_to(out).as_posix()),
-        },
+        } | ({"upscaler": str(upscaler.relative_to(out).as_posix())} if target.startswith("windows") else {}),
         "versions": {"Python": WINDOWS_PYTHON[0] if target.startswith("windows") else PYTHON_VERSION,
                      "CMake": WHEELS["cmake"][0], "Ninja": WHEELS["ninja"][0],
                      "pkgconf": WHEELS["pkgconf"][0], "SDL3": SDL3[0]}
-                    | ({} if target.startswith("windows") else {"FFmpeg": FFMPEG[0]}),
+                    | ({"Pillow": PILLOW[0], "Real-ESRGAN-ncnn-vulkan": UPSCALER[0]} if target.startswith("windows")
+                       else {"FFmpeg": FFMPEG[0]}),
         "fetched": fetched,
     }
     (out / "payload.json").write_text(json.dumps(manifest, indent=2) + "\n")

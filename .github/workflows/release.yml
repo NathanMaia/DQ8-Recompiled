@@ -8,8 +8,8 @@ on:
   push:
     branches: [main]
   # What a payload is built from: the launcher, the UI code it shares with the
-  # game, the CMake files the payload's configure runs, and the submodules.
-  # The AppImage and the RecompLauncher manifest are packaged with it.
+  # game, the CMake files the payload's configure runs, the submodules, and the
+  # upscaler's files. The AppImage and the RecompLauncher manifest are packaged with it.
   pull_request:
     paths:
       - 'tools/launcher/**'
@@ -18,6 +18,7 @@ on:
       - '**/CMakeLists.txt'
       - 'cmake/**'
       - 'thirdparty/**'
+      - 'tools/upscaler/**'
       - 'recomplauncher.json'
       - '.github/workflows/release.yml'
       - '.github/release-notes.md'
@@ -64,9 +65,11 @@ jobs:
       run:
         shell: bash
     steps:
+      # The top-level submodules only: simde's test suite, with its munit submodule,
+      # is not built.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: recursive
+          submodules: true
           persist-credentials: false
 
       - name: Name the build after its commit
@@ -161,12 +164,19 @@ jobs:
           ls -l upload
 
       # GitHub's own source archives leave the submodules out; the payload's
-      # copy has them. FFmpeg's source goes with its LGPL libraries.
+      # copy has them. The payload's copy leaves out the source archives and the
+      # upscaler, which the source release keeps. FFmpeg's source goes with its
+      # LGPL libraries.
       - name: Add the source and FFmpeg's
         if: matrix.sources
         run: |
-          tar -C build/payload -czf "upload/DQ8Recomp-$VERSION-source.tar.gz" \
-            --transform "s,^source,DQ8Recomp-$VERSION," source
+          stage="build/source-release/DQ8Recomp-$VERSION"
+          rm -rf build/source-release
+          mkdir -p "$stage"
+          cp -a build/payload/source/. "$stage/"
+          cp -a thirdparty/archives/. "$stage/thirdparty/archives/"
+          cp -a tools/upscaler "$stage/tools/upscaler"
+          tar -C build/source-release -czf "upload/DQ8Recomp-$VERSION-source.tar.gz" "DQ8Recomp-$VERSION"
           cp build/payload-cache/ffmpeg-*.tar.xz "upload/DQ8Recomp-$VERSION-ffmpeg-source.tar.xz"
           ls -l upload
 

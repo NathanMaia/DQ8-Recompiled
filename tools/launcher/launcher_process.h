@@ -47,7 +47,24 @@ int runProcessLogged(const std::vector<std::string> &args, const ChildEnvironmen
 // The first line of `args`'s output, for version probes; empty on failure.
 std::string probeOutput(const std::vector<std::string> &args, const ChildEnvironment &environment);
 
-// The directory list PATH would give, with `extra` first.
+// The directory list PATH would give, with `extra` first. On Windows the folders
+// that hold Cygwin's runtime are left out, whatever they are called: the tools
+// there are POSIX ones and cannot drive Visual Studio's compiler. MSYS folders stay,
+// since Git for Windows runs its scripts with the sh in usr\bin.
 std::string joinedPath(const std::vector<std::string> &extra);
+
+// Whether `dir` holds Cygwin's runtime (cygwin1.dll). Always false off Windows.
+bool cygwinRuntimeDir(const std::string &dir);
+// Whether `dir` holds a Cygwin or MSYS runtime (cygwin1.dll or msys-2.0.dll): a
+// program there is never one the build uses. Always false off Windows.
+bool posixRuntimeDir(const std::string &dir);
+
+// The variables that set key=value in the git configuration a child inherits:
+// git 2.31 and later reads GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n
+// from the environment, ahead of its config files, so no file is written. `count`
+// is the GIT_CONFIG_COUNT the environment already has ("" when unset), and the new
+// pair goes after the entries already there. A count that is not a number has none.
+std::vector<std::pair<std::string, std::string>> gitConfigVariables(const std::string &count, const std::string &key,
+                                                                    const std::string &value);
 
 } // namespace dq8::launcher

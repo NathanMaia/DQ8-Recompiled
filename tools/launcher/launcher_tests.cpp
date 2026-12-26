@@ -9,6 +9,7 @@
 #include "launcher_process.h"
 #include "launcher_sha256.h"
 #include "launcher_tools.h"
+#include "ui/hdart_job.h"
 #include "ui/ui_settings.h"
 
 #if defined(_WIN32)
@@ -27,12 +28,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -435,6 +438,97 @@ void pathLimits() {
                 "where paths have no such limit, the same folder unpacks: " + error);
     }
     std::filesystem::remove_all(root, ec);
+}
+
+// Git reads core.longpaths from the environment a child gets, after the entries
+// already there, so no git configuration file is written.
+void gitLongPaths() {
+    using Pairs = std::vector<std::pair<std::string, std::string>>;
+    require(gitConfigVariables("", "core.longpaths", "true") ==
+                Pairs{{"GIT_CONFIG_KEY_0", "core.longpaths"}, {"GIT_CONFIG_VALUE_0", "true"}, {"GIT_CONFIG_COUNT", "1"}},
+            "with no git entries, the first one is entry 0");
+    require(gitConfigVariables("2", "core.longpaths", "true") ==
+                Pairs{{"GIT_CONFIG_KEY_2", "core.longpaths"}, {"GIT_CONFIG_VALUE_2", "true"}, {"GIT_CONFIG_COUNT", "3"}},
+            "after two entries, the new one is entry 2 and the count is 3");
+    require(gitConfigVariables("junk", "core.longpaths", "true") == gitConfigVariables("", "core.longpaths", "true"),
+            "a count that is not a number leaves no entries to keep");
+#if defined(_WIN32)
+    // The git a child runs reads the setting, and an entry the caller gave stays beside it.
+    const ChildEnvironment environment{
+        {}, {{"GIT_CONFIG_COUNT", "1"}, {"GIT_CONFIG_KEY_0", "user.dq8test"}, {"GIT_CONFIG_VALUE_0", "kept"}}};
+    require(!probeOutput({"git", "--version"}, environment).empty(), "git is on PATH for this test");
+    require(probeOutput({"git", "config", "--get", "core.longpaths"}, environment) == "true",
+            "git in a launcher child reads core.longpaths as true");
+    require(probeOutput({"git", "config", "--get", "user.dq8test"}, environment) == "kept",
+            "and keeps the entry the caller gave");
+#endif
+}
+
+// A checkout's game build is given build/deps, where payload.py puts SDL3, as a
+// release's is; with no build/deps, nothing is passed.
+void checkoutLibraries() {
+    std::error_code ec;
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-checkout";
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root / "bare", ec);
+    require(checkoutLibraryArguments(root / "bare").empty(), "with no build/deps, nothing is passed");
+    std::filesystem::create_directories(root / "built" / "build" / "deps", ec);
+    const std::vector<std::string> args = checkoutLibraryArguments(root / "built");
+    require(args.size() == 1u && args[0].starts_with("-DCMAKE_PREFIX_PATH=") && args[0].ends_with("/build/deps") &&
+                args[0].find('\\') == std::string::npos,
+            "with build/deps, its folder is the prefix, with forward slashes");
+    std::filesystem::remove_all(root, ec);
+}
+
+// The paths a ninja build reads and writes, from its build.ninja, measured as the
+// build folder and each file would be: ninja's escapes undone, continued lines
+// joined, and phony aliases and order-only inputs left out, as they name no file.
+void buildPathLimits() {
+    const std::filesystem::path build = std::filesystem::path("dq8") / "build" / "game";
+    const size_t room = 99u; // a limit of 100 characters: a path may have 99
+    const auto measured = [](const std::filesystem::path &path) { return path.lexically_normal(); };
+    const auto overBy = [&](const std::filesystem::path &path) { return measured(path).native().size() - room; };
+
+    const std::filesystem::path longOutput = build / ("src\\" + std::string(120u, 'o') + ".obj");
+    const PathOverflow output = buildPathOverflow("build src\\" + std::string(120u, 'o') +
+                                                      ".obj: CXX_COMPILER a.cpp\n",
+                                                  build, 100u);
+    require(output.path == measured(longOutput) && output.over == overBy(longOutput),
+            "an output past the limit is the one named, and by how much: " + pathUtf8(output.path));
+    require(buildPathOverflow("build a.obj: CXX_COMPILER a.cpp\n", build, 100u).over == 0u,
+            "short paths are not past the limit");
+
+    // "$:" is a colon and "$ " a space: measured as the characters they stand for.
+    const std::filesystem::path unescaped = std::filesystem::path("F:\\" + std::string(100u, 's') + " y.cpp");
+    const PathOverflow escaped = buildPathOverflow(
+        "build a.obj: CXX_COMPILER F$:\\" + std::string(100u, 's') + "$ y.cpp\n", build, 100u);
+    require(escaped.path == measured(build / unescaped) && escaped.over == overBy(build / unescaped),
+            "ninja's escapes are undone before a path is measured");
+
+    require(buildPathOverflow("build all: phony " + std::string(300u, 'p') + "\n", build, 100u).over == 0u,
+            "a phony alias names no file");
+    require(buildPathOverflow("build a.obj: CXX_COMPILER a.cpp || " + std::string(300u, 'o') + "\n", build, 100u)
+                    .over == 0u,
+            "order-only inputs are not measured");
+
+    const std::filesystem::path implicit = build / std::string(120u, 'i');
+    const PathOverflow implicitInput = buildPathOverflow(
+        "build a.obj: CXX_COMPILER a.cpp | " + std::string(120u, 'i') + "\n", build, 100u);
+    require(implicitInput.path == measured(implicit) && implicitInput.over == overBy(implicit),
+            "implicit inputs are measured");
+
+    const std::filesystem::path continued = build / std::string(120u, 'c');
+    const PathOverflow continuedInput = buildPathOverflow(
+        "build a.obj: CXX_COMPILER a.cpp $\r\n    " + std::string(120u, 'c') + "\r\n", build, 100u);
+    require(continuedInput.path == measured(continued), "a statement continued on the next line is joined");
+
+    const std::filesystem::path wide = std::filesystem::path(std::string(120u, 'w')) / "build";
+    require(buildPathOverflow("", wide, 100u).path == measured(wide), "the build folder itself is measured");
+
+    const PathOverflow files = filesOverflow({build / "a.txt", build / std::string(120u, 'f')}, 100u);
+    require(files.path == measured(build / std::string(120u, 'f')) && files.over == overBy(build / std::string(120u, 'f')),
+            "the longest of the files is the one named");
+    require(filesOverflow({build / "a.txt"}, 100u).over == 0u, "short file names fit");
 }
 
 // A file dated after now, among CMake's inputs, had ninja regenerate
@@ -1136,6 +1230,27 @@ void childProcessToFile() {
     std::filesystem::remove_all(log.parent_path(), ec);
 }
 
+// The PATH a child gets from `path`: the same entries, without those in folders
+// that hold Cygwin's runtime.
+std::string leavingOutRuntimes(const std::string &path) {
+    std::string kept;
+    bool first = true;
+    for (size_t start = 0;;) {
+        const size_t end = path.find(';', start);
+        const std::string dir = path.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        if (!cygwinRuntimeDir(dir)) {
+            if (!first)
+                kept += ';';
+            kept += dir;
+            first = false;
+        }
+        if (end == std::string::npos)
+            break;
+        start = end + 1u;
+    }
+    return kept;
+}
+
 // A child gets one PATH, the extra directories before the launcher's own, and
 // what the launcher sets replaces what it has, however it is spelled.
 void childEnvironment() {
@@ -1149,7 +1264,8 @@ void childEnvironment() {
     SDL_setenv_unsafe("Path", path.c_str(), 1);
     SDL_setenv_unsafe("Dq8_Launcher_Test", "one", 1);
     const std::string extra = "C:\\dq8-extra";
-    const std::string expected = extra + ";" + path;
+    // Without the folders that hold a Cygwin or MSYS runtime: the launcher leaves those out.
+    const std::string expected = extra + ";" + leavingOutRuntimes(path);
     const std::vector<std::string> printEnvironment = {"cmd", "/d", "/c", "set"};
     const auto is = [](const std::string &name, const char *wanted) {
         return SDL_strcasecmp(name.c_str(), wanted) == 0;
@@ -1252,11 +1368,12 @@ void compilerEnvironment() {
     std::filesystem::create_directories(folder, ec);
     ChildEnvironment environment;
     environment.set = {{"WindowsSdkDir", "C:\\dq8-stale-sdk\\"}, {"WindowsSDKVersion", "0.0.0.0\\"}};
-    // touch, not make_directory: CMake 3.28, the one this machine's PATH finds, makes a folder named "C:" in the
-    // working directory when make_directory gets a path that starts with a drive letter, and the cleanup below
-    // then leaves the folder behind.
-    const std::vector<std::string> command =
-        withCompilerEnvironment({"cmake", "-E", "touch", pathUtf8(folder / "made.txt")}, folder, environment);
+    // touch, not make_directory: an older CMake (3.28) makes a folder named "C:" in the working directory when
+    // make_directory gets a path that starts with a drive letter, and the cleanup below then leaves it behind.
+    const WindowsBuildTools built = windowsBuildTools(ChildEnvironment{extraToolDirs(), {}}, nullptr);
+    require(built.ready(), "CMake and Ninja are found for the batch");
+    const std::vector<std::string> command = withCompilerEnvironment(
+        {pathUtf8(built.cmake.path), "-E", "touch", pathUtf8(folder / "made.txt")}, folder, environment);
     std::vector<std::string> lines;
     std::string error;
     const std::atomic<bool> never{false};
@@ -1479,6 +1596,556 @@ void manifestDefaults(const std::filesystem::path &repoRoot) {
         }
     }
 }
+// The HD art locator: a release names its upscaler in payload.json and gives its own Python and
+// script; a checkout gives the system's Python, and an upscaler only where the developer put one.
+// The game's reader (src/ui/hdart_job.cpp) must find every value, in a folder whose name is not ASCII.
+void hdArtLocator() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-hdart";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path payloadDir = root / "payload", checkout = root / "checkout";
+    for (const char *dir : {"source/tools/hdtex", "tools/python", "tools/cmake/bin", "tools/upscaler/models"})
+        std::filesystem::create_directories(payloadDir / dir, ec);
+    std::filesystem::create_directories(checkout, ec);
+    std::ofstream(payloadDir / "source" / "setup.py") << "# setup";
+    std::ofstream(payloadDir / "tools" / "python" / "python.exe") << "python";
+    std::ofstream(payloadDir / "tools" / "upscaler" / "realesrgan-ncnn-vulkan.exe") << "upscaler";
+    const auto manifest = [&](const std::string &upscaler) {
+        std::ofstream(payloadDir / "payload.json", std::ios::trunc)
+            << "{\"version\": \"v3\", \"platform\": \"test\", \"paths\": {\"source\": \"source\", \"fetch\": \"fetch\", "
+               "\"deps\": \"deps\", \"python\": \"tools/python/python.exe\", \"cmake\": \"tools/cmake/bin\", "
+               "\"ninja\": \"tools/ninja/bin\", \"pkgconf\": \"tools/pkgconf/bin/pkgconf\", \"recompiler\": \"\""
+            << upscaler << "}, \"versions\": {}, \"fetched\": []}";
+    };
+    const std::string withUpscaler = ", \"upscaler\": \"tools/upscaler/realesrgan-ncnn-vulkan.exe\"";
+
+    std::string error;
+    manifest("");
+    std::optional<Payload> payload = loadPayload(payloadDir, error);
+    require(payload && payload->upscaler.empty() && payload->models.empty() && !payload->python.empty(),
+            "a payload without an upscaler loads, with the HD art unavailable: " + error);
+    manifest(withUpscaler);
+    payload = loadPayload(payloadDir, error);
+    require(payload && std::filesystem::is_regular_file(payload->upscaler, ec) &&
+                std::filesystem::is_directory(payload->models, ec),
+            "its upscaler, and the models folder beside it: " + error);
+    std::filesystem::remove(payloadDir / "tools" / "upscaler" / "realesrgan-ncnn-vulkan.exe", ec);
+    payload = loadPayload(payloadDir, error);
+    require(payload && payload->upscaler.empty() && payload->models.empty(),
+            "an upscaler the payload names but lacks is left out, and the payload still loads");
+    std::ofstream(payloadDir / "tools" / "upscaler" / "realesrgan-ncnn-vulkan.exe") << "upscaler";
+
+    // The locator beside the game's settings, in a folder whose name is not ASCII.
+    const std::filesystem::path folder = unicodeFolder() / "hdart", settings = folder / "settings.ini";
+    std::filesystem::remove_all(folder, ec);
+    const auto locatorAt = [](const std::filesystem::path &settingsFile) {
+        return dq8::hdart::locateTools(pathUtf8(settingsFile), "");
+    };
+    manifest(withUpscaler);
+    payload = loadPayload(payloadDir, error);
+    require(payload && writeHdArtTools(settings, &*payload, checkout, error) == HdArtTools::Written,
+            "a release writes its locator: " + error);
+    dq8::hdart::Tools tools = locatorAt(settings);
+    require(tools.found && utf8Path(tools.file) == folder / "hdart-tools.txt",
+            "the locator is beside settings.ini, where the game looks");
+    require(utf8Path(tools.python) == payload->python &&
+                utf8Path(tools.script) == payload->source / "tools" / "hdtex" / "gerar_pacote.py" &&
+                utf8Path(tools.upscaler) == payload->upscaler && utf8Path(tools.models) == payload->models &&
+                tools.version == "v3",
+            "the release's Python, script, upscaler, models and version are read back");
+
+    manifest("");
+    payload = loadPayload(payloadDir, error);
+    require(payload && writeHdArtTools(settings, &*payload, checkout, error) == HdArtTools::Written,
+            "a release without an upscaler writes its locator too: " + error);
+    tools = locatorAt(settings);
+    require(tools.found && tools.upscaler.empty() && !tools.python.empty(),
+            "with no upscaler named, and the Python still there");
+
+    // A checkout without its own upscaler gets no locator at all.
+    const std::filesystem::path fresh = folder / "fresh" / "settings.ini";
+    require(writeHdArtTools(fresh, nullptr, checkout, error) == HdArtTools::NotConfigured &&
+                !std::filesystem::exists(fresh.parent_path() / "hdart-tools.txt", ec),
+            "a checkout without its own upscaler writes nothing");
+
+    // With one, the checkout's locator takes the system's Python, when this machine has one.
+#if defined(_WIN32)
+    const char *pythonName = "python.exe";
+#else
+    const char *pythonName = "python3";
+#endif
+    std::filesystem::create_directories(checkout / "tools" / "upscaler", ec);
+    std::ofstream(checkout / "tools" / "upscaler" / "realesrgan-ncnn-vulkan.exe") << "upscaler";
+    const std::filesystem::path python = findProgram(pythonName, joinedPath(extraToolDirs()));
+    const HdArtTools result = writeHdArtTools(fresh, nullptr, checkout, error);
+    if (python.empty()) {
+        require(result == HdArtTools::NotConfigured, "no system Python on the search path, so nothing is written");
+    } else {
+        require(result == HdArtTools::Written, "a checkout with its upscaler and a system Python writes: " + error);
+        tools = locatorAt(fresh);
+        require(tools.found && utf8Path(tools.python) == python &&
+                    utf8Path(tools.upscaler) == checkout / "tools" / "upscaler" / "realesrgan-ncnn-vulkan.exe" &&
+                    utf8Path(tools.models) == checkout / "tools" / "upscaler" / "models" &&
+                    utf8Path(tools.script) == checkout / "tools" / "hdtex" / "gerar_pacote.py" && tools.version.empty(),
+                "the system's Python, and the checkout's upscaler, models and script");
+    }
+    std::filesystem::remove_all(root, ec);
+    // The folder's parent is created with it, so the parent goes too.
+    std::filesystem::remove_all(unicodeFolder(), ec);
+}
+
+// The launcher reads a package's status with watchPackage, as it does at start. A finished pack that the generator
+// made under an older recipe, or with no recipe named, is outdated; one made under the current recipe is not.
+void hdArtOutdated() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-hdart-recipe";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const auto outdatedFor = [&](const std::string &name, const std::string &status) {
+        const std::filesystem::path package = root / name;
+        std::filesystem::create_directories(package / "_trabalho", ec);
+        std::ofstream(package / "_trabalho" / "status.txt", std::ios::binary | std::ios::trunc) << status;
+        dq8::hdart::HdArtJob job(dq8::hdart::pathToUtf8(root / "settings.ini"));
+        job.watchPackage(dq8::hdart::pathToUtf8(package));
+        const dq8::hdart::Snapshot shown = job.snapshot();
+        require(shown.state == dq8::hdart::State::Done, name + ": the finished status is read");
+        return shown.outdated;
+    };
+    require(outdatedFor("sem-receita", "version=1\nid=3\nstate=done\n"),
+            "a pack whose status names no recipe is outdated");
+    require(outdatedFor("receita-1", "version=1\nrecipe=1\nid=3\nstate=done\n"),
+            "a pack made under recipe 1 is outdated");
+    require(!outdatedFor("receita-atual", "version=1\nrecipe=2\nid=3\nstate=done\n"),
+            "a pack made under the current recipe is not outdated");
+    std::filesystem::remove_all(root, ec);
+}
+
+// The search behind the locator's Python: the first folder that holds the file, and no Store alias.
+void programSearch() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-search";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path search = root / "search";
+    std::filesystem::create_directories(search / "first", ec);
+    std::filesystem::create_directories(search / "second" / "WindowsApps", ec);
+    std::ofstream(search / "first" / "tool.exe") << "tool";
+    std::ofstream(search / "second" / "tool.exe") << "tool";
+    std::ofstream(search / "second" / "WindowsApps" / "store.exe") << "alias";
+#if defined(_WIN32)
+    const char separator = ';';
+#else
+    const char separator = ':';
+#endif
+    const std::string list = pathUtf8(search / "missing") + separator + pathUtf8(search / "first") + separator +
+                             pathUtf8(search / "second");
+    require(findProgram("tool.exe", list) == search / "first" / "tool.exe",
+            "the first folder on the search path that holds the file");
+    require(findProgram("absent.exe", list).empty() && findProgram("tool.exe", "").empty(),
+            "nothing is found in a search that lacks the file, or an empty one");
+#if defined(_WIN32)
+    require(findProgram("store.exe", pathUtf8(search / "second" / "WindowsApps")).empty(),
+            "a Store alias in WindowsApps is skipped");
+#endif
+    std::filesystem::remove_all(root, ec);
+}
+// A folder holding a Cygwin or MSYS runtime is one whatever its name. Cygwin's
+// folders stay off PATH; MSYS's stay, since Git for Windows runs its scripts with
+// the sh in usr\bin. Neither ever supplies a program a build uses.
+void runtimeFolders() {
+#if defined(_WIN32)
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-runtimes";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path cygwin = root / "tools", msys = root / "msys", plain = root / "cygwin64",
+                                python = root / "python";
+    for (const std::filesystem::path &dir : {cygwin, msys, plain, python})
+        std::filesystem::create_directories(dir, ec);
+    std::ofstream(cygwin / "cygwin1.dll") << "dll";
+    std::ofstream(msys / "msys-2.0.dll") << "dll";
+    std::ofstream(cygwin / "python.exe") << "exe";
+    std::ofstream(msys / "python.exe") << "exe";
+    std::ofstream(python / "python.exe") << "exe";
+    require(cygwinRuntimeDir(pathUtf8(cygwin)) && !cygwinRuntimeDir(pathUtf8(msys)),
+            "a folder with cygwin1.dll is Cygwin's, whatever its name; msys-2.0.dll alone is not");
+    require(posixRuntimeDir(pathUtf8(cygwin)) && posixRuntimeDir(pathUtf8(msys)),
+            "a folder with cygwin1.dll or msys-2.0.dll is a runtime folder");
+    require(!posixRuntimeDir(pathUtf8(plain)) && !posixRuntimeDir(pathUtf8(python)) && !posixRuntimeDir(""),
+            "a folder named cygwin64 without its runtime is not one, nor is an empty entry");
+    const std::string path = joinedPath({pathUtf8(cygwin), pathUtf8(plain), pathUtf8(msys)});
+    require(path.starts_with(pathUtf8(plain) + ";") && path.find(pathUtf8(cygwin)) == std::string::npos &&
+                path.find(pathUtf8(msys)) != std::string::npos,
+            "PATH keeps the folders without Cygwin's runtime, in order, and leaves Cygwin's out");
+    // A checkout translates with the python it finds: never a Cygwin or MSYS one.
+    require(findProgram("python.exe", joinedPath({pathUtf8(cygwin)})).parent_path() != cygwin,
+            "a Cygwin python is not the one found");
+    require(findProgram("python.exe", joinedPath({pathUtf8(msys)})).parent_path() != msys,
+            "an MSYS python is not the one found");
+    require(findProgram("python.exe", joinedPath({pathUtf8(cygwin), pathUtf8(python)})).parent_path() == python,
+            "the next python on PATH is");
+    std::filesystem::remove_all(root, ec);
+#endif
+}
+
+// Of the copies of a program, the first one that is no Cygwin or MSYS copy and works.
+void nativePrograms() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-native";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path cygwin = root / "cygwin", broken = root / "broken", native = root / "native",
+                                missing = root / "missing";
+    for (const std::filesystem::path &dir : {cygwin, broken, native}) {
+        std::filesystem::create_directories(dir, ec);
+        std::ofstream(dir / "tool.exe") << "exe";
+    }
+    std::ofstream(cygwin / "cygwin1.dll") << "dll";
+    // The Cygwin copy would work too; only its folder keeps it out.
+    const auto works = [&](const std::filesystem::path &program) -> std::string {
+        if (program.parent_path() == broken)
+            return {};
+        return program.parent_path() == native ? "1.2.3" : "9.9.9";
+    };
+    const FoundProgram found = firstWorkingProgram({{"Missing", missing / "tool.exe"},
+                                                    {"Cygwin", cygwin / "tool.exe"},
+                                                    {"Broken", broken / "tool.exe"},
+                                                    {"Native", native / "tool.exe"}},
+                                                   works);
+    require(firstWorkingProgram({{"Missing", missing / "tool.exe"}, {"Native", native / "tool.exe"}}, works)
+                    .origin == "Native",
+            "a copy that is there and works is taken");
+#if defined(_WIN32)
+    require(found.origin == "Native" && found.version == "1.2.3" && found.path == native / "tool.exe",
+            "a Cygwin copy is passed over, a broken one too: " + found.origin);
+#else
+    require(found.origin == "Cygwin", "off Windows the first working copy is taken");
+#endif
+    require(firstWorkingProgram({{"Missing", missing / "tool.exe"}, {"Broken", broken / "tool.exe"}}, works).path.empty(),
+            "nothing is found when no copy exists or works");
+    std::filesystem::remove_all(root, ec);
+}
+
+// The cache names the CMake and Ninja it was configured with; another pair, such
+// as Cygwin's, starts the build over.
+void cacheTools() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-cache-tools";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path build = root / "build";
+    std::filesystem::create_directories(build, ec);
+    const std::string cmake = "C:/Program Files (x86)/VS/CMake/bin/cmake.exe", ninja = "C:\\VS\\Ninja\\ninja.exe";
+    require(cacheUsesTools(root / "never-configured", cmake, ninja), "no cache, nothing to name");
+    const auto cache = [&](const std::string &lines) {
+        std::ofstream(build / "CMakeCache.txt", std::ios::binary | std::ios::trunc) << lines;
+    };
+    cache("CMAKE_COMMAND:INTERNAL=C:/Program Files (x86)/VS/CMake/bin/cmake.exe\n"
+          "CMAKE_MAKE_PROGRAM:FILEPATH=C:/VS/Ninja/ninja.exe\n");
+    require(cacheUsesTools(build, cmake, ninja), "a cache with the same CMake and Ninja");
+    cache("CMAKE_COMMAND:INTERNAL=C:\\Program Files (x86)\\VS\\CMake\\bin\\cmake.exe\r\n"
+          "CMAKE_MAKE_PROGRAM:FILEPATH=C:\\VS\\Ninja\\ninja.exe\r\n");
+    require(cacheUsesTools(build, cmake, ninja), "the same files written with backslashes and CRLF");
+    cache("CMAKE_COMMAND:INTERNAL=/usr/bin/cmake\nCMAKE_MAKE_PROGRAM:FILEPATH=/usr/bin/ninja\n");
+    require(!cacheUsesTools(build, cmake, ninja), "a cache made with Cygwin's CMake and Ninja starts over");
+    cache("CMAKE_COMMAND:INTERNAL=C:/Program Files (x86)/VS/CMake/bin/cmake.exe\n"
+          "CMAKE_MAKE_PROGRAM:FILEPATH=/usr/bin/ninja\n");
+    require(!cacheUsesTools(build, cmake, ninja), "and so does one whose Ninja is another");
+    cache("CMAKE_GENERATOR:INTERNAL=Ninja\n");
+    require(!cacheUsesTools(build, cmake, ninja), "a cache without the two lines starts over");
+    std::filesystem::remove_all(root, ec);
+}
+
+// A configure starts over, with the Visual Studio compiler named again, when its
+// build folder moved, its cache names other tools or another compiler, or there
+// is no cache. A kept cache is configured as it is. Each flag comes only once.
+void freshConfigure() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-fresh";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path build = root / "build", elsewhere = root / "moved" / "build";
+    const std::filesystem::path cl = root / "MSVC" / "14.44" / "cl.exe", clang = root / "LLVM" / "clang++.exe",
+                                cmake = root / "tools" / "cmake.exe", otherCmake = root / "other" / "cmake.exe",
+                                ninja = root / "tools" / "ninja.exe", otherNinja = root / "other" / "ninja.exe";
+    for (const std::filesystem::path &file : {cl, clang, cmake, otherCmake, ninja, otherNinja}) {
+        std::filesystem::create_directories(file.parent_path(), ec);
+        std::ofstream(file) << "exe";
+    }
+    std::filesystem::create_directories(build, ec);
+    const std::string cmakeText = pathUtf8(cmake), ninjaText = pathUtf8(ninja);
+    // The cache a configure leaves: the folder it was made in, and the tools and compiler it names.
+    const auto writeCache = [&](const std::filesystem::path &madeIn, const std::filesystem::path &cmakeUsed,
+                                const std::filesystem::path &ninjaUsed, const std::filesystem::path &compiler) {
+        std::ofstream(build / "CMakeCache.txt", std::ios::binary | std::ios::trunc)
+            << "CMAKE_CACHEFILE_DIR:INTERNAL=" << madeIn.generic_string() << "\n"
+            << "CMAKE_COMMAND:INTERNAL=" << cmakeUsed.generic_string() << "\n"
+            << "CMAKE_MAKE_PROGRAM:FILEPATH=" << ninjaUsed.generic_string() << "\n"
+            << "CMAKE_C_COMPILER:FILEPATH=" << compiler.generic_string() << "\n"
+            << "CMAKE_CXX_COMPILER:FILEPATH=" << compiler.generic_string() << "\n";
+    };
+    // What the launcher passes CMake for this build folder, without a payload.
+    const auto configure = [&] {
+        return configureArguments(build, {"-S", "source", "-B", pathUtf8(build), "-G", "Ninja"}, {}, cmakeText,
+                                  ninjaText);
+    };
+    // How many times an argument is in the list: a flag given twice means a configure gone wrong.
+    const auto times = [](const std::vector<std::string> &args, const std::string &arg) {
+        return std::count(args.begin(), args.end(), arg);
+    };
+    // Starts over: --fresh once and, on Windows, the Visual Studio compiler named once for each language.
+    const auto startsOver = [&](const std::vector<std::string> &args) {
+        bool ok = times(args, "--fresh") == 1;
+#if defined(_WIN32)
+        ok = ok && times(args, "-DCMAKE_C_COMPILER=cl") == 1 && times(args, "-DCMAKE_CXX_COMPILER=cl") == 1;
+#endif
+        return ok;
+    };
+    // Keeps the cache: no --fresh, and no compiler named.
+    const auto keepsCache = [&](const std::vector<std::string> &args) {
+        return times(args, "--fresh") == 0 && times(args, "-DCMAKE_C_COMPILER=cl") == 0 &&
+               times(args, "-DCMAKE_CXX_COMPILER=cl") == 0;
+    };
+
+    // A kept cache, made in this folder with these tools and Visual Studio's compiler.
+    writeCache(build, cmake, ninja, cl);
+    require(keepsCache(configure()), "a kept cache has no --fresh, and the compiler is not named again");
+    // The build folder moved since it was configured.
+    writeCache(elsewhere, cmake, ninja, cl);
+    require(startsOver(configure()), "a moved build folder starts over, with the compiler named again");
+#if defined(_WIN32)
+    // The cache names another CMake, then another Ninja, then another compiler, then all of them at once.
+    writeCache(build, otherCmake, ninja, cl);
+    require(startsOver(configure()), "a cache made with another CMake starts over");
+    writeCache(build, cmake, otherNinja, cl);
+    require(startsOver(configure()), "a cache made with another Ninja starts over");
+    writeCache(build, cmake, ninja, clang);
+    require(startsOver(configure()), "a cache made with another compiler starts over");
+    writeCache(elsewhere, otherCmake, otherNinja, clang);
+    require(startsOver(configure()), "all of those at once start over, each flag once");
+#endif
+    // Without a cache, Windows starts over with the compiler named; elsewhere there is nothing to start over.
+    std::filesystem::remove(build / "CMakeCache.txt", ec);
+#if defined(_WIN32)
+    require(startsOver(configure()), "with no cache, the build starts over with the compiler named");
+#else
+    require(keepsCache(configure()), "with no cache, a build starts over only when its folder moved");
+#endif
+    std::filesystem::remove_all(root, ec);
+}
+
+#if defined(_WIN32)
+// The CMake and Ninja a Windows build runs come from Visual Studio, and Tools
+// reports the same copies.
+void buildTools() {
+    const ChildEnvironment environment{extraToolDirs(), {}};
+    const WindowsBuildTools tools = windowsBuildTools(environment, nullptr);
+    require(tools.ready(), "CMake and Ninja are found on the Windows runner");
+    const std::string cmake = pathUtf8(tools.cmake.path), ninja = pathUtf8(tools.ninja.path);
+    const auto lower = [](std::string text) {
+        std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return text;
+    };
+    require(lower(cmake).find("cygwin") == std::string::npos && lower(cmake).find("msys") == std::string::npos &&
+                lower(ninja).find("cygwin") == std::string::npos && lower(ninja).find("msys") == std::string::npos,
+            "neither is a Cygwin or MSYS copy: " + cmake + ", " + ninja);
+    require(versionAtLeast(parseVersion(tools.cmake.version), {3, 24}), "CMake is 3.24 or newer: " + tools.cmake.version);
+    require(!tools.ninja.version.empty(), "Ninja reports its version");
+    if (!visualStudioInstallPath(environment).empty())
+        require(tools.cmake.origin == "Visual Studio" && tools.ninja.origin == "Visual Studio",
+                "Visual Studio's own copies come first: " + tools.cmake.origin + ", " + tools.ninja.origin);
+    const ToolReport report = checkTools(environment, nullptr);
+    const auto row = [&](const char *name) -> const ToolCheck * {
+        for (const ToolCheck &tool : report.tools)
+            if (tool.name == name)
+                return &tool;
+        return nullptr;
+    };
+    require(row("CMake") && row("CMake")->usable() && row("CMake")->path == cmake,
+            "Tools reports the CMake the build runs");
+    require(row("Ninja") && row("Ninja")->usable() && row("Ninja")->path == ninja,
+            "and the Ninja the build runs");
+}
+
+// A build's children do not inherit what would steer it to another compiler,
+// generator or Python: a developer prompt left open, an old Unix CMake, a compiler
+// wrapper. The launcher's own variables come through, and so does VSLANG, which the
+// build asks for. A control variable proves that the child sees what is set here.
+void steeringVariables() {
+    const std::vector<std::pair<const char *, const char *>> steering = {
+        {"CC", "gcc"},                                  {"CXX", "g++"},
+        {"CFLAGS", "-O0"},                              {"CL", "/invalido"},
+        {"_CL_", "/invalido"},                          {"LINK", "/invalido"},
+        {"CMAKE_GENERATOR", "Unix Makefiles"},          {"CMAKE_GENERATOR_PLATFORM", "x64"},
+        {"CMAKE_TOOLCHAIN_FILE", "C:\\dq8-no-toolchain.cmake"}, {"CMAKE_C_COMPILER_LAUNCHER", "ccache"},
+        {"CMAKE_PREFIX_PATH", "C:\\dq8-no-prefix"},     {"MAKEFLAGS", "-k"},
+        {"PYTHONHOME", "C:\\dq8-no-python"},            {"PYTHONPATH", "C:\\dq8-no-python"},
+        {"INCLUDE", "C:\\dq8-no-include"},              {"LIB", "C:\\dq8-no-lib"},
+        {"DevEnvDir", "C:\\dq8-no-devenv\\"},           {"VSINSTALLDIR", "C:\\dq8-no-vs\\"},
+        {"VS160COMNTOOLS", "C:\\dq8-no-vs\\"}};
+    const std::vector<std::pair<const char *, const char *>> kept = {{"VSLANG", "1033"},
+                                                                     {"DQ8_LAUNCHER_CONTROL", "yes"}};
+    std::vector<std::pair<std::string, std::optional<std::string>>> before;
+    for (const auto &[name, value] : steering) {
+        const char *old = SDL_getenv_unsafe(name);
+        before.emplace_back(name, old ? std::optional<std::string>(old) : std::nullopt);
+        SDL_setenv_unsafe(name, value, 1);
+    }
+    for (const auto &[name, value] : kept) {
+        const char *old = SDL_getenv_unsafe(name);
+        before.emplace_back(name, old ? std::optional<std::string>(old) : std::nullopt);
+        SDL_setenv_unsafe(name, value, 1);
+    }
+    const ChildEnvironment environment{{}, {{"NINJA_STATUS", "[%f/%t] "}}};
+    std::vector<std::pair<std::string, std::string>> seen;
+    std::string error;
+    const std::atomic<bool> never{false};
+    const int code = runProcess({"cmd", "/d", "/c", "set"}, environment,
+                                [&](const std::string &line) {
+                                    const size_t equals = line.find('=');
+                                    if (equals != std::string::npos && equals > 0u)
+                                        seen.emplace_back(line.substr(0, equals), line.substr(equals + 1u));
+                                },
+                                never, error);
+    for (const auto &[name, old] : before) {
+        if (old)
+            SDL_setenv_unsafe(name.c_str(), old->c_str(), 1);
+        else
+            SDL_unsetenv_unsafe(name.c_str());
+    }
+    require(code == 0, "cmd.exe prints the child's environment: " + error);
+    const auto valueOf = [&](const char *wanted) -> std::optional<std::string> {
+        for (const auto &[name, value] : seen)
+            if (SDL_strcasecmp(name.c_str(), wanted) == 0)
+                return value;
+        return std::nullopt;
+    };
+    require(valueOf("DQ8_LAUNCHER_CONTROL") == "yes", "the control variable reaches the child, so the check means something");
+    for (const auto &[name, value] : steering)
+        require(!valueOf(name), std::string("removed from the child: ") + name);
+    require(valueOf("VSLANG") == "1033", "VSLANG stays, as the build asks for English compiler messages");
+    require(valueOf("NINJA_STATUS") == "[%f/%t] ", "the launcher's own NINJA_STATUS comes through");
+    require(valueOf("PATH").has_value(), "PATH stays");
+}
+
+// The batch that runs CMake after vcvars64.bat sees no Cygwin or MSYS folder on
+// PATH, even one the launcher was given first.
+void batchPath() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-batch-path";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path cygwin = root / "cygwin", workspace = root / "logs";
+    std::filesystem::create_directories(cygwin, ec);
+    std::filesystem::create_directories(workspace, ec);
+    std::ofstream(cygwin / "cygwin1.dll") << "dll";
+    // cmake -E environment prints the batch's environment; the batch passes its arguments quoted, so cmd.exe
+    // itself cannot be asked for it.
+    const WindowsBuildTools built = windowsBuildTools(ChildEnvironment{extraToolDirs(), {}}, nullptr);
+    require(built.ready(), "CMake is found for the batch");
+    ChildEnvironment environment{{pathUtf8(cygwin)}, {}};
+    const std::vector<std::string> command =
+        withCompilerEnvironment({pathUtf8(built.cmake.path), "-E", "environment"}, workspace, environment);
+    std::vector<std::string> lines;
+    std::string error;
+    const std::atomic<bool> never{false};
+    const int code = runProcess(command, environment, [&](const std::string &line) { lines.push_back(line); }, never,
+                                error);
+    require(code == 0, "the batch runs: " + error);
+    std::string path;
+    bool afterVcvars = false;
+    for (const std::string &line : lines) {
+        if (SDL_strncasecmp(line.c_str(), "PATH=", 5) == 0)
+            path = line.substr(5u);
+        afterVcvars = afterVcvars || line.starts_with("VSCMD_VER=") || line.starts_with("VCToolsInstallDir=");
+    }
+    require(!path.empty() && path.find(pathUtf8(cygwin)) == std::string::npos,
+            "PATH after vcvars64.bat has no Cygwin or MSYS folder");
+    if (!visualStudioInstallPath(environment).empty())
+        require(afterVcvars, "vcvars64.bat ran in the batch");
+    require(removeFolderSoon(root), "the batch's folder is removed once the batch lets go of its log");
+}
+
+// --configure-probe REPO BUILD: the launcher's two CMake configures of a checkout,
+// the recompiler's and the game's, as Pipeline::run makes them, with CMake and
+// Ninja chosen by windowsBuildTools and every child's environment cleaned by
+// spawn. Everything is written under BUILD, never under REPO's own build folder.
+// The children start in a hostile environment: Cygwin's folder first, CC=gcc,
+// CMAKE_GENERATOR="Unix Makefiles", CL=/invalido.
+int configureProbe(const std::string &repoText, const std::string &buildText) {
+    const std::filesystem::path repo = utf8Path(repoText), build = utf8Path(buildText), logs = build / "logs";
+    std::error_code ec;
+    std::filesystem::create_directories(logs, ec);
+    SDL_setenv_unsafe("CC", "gcc", 1);
+    SDL_setenv_unsafe("CXX", "g++", 1);
+    SDL_setenv_unsafe("CMAKE_GENERATOR", "Unix Makefiles", 1);
+    SDL_setenv_unsafe("CL", "/invalido", 1);
+    SDL_setenv_unsafe("_CL_", "/invalido", 1);
+    std::printf("hostile: CC=%s CMAKE_GENERATOR=%s CL=%s\n", SDL_getenv_unsafe("CC"),
+                SDL_getenv_unsafe("CMAKE_GENERATOR"), SDL_getenv_unsafe("CL"));
+    std::vector<std::string> extra = {"C:\\cygwin64\\bin"};
+    for (const std::string &dir : extraToolDirs())
+        extra.push_back(dir);
+    std::printf("Cygwin folder first on PATH: %s (it has cygwin1.dll: %s)\n", extra[0].c_str(),
+                posixRuntimeDir(extra[0]) ? "yes" : "no");
+    const ChildEnvironment environment{extra, {}};
+
+    const WindowsBuildTools tools = windowsBuildTools(environment, nullptr);
+    std::printf("CMake: %s (%s, %s)\n", pathUtf8(tools.cmake.path).c_str(), tools.cmake.origin.c_str(),
+                tools.cmake.version.c_str());
+    std::printf("Ninja: %s (%s, %s)\n", pathUtf8(tools.ninja.path).c_str(), tools.ninja.origin.c_str(),
+                tools.ninja.version.c_str());
+    if (!tools.ready()) {
+        std::printf("FAIL: CMake or Ninja not found\n");
+        return 1;
+    }
+    const std::string cmake = pathUtf8(tools.cmake.path), ninja = pathUtf8(tools.ninja.path);
+    ChildEnvironment base = environment;
+    base.set.emplace_back("NINJA_STATUS", "[%f/%t] ");
+    base.set.emplace_back("PYTHONUTF8", "1");
+    const std::atomic<bool> never{false};
+    const auto configure = [&](const char *name, const std::vector<std::string> &args) {
+        ChildEnvironment child = base;
+        const std::vector<std::string> command = withCompilerEnvironment(args, logs, child);
+        const std::filesystem::path log = logs / (std::string(name) + "-configure.log");
+        std::string error;
+        const int code = runProcessLogged(command, child, log, never, error);
+        std::printf("%s configure: exit %d%s%s (log: %s)\n", name, code, error.empty() ? "" : ", ", error.c_str(),
+                    pathUtf8(log).c_str());
+        return code == 0;
+    };
+
+    std::string adjust = pathUtf8(repo / "cmake" / "Dq8Recompiler.cmake");
+    std::replace(adjust.begin(), adjust.end(), '\\', '/');
+    std::string archives = pathUtf8(repo / "cmake" / "Dq8Archives.cmake");
+    std::replace(archives.begin(), archives.end(), '\\', '/');
+    const std::filesystem::path recompiler = build / "ps2recomp", game = build / "game";
+    const bool recompilerOk = configure(
+        "recompiler",
+        configureArguments(recompiler,
+                           {cmake, "-S", pathUtf8(repo / "thirdparty" / "PS2Recomp"), "-B", pathUtf8(recompiler), "-G",
+                            "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DPS2X_BUILD_RUNTIME=OFF",
+                            "-DPS2X_BUILD_STUDIO=OFF", "-DPS2X_BUILD_TEST=OFF",
+                            "-DCMAKE_PROJECT_PS2Recomp_INCLUDE=" + adjust,
+                            "-DCMAKE_PROJECT_INCLUDE_BEFORE=" + archives},
+                           {}, cmake, ninja));
+    const bool gameOk = configure(
+        "game", configureArguments(game,
+                                   {cmake, "-S", pathUtf8(repo), "-B", pathUtf8(game), "-G", "Ninja",
+                                    "-DCMAKE_BUILD_TYPE=Release", "-DDQ8_LINK_GENERATED=ON", "-DDQ8_LINK_OVERLAYS=ON",
+                                    "-DDQ8_GFX_ENABLE_SDLGPU=ON"},
+                                   {}, cmake, ninja));
+    for (const auto &[label, dir] : {std::pair<const char *, std::filesystem::path>{"recompiler", recompiler},
+                                     std::pair<const char *, std::filesystem::path>{"game", game}}) {
+        std::ifstream cache(dir / "CMakeCache.txt");
+        for (std::string line; std::getline(cache, line);)
+            if (line.starts_with("CMAKE_COMMAND:") || line.starts_with("CMAKE_MAKE_PROGRAM:") ||
+                line.starts_with("CMAKE_C_COMPILER:") || line.starts_with("CMAKE_CXX_COMPILER:"))
+                std::printf("%s cache %s\n", label, line.c_str());
+    }
+    std::ifstream gameLog(logs / "game-configure.log");
+    const std::string gameText((std::istreambuf_iterator<char>(gameLog)), std::istreambuf_iterator<char>());
+    std::printf("game configure found SDL3's GPU backend: %s\n",
+                gameText.find("SDL3 GPU backend enabled") != std::string::npos ? "yes" : "no");
+    const bool ok = recompilerOk && gameOk;
+    std::printf("%s\n", ok ? "PASS: both configures ran with the tools the launcher picked"
+                           : "FAIL: a configure did not finish");
+    return ok ? 0 : 1;
+}
+#endif
 } // namespace
 
 int main(int argc, char **argv) try {
@@ -1493,6 +2160,8 @@ int main(int argc, char **argv) try {
         return sleepProbe(argv[2]);
     if (argc > 2 && std::strcmp(argv[1], "--stop-scenario") == 0)
         return stopScenario(argv[0], argv[2]);
+    if (argc > 3 && std::strcmp(argv[1], "--configure-probe") == 0)
+        return configureProbe(argv[2], argv[3]);
 #endif
     sha256Vectors();
     isoReader();
@@ -1511,6 +2180,7 @@ int main(int argc, char **argv) try {
     compileCosts();
     payloadUnpacking();
     pathLimits();
+    buildPathLimits();
     futureFiles();
     builtMarker();
     clearBuiltMarker();
@@ -1523,6 +2193,8 @@ int main(int argc, char **argv) try {
     childProcessToFile();
     loggedProcess();
     childEnvironment();
+    gitLongPaths();
+    checkoutLibraries();
 #if defined(_WIN32)
     backgroundChild();
     backgroundConsole(argv[0]);
@@ -1533,12 +2205,24 @@ int main(int argc, char **argv) try {
     settingsPathChoice();
     settingsUnderUnicodeFolder();
     compilerEnvironment();
+    hdArtLocator();
+    hdArtOutdated();
+    programSearch();
+    runtimeFolders();
+    nativePrograms();
+    cacheTools();
+    freshConfigure();
+#if defined(_WIN32)
+    buildTools();
+    steeringVariables();
+    batchPath();
+#endif
     if (argc > 2) {
         manifestDefaults(utf8Path(argv[1]));
         frontEndRuns(argv[2]);
     }
     std::puts("PASS: launcher hashing, ISO reader, JSON, progress, compile costs, versions, child processes and "
-              "their environment, paths under a non-ASCII folder");
+              "their environment, paths under a non-ASCII folder, the HD art locator");
     return 0;
 } catch (const std::exception &error) {
     std::fprintf(stderr, "FAIL: %s\n", error.what());

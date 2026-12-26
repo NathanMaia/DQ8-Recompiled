@@ -20,6 +20,15 @@ namespace {
 constexpr const char *kVersion = "SLUS_212.07";
 constexpr size_t kLogLines = 4000u;
 using Clock = std::chrono::steady_clock;
+// The longest path the translator writes, relative to the source tree: the folder
+// build/generated/SLUS_212.07/ and the longest of its file names.
+constexpr size_t kTranslatedPathLength = 107u;
+constexpr const char *kFixSourceFolder =
+    "Move the DQ8Recomp source folder to a shorter path, such as C:\\DQ8Recomp, then build again.";
+constexpr const char *kFixGameFiles =
+    "Choose a shorter folder for the game files in Options, such as C:\\DQ8Recomp, then build again.";
+// ninja's separator between outputs and inputs, once its escapes are undone. No path holds it.
+const std::string kNinjaColon(1, '\x01');
 
 #if defined(_WIN32)
 constexpr const char *kExe = ".exe";
@@ -32,6 +41,86 @@ std::string readText(const std::filesystem::path &path) {
     std::ostringstream text;
     text << file.rdbuf();
     return text.str();
+}
+
+std::filesystem::path absolutePath(const std::filesystem::path &path) {
+    std::error_code ec;
+    std::filesystem::path full = std::filesystem::absolute(path, ec);
+    return ec || full.empty() ? path : full;
+}
+
+// Keeps `path` as the worst so far when it is the longest past the limit. A path
+// may end one character short of the limit, as pathOverflow counts them.
+void measurePath(PathOverflow &worst, const std::filesystem::path &path, size_t limit) {
+    const std::filesystem::path full = path.lexically_normal();
+    const size_t length = full.native().size();
+    const size_t room = limit - 1u;
+    if (length > room && length - room > worst.over)
+        worst = {full, length - room};
+}
+
+// The words of one ninja statement, with its escapes undone: "$ " is a space, "$:"
+// a colon and "$$" a dollar. A colon that is not escaped comes out as kNinjaColon.
+std::vector<std::string> ninjaWords(const std::string &statement) {
+    std::vector<std::string> words;
+    std::string word;
+    bool open = false;
+    const auto endWord = [&] {
+        if (open)
+            words.push_back(word);
+        word.clear();
+        open = false;
+    };
+    for (size_t i = 0u; i < statement.size(); ++i) {
+        const char c = statement[i];
+        const bool escaped = c == '$' && i + 1u < statement.size() &&
+                             (statement[i + 1u] == ' ' || statement[i + 1u] == ':' || statement[i + 1u] == '$');
+        if (escaped) {
+            word += statement[++i];
+            open = true;
+        } else if (c == ' ') {
+            endWord();
+        } else if (c == ':') {
+            endWord();
+            words.push_back(kNinjaColon);
+        } else {
+            word += c;
+            open = true;
+        }
+    }
+    endWord();
+    return words;
+}
+
+// One "build outputs: rule inputs | implicit || order-only" statement. Phony
+// statements name no file, and order-only inputs are only ordering: both are skipped.
+void measureStatement(PathOverflow &worst, const std::string &statement, const std::filesystem::path &build,
+                      size_t limit) {
+    if (statement.compare(0u, 6u, "build ") != 0)
+        return;
+    const std::vector<std::string> words = ninjaWords(statement.substr(6u));
+    std::vector<std::string> paths;
+    size_t at = 0u;
+    for (; at < words.size() && words[at] != kNinjaColon; ++at)
+        if (words[at] != "|")
+            paths.push_back(words[at]);
+    if (at == words.size())
+        return; // no colon: not a statement
+    ++at;
+    if (at < words.size() && words[at] == "phony")
+        return;
+    for (++at; at < words.size() && words[at] != "||"; ++at)
+        if (words[at] != "|")
+            paths.push_back(words[at]);
+    for (const std::string &path : paths)
+        measurePath(worst, build / utf8Path(path), limit);
+}
+
+// Why the build stops at a path past Windows' limit: the longest one, how far past
+// it is, and the fix in `fix`.
+std::string tooLongMessage(const PathOverflow &found, const std::string &what, const char *fix) {
+    return "Windows limits a path to " + std::to_string(kPathLimit) + " characters, and " + what + " would need " +
+           std::to_string(found.over) + " more for " + pathUtf8(found.path) + ". " + fix;
 }
 
 bool loadHashes(const std::filesystem::path &repo, JsonValue &out, std::string &error) {
@@ -225,6 +314,46 @@ std::filesystem::path gamePath(const std::filesystem::path &repo) {
 
 std::filesystem::path extractedDisc(const std::filesystem::path &workspace) { return workspace / "Extracted_Usa"; }
 
+PathOverflow buildPathOverflow(const std::string &ninjaText, const std::filesystem::path &build, size_t limit) {
+    PathOverflow worst;
+    measurePath(worst, build, limit);
+    // A statement goes on to the next line after a line that ends in an odd run of
+    // dollars; that line's leading spaces are indentation, not part of it.
+    std::string statement;
+    bool continued = false;
+    size_t at = 0u;
+    while (at < ninjaText.size()) {
+        size_t end = ninjaText.find('\n', at);
+        if (end == std::string::npos)
+            end = ninjaText.size();
+        std::string line = ninjaText.substr(at, end - at);
+        at = end + 1u;
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (continued)
+            line.erase(0u, line.find_first_not_of(' '));
+        size_t dollars = 0u;
+        while (dollars < line.size() && line[line.size() - 1u - dollars] == '$')
+            ++dollars;
+        continued = dollars % 2u == 1u;
+        if (continued)
+            line.pop_back();
+        statement += line;
+        if (!continued) {
+            measureStatement(worst, statement, build, limit);
+            statement.clear();
+        }
+    }
+    return worst;
+}
+
+PathOverflow filesOverflow(const std::vector<std::filesystem::path> &files, size_t limit) {
+    PathOverflow worst;
+    for (const std::filesystem::path &file : files)
+        measurePath(worst, file, limit);
+    return worst;
+}
+
 namespace {
 // A game folder moved whole keeps its build, so paths that move with it are
 // written relative: the workspace to the source tree, the disc when inside it.
@@ -322,6 +451,83 @@ bool cmakeCacheMoved(const std::filesystem::path &build) {
 #endif
     }
     return false;
+}
+
+bool cacheUsesTools(const std::filesystem::path &build, const std::string &cmake, const std::string &ninja) {
+    std::ifstream cache(build / "CMakeCache.txt");
+    if (!cache)
+        return true;
+    // Slashes both ways, and one at the end, name the same file.
+    const auto normalized = [](std::string path) {
+        std::replace(path.begin(), path.end(), '\\', '/');
+        while (path.size() > 1u && path.back() == '/')
+            path.pop_back();
+        return path;
+    };
+    std::string usedCmake, usedNinja;
+    for (std::string line; std::getline(cache, line);) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (line.starts_with("CMAKE_COMMAND:INTERNAL="))
+            usedCmake = line.substr(line.find('=') + 1u);
+        else if (line.starts_with("CMAKE_MAKE_PROGRAM:"))
+            usedNinja = line.substr(line.find('=') + 1u);
+    }
+    if (usedCmake.empty() || usedNinja.empty())
+        return false;
+    const std::string wantedCmake = normalized(cmake), wantedNinja = normalized(ninja);
+    const std::string gotCmake = normalized(usedCmake), gotNinja = normalized(usedNinja);
+#if defined(_WIN32)
+    return SDL_strcasecmp(gotCmake.c_str(), wantedCmake.c_str()) == 0 &&
+           SDL_strcasecmp(gotNinja.c_str(), wantedNinja.c_str()) == 0;
+#else
+    return gotCmake == wantedCmake && gotNinja == wantedNinja;
+#endif
+}
+
+std::vector<std::string> configureArguments(const std::filesystem::path &build, std::vector<std::string> args,
+                                            const std::vector<std::string> &payloadArgs, const std::string &cmake,
+                                            const std::string &ninja) {
+    args.insert(args.end(), payloadArgs.begin(), payloadArgs.end());
+    // A build folder moved since it was configured: CMake refuses its cache.
+    bool fresh = cmakeCacheMoved(build);
+#if defined(_WIN32)
+    // Visual Studio's compiler, which Tools checks for. Otherwise the game's
+    // CMake prefers any clang on PATH, and CMake a MinGW g++: an older clang
+    // fails on Visual Studio's headers, a MinGW one on the payload's libraries.
+    // A build made with another compiler, or with a cl an update removed,
+    // starts over: CMake would switch compilers itself, then configure a
+    // second time without any of these -D.
+    // A cache made with another CMake or Ninja, such as a Cygwin one, starts over too.
+    fresh = fresh || !configuredWith(build, "cl") || !cacheUsesTools(build, cmake, ninja);
+    // Starting over forgets the compiler, so it is named again. A kept cache
+    // already names it, and giving cl there again may look to CMake like a switch.
+    if (fresh)
+        args.insert(args.end(), {"-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl"});
+    // Ninja by its full path, so that the one the build runs is the one CMake caches.
+    const auto hasMakeProgram = [](const std::string &arg) { return arg.starts_with("-DCMAKE_MAKE_PROGRAM="); };
+    if (std::none_of(args.begin(), args.end(), hasMakeProgram)) {
+        std::string slashed = ninja;
+        std::replace(slashed.begin(), slashed.end(), '\\', '/');
+        args.push_back("-DCMAKE_MAKE_PROGRAM=" + slashed);
+    }
+#else
+    static_cast<void>(cmake);
+    static_cast<void>(ninja);
+#endif
+    if (fresh)
+        args.push_back("--fresh");
+    return args;
+}
+
+std::vector<std::string> checkoutLibraryArguments(const std::filesystem::path &repo) {
+    const std::filesystem::path deps = repo / "build" / "deps";
+    std::error_code ec;
+    if (!std::filesystem::is_directory(deps, ec))
+        return {};
+    std::string slashed = pathUtf8(deps);
+    std::replace(slashed.begin(), slashed.end(), '\\', '/');
+    return {"-DCMAKE_PREFIX_PATH=" + slashed};
 }
 
 double compileCost(const std::string &file, uint64_t bytes) {
@@ -562,7 +768,7 @@ bool Pipeline::command(Stage stage, const std::vector<std::string> &args, Compil
     std::vector<std::string> run = args;
     ChildEnvironment environment = m_environment;
 #if defined(_WIN32)
-    if (!args.empty() && (args[0] == "cmake" || args[0] == "ninja"))
+    if (!args.empty() && (args[0] == m_cmake || args[0] == m_ninja))
         run = withCompilerEnvironment(args, m_logFile.parent_path(), environment);
 #endif
     // The rate is measured from a mark: the first step, the step 5% in (past
@@ -675,6 +881,21 @@ bool Pipeline::command(Stage stage, const std::vector<std::string> &args, Compil
 
 void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
     m_environment = std::move(environment);
+#if defined(_WIN32)
+    // The CMake and Ninja the steps run, by full path: PATH is not asked, so a
+    // Cygwin or MSYS copy on it is never run.
+    const WindowsBuildTools tools = windowsBuildTools(m_environment, options.payload ? &*options.payload : nullptr);
+    if (!tools.ready()) {
+        std::lock_guard lock(m_mutex);
+        m_error = "CMake and Ninja were not found outside Cygwin and MSYS. Visual Studio's C++ tools bring them "
+                  "(the \"C++ CMake tools for Windows\" component); otherwise install CMake and Ninja, see Tools, "
+                  "then build again.";
+        m_running = false;
+        return;
+    }
+    m_cmake = pathUtf8(tools.cmake.path);
+    m_ninja = pathUtf8(tools.ninja.path);
+#endif
     // The progress bar reads ninja's "[done/total]" prefix, whatever the user's taste.
     m_environment.set.emplace_back("NINJA_STATUS", "[%f/%t] ");
     // The log is read as UTF-8. Into a pipe, Python on Windows writes the ANSI
@@ -697,21 +918,7 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
     // Both CMake configures use the payload's libraries and fetched sources.
     const std::vector<std::string> payloadArgs = payload ? payloadCMakeArgs(*payload, repo) : std::vector<std::string>{};
     const auto withConfigureArgs = [&](const std::filesystem::path &build, std::vector<std::string> args) {
-#if defined(_WIN32)
-        // Visual Studio's compiler, which Tools checks for. Otherwise the game's
-        // CMake prefers any clang on PATH, and CMake a MinGW g++: an older clang
-        // fails on Visual Studio's headers, a MinGW one on the payload's libraries.
-        // A build made with another compiler, or with a cl an update removed,
-        // starts over: CMake would switch compilers itself, then configure a
-        // second time without any of these -D.
-        if (!configuredWith(build, "cl"))
-            args.insert(args.end(), {"--fresh", "-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl"});
-#endif
-        // A build folder moved since it was configured: CMake refuses its cache.
-        if (cmakeCacheMoved(build) && std::find(args.begin(), args.end(), "--fresh") == args.end())
-            args.push_back("--fresh");
-        args.insert(args.end(), payloadArgs.begin(), payloadArgs.end());
-        return args;
+        return configureArguments(build, std::move(args), payloadArgs, m_cmake, m_ninja);
     };
     // The workspace and the payload's CMake modules hold every input of the
     // CMake configures, which a file dated after now would keep regenerating.
@@ -730,6 +937,20 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
             line(thousands(moved.failed) + " files dated after this computer's clock could not be changed, such as " +
                  pathUtf8(moved.firstFailed) + ". If ninja stops with \"still dirty after 100 tries\", this is why.");
         return true;
+    };
+    // Once CMake has written a build's build.ninja, every path the build reads or
+    // writes is known. One past the limit would fail a compiler or ninja deep in the
+    // build with little said, so the build stops here, and names the path.
+    const auto buildFits = [&](const std::filesystem::path &buildDir) {
+        if (kPathLimit == 0u)
+            return true;
+        const std::filesystem::path full = absolutePath(buildDir);
+        const PathOverflow found = buildPathOverflow(readText(full / "build.ninja"), full, kPathLimit);
+        if (found.over == 0u)
+            return true;
+        std::lock_guard lock(m_mutex);
+        m_error = tooLongMessage(found, "the build", payload ? kFixGameFiles : kFixSourceFolder);
+        return false;
     };
     JsonValue hashes;
     std::string error;
@@ -779,6 +1000,19 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
                 if (std::filesystem::file_size(extracted / utf8Path(name), sizeError) !=
                     static_cast<uint64_t>(entry["size"].number))
                     present = false;
+            }
+            // Before a byte is copied: a file whose path is past the limit would stop the copy halfway.
+            if (!present && kPathLimit != 0u) {
+                const std::filesystem::path base = absolutePath(extracted);
+                std::vector<std::filesystem::path> files;
+                for (const auto &[name, entry] : hashes["files"].object)
+                    files.push_back(base / utf8Path(name));
+                const PathOverflow found = filesOverflow(files, kPathLimit);
+                if (found.over > 0u) {
+                    std::lock_guard lock(m_mutex);
+                    m_error = tooLongMessage(found, "the disc's files", kFixGameFiles);
+                    return false;
+                }
             }
             uint64_t copied = 0u;
             if (!present) {
@@ -848,12 +1082,18 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
             // release's recompiler has (payload.py).
             std::string adjust = pathUtf8(repo / "cmake" / "Dq8Recompiler.cmake");
             std::replace(adjust.begin(), adjust.end(), '\\', '/');
+            // The sources come from thirdparty/archives: this module runs before
+            // PS2Recomp's first FetchContent_Declare, sse2neon's on ARM64 among them.
+            std::string archives = pathUtf8(repo / "cmake" / "Dq8Archives.cmake");
+            std::replace(archives.begin(), archives.end(), '\\', '/');
             const std::vector<std::string> configure = {
-                "cmake", "-S", pathUtf8(repo / "thirdparty" / "PS2Recomp"), "-B", dir, "-G", "Ninja",
+                m_cmake, "-S", pathUtf8(repo / "thirdparty" / "PS2Recomp"), "-B", dir, "-G", "Ninja",
                 "-DCMAKE_BUILD_TYPE=Release", "-DPS2X_BUILD_RUNTIME=OFF", "-DPS2X_BUILD_STUDIO=OFF",
-                "-DPS2X_BUILD_TEST=OFF", "-DCMAKE_PROJECT_PS2Recomp_INCLUDE=" + adjust};
-            return command(Stage::BuildRecompiler, withConfigureArgs(build, configure)) &&
-                   command(Stage::BuildRecompiler, {"ninja", "-C", dir, "-j", jobs, "ps2_recomp"});
+                "-DPS2X_BUILD_TEST=OFF", "-DCMAKE_PROJECT_PS2Recomp_INCLUDE=" + adjust,
+                "-DCMAKE_PROJECT_INCLUDE_BEFORE=" + archives};
+            if (!command(Stage::BuildRecompiler, withConfigureArgs(build, configure)) || !buildFits(build))
+                return false;
+            return command(Stage::BuildRecompiler, {m_ninja, "-C", dir, "-j", jobs, "ps2_recomp"});
         }) &&
         runStage(Stage::TranslateGame, [&] {
             // Kept under build/, so deleting build/ also forgets it.
@@ -873,6 +1113,18 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
                                            std::string("--extracted"), pathUtf8(extracted),
                                            std::string("--recompiler"), pathUtf8(recompiler)})
                 args.push_back(arg);
+            // Before the translator writes anything: its longest file would be past the limit.
+            if (kPathLimit != 0u) {
+                const std::filesystem::path full = absolutePath(repo);
+                const size_t length = full.native().size() + 1u + kTranslatedPathLength;
+                const size_t room = kPathLimit - 1u;
+                if (length > room) {
+                    const PathOverflow found{full / "build" / "generated" / kVersion, length - room};
+                    std::lock_guard lock(m_mutex);
+                    m_error = tooLongMessage(found, "the translated game files", payload ? kFixGameFiles : kFixSourceFolder);
+                    return false;
+                }
+            }
             if (!command(Stage::TranslateGame, args))
                 return false;
             // Binary, as readText reads it: Windows text mode would write \r\n.
@@ -886,7 +1138,7 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
         runStage(Stage::ConfigureGame, [&] {
             const std::filesystem::path build = repo / "build" / "game";
             std::vector<std::string> args =
-                withConfigureArgs(build, {"cmake", "-S", pathUtf8(repo), "-B", pathUtf8(build), "-G", "Ninja",
+                withConfigureArgs(build, {m_cmake, "-S", pathUtf8(repo), "-B", pathUtf8(build), "-G", "Ninja",
                                           "-DCMAKE_BUILD_TYPE=Release", "-DDQ8_LINK_GENERATED=ON",
                                           "-DDQ8_LINK_OVERLAYS=ON", "-DDQ8_GFX_ENABLE_SDLGPU=ON"});
             // A release builds with its own tools: a ccache another project
@@ -907,11 +1159,18 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
                     args.push_back("-DCMAKE_TOOLCHAIN_FILE=" + pathUtf8(toolchain));
             }
 #endif
+            // A checkout finds the SDL3 that build/deps holds, as a release's game does.
+            if (!payload) {
+                const std::vector<std::string> libraries = checkoutLibraryArguments(repo);
+                args.insert(args.end(), libraries.begin(), libraries.end());
+            }
             // Without SDL3 the game still builds, then cannot open its window.
             bool sdlgpu = false;
             if (!command(Stage::ConfigureGame, args, nullptr, [&](const std::string &text) {
                     sdlgpu = sdlgpu || text.find("SDL3 GPU backend enabled") != std::string::npos;
                 }))
+                return false;
+            if (!buildFits(build))
                 return false;
             if (!sdlgpu) {
                 std::lock_guard lock(m_mutex);
@@ -928,7 +1187,7 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
             const std::string dir = pathUtf8(repo / "build" / "game");
             CompilePlan plan;
             plan.scan(repo / "build" / "generated", repo / "build" / "game");
-            if (!command(Stage::CompileGame, {"ninja", "-C", dir, "-j", jobs, "dq8"},
+            if (!command(Stage::CompileGame, {m_ninja, "-C", dir, "-j", jobs, "dq8"},
                          plan.total > 0.0 ? &plan : nullptr))
                 return false;
             markBuilt(repo, {options.workspace, payload ? payload->version : std::string(), options.disc});
