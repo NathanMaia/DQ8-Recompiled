@@ -9195,6 +9195,14 @@ bool runAnisoCases(Harness &harness) {
 
 } // namespace
 
+// The HD text font and HUD cells are drawn with Windows system fonts, so their
+// cases only run there. On Windows a missing font still fails them.
+#ifdef _WIN32
+constexpr bool kHasSystemFonts = true;
+#else
+constexpr bool kHasSystemFonts = false;
+#endif
+
 int main() {
     std::string error;
     std::unique_ptr<dq8::gfx::SdlGpuBackend> backend = dq8::gfx::createSdlGpuBackend(error);
@@ -9244,7 +9252,8 @@ int main() {
         !buttonIconsFirstBuildCase(harness) || !buttonIconsResendCase(harness) ||
         !buttonIconsRenderTargetCase(harness) || !buttonIconsRenderTargetElsewhereCase(harness) ||
         !buttonIconsOriginalCase(harness) ||
-        !hdFontGlyphCase(harness) || !hdFontGlyphHlCase(harness) ||
+        (kHasSystemFonts &&
+         (!hdFontGlyphCase(harness) || !hdFontGlyphHlCase(harness) ||
         !hdFontUnchangedCase(harness) ||
         !hdFontScaleOneCase(harness) || !hdFontScaleFxCase(harness) ||
         !hdFontWriteBelowCase(harness) || !hdFontPaletteCase(harness) ||
@@ -9254,7 +9263,7 @@ int main() {
         !hudOutsideCellCase(harness) || !hudIconStylesCase(harness) ||
         !hudAlternateCase(harness) || !hudBuildLimitCase(harness) ||
         !hudTwoXCase(harness) || !hudEightXCase(harness) || !hudScaleFxCase(harness) ||
-        !hudWrapCase(harness) || !hudTitlesCase(harness) ||
+        !hudWrapCase(harness) || !hudTitlesCase(harness))) ||
         !hdTexNearestCase(harness) || !hdTexOffCase(harness) ||
         !hdTexAlternateCase(harness) || !hdTexRevertCase(harness) ||
         !hdTexBadPngCase(harness) || !hdTexLinearCase(harness) ||
