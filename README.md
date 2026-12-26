@@ -37,7 +37,7 @@ computer, from your disc.
    | --- | --- |
    | Windows | `DQ8Recomp-…-Windows-x86_64.zip` |
    | Mac with Apple silicon (M1 or newer) | `DQ8Recomp-…-macOS-arm64.zip` (not in recent releases; see the release notes) |
-   | Mac with an Intel processor | `DQ8Recomp-…-macOS-x86_64.zip` |
+   | Mac with an Intel processor | `DQ8Recomp-…-macOS-x86_64.zip` (not in recent releases; see the release notes) |
    | Linux on a PC | `DQ8Recomp-…-Linux-x86_64.AppImage` (alternative: `DQ8Recomp-…-Linux-x86_64.tar.gz`) |
    | Linux on ARM | `DQ8Recomp-…-Linux-arm64.AppImage` (alternative: `DQ8Recomp-…-Linux-arm64.tar.gz`) |
 
@@ -139,7 +139,7 @@ would fetch) except a C++ compiler, which no release may include; the launcher
 installs that through the system: Apple's Command Line Tools on macOS, Visual
 Studio Build Tools on Windows, the distribution's packages on Linux.
 `python3 tools/launcher/payload.py --out build/payload` assembles a release's
-payload, as the Release workflow does for each platform: macOS on Intel, Windows on x86-64, Linux on x86-64 and ARM64.
+payload, as the Release workflow does for each platform: Windows on x86-64, Linux on x86-64 and ARM64.
 
 ## Contributing
 

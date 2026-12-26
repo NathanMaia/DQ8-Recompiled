@@ -8,7 +8,7 @@ Built from @COMMIT@ on `main`.
 - **Sharper textures at an angle:** a new anisotropic filtering setting, up to 16x.
 - **Walking diagonally** with the left stick now works as expected.
 - **Built to last:** copies of the libraries the game is built from are now kept inside the project, so it does not depend on those libraries' websites staying online. Some downloads, such as FFmpeg and the build tools, are still fetched from their own sites.
-- **No Apple silicon download in this release:** GitHub had no macOS ARM64 machine to build it on. On a Mac with Apple silicon, use release `aa84ff2`, which has it.
+- **No Mac download in this release:** GitHub had no macOS machine, Apple silicon or Intel, to build it on. On a Mac, use release `aa84ff2` (Apple silicon or Intel) or `4c101fc` (Intel only), or build from source.
 
 The full list is in [CHANGELOG.md](https://github.com/NathanMaia/DQ8-Recompiled/blob/main/CHANGELOG.md).
 
@@ -20,7 +20,6 @@ These downloads build Dragon Quest VIII from your own disc: the launcher transla
 
 | Your computer | Download |
 | --- | --- |
-| Mac with an Intel processor | `DQ8Recomp-@VERSION@-macOS-x86_64.zip` |
 | Windows | `DQ8Recomp-@VERSION@-Windows-x86_64.zip` |
 | Linux on x86-64 (AppImage) | `DQ8Recomp-@VERSION@-Linux-x86_64.AppImage` |
 | Linux on ARM64 (AppImage) | `DQ8Recomp-@VERSION@-Linux-arm64.AppImage` |
@@ -32,14 +31,12 @@ These downloads build Dragon Quest VIII from your own disc: the launcher transla
 3. Press **Start building**. The first build takes about ten minutes on a recent computer, longer with fewer cores; later ones only redo what changed.
 4. Press Play.
 
-**macOS** blocks the app the first time, because it isn't signed yet. Open Terminal, type `xattr -dr com.apple.quarantine ` (with the space at the end), drag **DQ8Recomp Launcher** onto the Terminal window, and press Return. That unblocks the app and the tools inside it. Then double-click the app.
-
 **Windows** may warn about an unrecognized app: choose **More info**, then **Run anyway**. The build downloads FFmpeg once, so it needs an internet connection.
 
 Also attached:
 
 - `DQ8Recomp-@VERSION@-source.tar.gz`: the source with its submodules, which GitHub's own source archives leave out. It also has the source archives of the libraries it builds from (`thirdparty/archives`) and the upscaler's files (`tools/upscaler`), so these need no download. (The Windows build still takes `vcomp140.dll` from the official Real-ESRGAN download.)
-- `@FFMPEG_SOURCE@`: the source of the FFmpeg libraries in the macOS and Linux downloads, under the LGPL 2.1.
+- `@FFMPEG_SOURCE@`: the source of the FFmpeg libraries in the Linux downloads, under the LGPL 2.1.
 - `SHA256SUMS.txt`: the SHA-256 of every file.
 
-Each download lists the other projects it carries, with their licenses, in `payload/licenses`. On macOS that folder is inside the app.
+Each download lists the other projects it carries, with their licenses, in `payload/licenses`.

@@ -40,9 +40,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS x86-64
-            os: macos-15-intel
-            suffix: macOS-x86_64.zip
+          # No macOS download for now: GitHub's macOS runners (ARM64 and Intel) were
+          # not acquiring jobs. To restore, add the entry back here and its suffix
+          # to the file check below.
           # The oldest supported runners, so the launcher runs on older glibc.
           # One of them also publishes the source and FFmpeg's.
           - name: Linux x86-64
@@ -210,7 +210,7 @@ jobs:
         run: |
           version="${GITHUB_SHA::7}"
           cd release
-          for suffix in macOS-x86_64.zip Linux-x86_64.tar.gz Linux-arm64.tar.gz \
+          for suffix in Linux-x86_64.tar.gz Linux-arm64.tar.gz \
                         Linux-x86_64.AppImage Linux-arm64.AppImage Windows-x86_64.zip \
                         source.tar.gz ffmpeg-source.tar.xz; do
             [[ -f "DQ8Recomp-$version-$suffix" ]] || { echo "::error::DQ8Recomp-$version-$suffix is missing"; exit 1; }

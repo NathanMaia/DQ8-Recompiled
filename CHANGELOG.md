@@ -20,6 +20,9 @@ This project is a modified fork of [Sinan-Karakaya/DQ8-Recompiled](https://githu
 ### Fixed
 - Walking diagonally with the left stick.
 
+### Not in this release
+- No Mac download: GitHub had no macOS machine to build it on. Macs can still build from source, or use an older release.
+
 ### Thanks
 - **Sinan-Karakaya**: the original DQ8-Recompiled.
 - **ran-j** and contributors: PS2Recomp, which translates the game.
@@ -48,5 +51,8 @@ Este projeto é um fork modificado de [Sinan-Karakaya/DQ8-Recompiled](https://gi
 
 **Correções**
 - Andar na diagonal com o analógico esquerdo.
+
+**Fora deste release**
+- Sem download para Mac: o GitHub não tinha máquina macOS para gerá-lo. No Mac é possível compilar pelo código-fonte ou usar um release anterior.
 
 **Créditos:** os mesmos da seção em inglês; os autores estão em [NOTICE](NOTICE) e as licenças em [thirdparty/archives](thirdparty/archives/README.md).
