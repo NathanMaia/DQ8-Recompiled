@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <system_error>
@@ -17,6 +18,8 @@ namespace {
 constexpr const char *kOwnerMarker = ".dq8recomp-unpacked";
 // In its build/: which payload version it holds.
 constexpr const char *kVersionMarker = "payload-unpacked.txt";
+// In build/hdart-tools: which payload version its copies of the HD art tools are from; written last.
+constexpr const char *kToolsMarker = "tools-unpacked.txt";
 // The Tools page lists them in this order.
 constexpr const char *kToolOrder[] = {"Python", "CMake", "Ninja", "pkgconf", "SDL3", "FFmpeg"};
 #if defined(_WIN32)
@@ -24,6 +27,12 @@ constexpr const char *kNinja = "ninja.exe";
 #else
 constexpr const char *kNinja = "ninja";
 #endif
+constexpr const char *kCancelled = "Cancelled.";
+
+std::string generatorRunning(long pid) {
+    return "HD art is still being made (process " + std::to_string(pid) +
+           "). Wait for it to finish, then try again.";
+}
 
 std::string readFile(const std::filesystem::path &path) {
     std::ifstream file(path, std::ios::binary);
@@ -82,7 +91,7 @@ bool copyTree(const std::filesystem::path &from, const std::filesystem::path &to
             return false;
         }
         if (progress && !progress(done, total)) {
-            error = "Cancelled.";
+            error = kCancelled;
             return false;
         }
     }
@@ -91,6 +100,55 @@ bool copyTree(const std::filesystem::path &from, const std::filesystem::path &to
         return false;
     }
     return true;
+}
+
+// The Python's home: the folder above bin/ on Linux, where python-build-standalone keeps its libraries and Pillow.
+std::filesystem::path pythonHome(const std::filesystem::path &python) {
+    const std::filesystem::path dir = python.parent_path();
+    return dir.filename() == "bin" ? dir.parent_path() : dir;
+}
+
+// The bytes the HD art tools take, for an AppImage's copy: the Python's home and the upscaler's folder.
+uint64_t hdArtToolsBytes(const Payload &payload) {
+    return treeBytes(pythonHome(payload.python)) +
+           (payload.upscaler.empty() ? 0u : treeBytes(payload.upscaler.parent_path()));
+}
+
+// Copies the HD art tools whole, so the Python keeps its libraries and Pillow, and the upscaler its models beside
+// it. An earlier copy is replaced; the version marker is written last, so a copy cut short is not taken for done.
+bool copyHdArtTools(const Payload &payload, const std::filesystem::path &repo,
+                    const std::function<bool(uint64_t, uint64_t)> &progress, uint64_t &done, uint64_t total,
+                    std::string &error) {
+    const std::filesystem::path folder = hdArtToolsFolder(repo);
+    if (const long pid = processRunningFrom(folder); pid != 0) {
+        error = generatorRunning(pid);
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    const auto copied = std::filesystem::file_time_type::clock::now();
+    bool ok = copyTree(pythonHome(payload.python), folder / "python", copied, done, total, progress, error);
+    if (ok && !payload.upscaler.empty()) {
+        ok = copyTree(payload.upscaler.parent_path(), folder / "upscaler", copied, done, total, progress, error);
+        // Linux runs the program from the copy, so it must stay executable whatever the copy kept.
+        if (ok)
+            std::filesystem::permissions(folder / "upscaler" / payload.upscaler.filename(),
+                                         std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec |
+                                             std::filesystem::perms::others_exec,
+                                         std::filesystem::perm_options::add, ec);
+    }
+    if (ok) {
+        std::ofstream marker(folder / kToolsMarker, std::ios::binary | std::ios::trunc);
+        marker << payload.version << "\n";
+        marker.close();
+        ok = static_cast<bool>(marker);
+        if (!ok)
+            error = "Cannot write " + pathUtf8(folder / kToolsMarker) + ".";
+    }
+    // A copy cut short is of no use, and it holds space the build may need.
+    if (!ok)
+        std::filesystem::remove_all(folder, ec);
+    return ok;
 }
 } // namespace
 
@@ -233,23 +291,44 @@ bool payloadFits(const Payload &payload, const std::filesystem::path &repo, size
                 "and open the launcher from there.";
     else if (copy.over > 0u)
         error = limitText + "the game's files would need " + std::to_string(copy.over) + " more in " +
-                pathUtf8(repo.parent_path()) + ". Choose a shorter folder for the game files in Options, such as "
-                "C:\\DQ8Recomp.";
+                pathUtf8(repo.parent_path()) + ". Choose a shorter folder for the game files on the Game folder "
+                "page, such as C:\\DQ8Recomp.";
     return own.over == 0u && copy.over == 0u;
 }
 
 Unpacked unpackPayload(const Payload &payload, const std::filesystem::path &repo,
-                       const std::function<bool(uint64_t, uint64_t)> &progress, std::string &error) {
+                       const std::function<bool(uint64_t, uint64_t)> &progress, std::string &error,
+                       std::string *hdArtProblem) {
     std::error_code ec;
     const std::filesystem::path build = repo / "build";
     const bool owned = std::filesystem::exists(repo / kOwnerMarker, ec);
+    const bool appImage = runsFromAppImage();
     if (owned && readFile(build / kVersionMarker) == payload.version + "\n" &&
-        std::filesystem::is_regular_file(repo / "setup.py", ec))
+        std::filesystem::is_regular_file(repo / "setup.py", ec)) {
+        if (!appImage || hdArtCopies(payload, repo).ready)
+            return Unpacked::AlreadyThere;
+        // An AppImage whose tools were never copied (the build was made outside one): only they are copied, so
+        // the source keeps its times and the build what it had.
+        std::string problem;
+        if (installHdArtTools(payload, repo, progress, problem))
+            return Unpacked::Copied;
+        if (problem == kCancelled) {
+            error = problem;
+            return Unpacked::Failed;
+        }
+        if (hdArtProblem)
+            *hdArtProblem = problem;
         return Unpacked::AlreadyThere;
+    }
     // Never empty a folder the launcher did not make, a checkout above all.
     if (!owned && std::filesystem::exists(repo, ec) && !std::filesystem::is_empty(repo, ec)) {
         error = pathUtf8(repo) + " already exists and was not made by the launcher. Choose another folder for the "
-                                 "game files in Options.";
+                                 "game files on the Game folder page.";
+        return Unpacked::Failed;
+    }
+    // A generator run from these copies also reads this tree's script and models: nothing is removed under it.
+    if (const long pid = processRunningFrom(hdArtToolsFolder(repo)); pid != 0) {
+        error = generatorRunning(pid);
         return Unpacked::Failed;
     }
     // Before anything is removed or copied: the copy otherwise stopped halfway,
@@ -266,6 +345,7 @@ Unpacked unpackPayload(const Payload &payload, const std::filesystem::path &repo
     }
     std::filesystem::remove_all(build / "fetch", ec);
     std::filesystem::remove_all(build / "deps", ec);
+    std::filesystem::remove_all(hdArtToolsFolder(repo), ec);
     std::filesystem::remove(build / kVersionMarker, ec);
     std::filesystem::create_directories(build, ec);
     if (ec) {
@@ -274,7 +354,9 @@ Unpacked unpackPayload(const Payload &payload, const std::filesystem::path &repo
     }
     std::ofstream(repo / kOwnerMarker, std::ios::binary)
         << "Made by the DQ8Recomp launcher, which replaces this folder's contents when it updates.\n";
-    const uint64_t total = treeBytes(payload.source) + treeBytes(payload.fetch) + treeBytes(payload.deps);
+    uint64_t total = treeBytes(payload.source) + treeBytes(payload.fetch) + treeBytes(payload.deps);
+    if (appImage)
+        total += hdArtToolsBytes(payload);
     uint64_t done = 0u;
     const auto copied = std::filesystem::file_time_type::clock::now();
     if (!copyTree(payload.source, repo, copied, done, total, progress, error) ||
@@ -282,7 +364,63 @@ Unpacked unpackPayload(const Payload &payload, const std::filesystem::path &repo
         !copyTree(payload.deps, build / "deps", copied, done, total, progress, error))
         return Unpacked::Failed;
     std::ofstream(build / kVersionMarker, std::ios::binary | std::ios::trunc) << payload.version << "\n";
+    if (appImage && !copyHdArtTools(payload, repo, progress, done, total, error)) {
+        if (error == kCancelled)
+            return Unpacked::Failed;
+        if (hdArtProblem)
+            *hdArtProblem = error;
+        error.clear();
+    }
     return Unpacked::Copied;
+}
+
+bool installHdArtTools(const Payload &payload, const std::filesystem::path &repo,
+                       const std::function<bool(uint64_t, uint64_t)> &progress, std::string &error) {
+    uint64_t done = 0u;
+    return copyHdArtTools(payload, repo, progress, done, hdArtToolsBytes(payload), error);
+}
+
+long processRunningFrom(const std::filesystem::path &folder) {
+#if defined(__linux__)
+    std::error_code ec;
+    const std::string prefix = std::filesystem::absolute(folder, ec).lexically_normal().string() + "/";
+    for (std::filesystem::directory_iterator it("/proc", ec); !ec && it != std::filesystem::directory_iterator();
+         it.increment(ec)) {
+        const std::string pid = it->path().filename().string();
+        if (pid.find_first_not_of("0123456789") != std::string::npos)
+            continue;
+        std::ifstream file(it->path() / "cmdline", std::ios::binary);
+        for (std::string argument; std::getline(file, argument, '\0');)
+            if (argument.starts_with(prefix))
+                return std::strtol(pid.c_str(), nullptr, 10);
+    }
+#else
+    (void)folder;
+#endif
+    return 0;
+}
+
+bool runsFromAppImage() {
+    const char *appImage = SDL_getenv("APPIMAGE");
+    return appImage && *appImage;
+}
+
+std::filesystem::path hdArtToolsFolder(const std::filesystem::path &repo) { return repo / "build" / "hdart-tools"; }
+
+HdArtCopies hdArtCopies(const Payload &payload, const std::filesystem::path &repo) {
+    const std::filesystem::path folder = hdArtToolsFolder(repo);
+    HdArtCopies copies;
+    copies.python = folder / "python" / payload.python.lexically_relative(pythonHome(payload.python));
+    if (!payload.upscaler.empty()) {
+        copies.upscaler = folder / "upscaler" / payload.upscaler.filename();
+        copies.models = folder / "upscaler" / "models";
+    }
+    copies.ready = readFile(folder / kToolsMarker) == payload.version + "\n";
+    return copies;
+}
+
+bool hdArtToolsReady(const Payload *payload, const std::filesystem::path &repo) {
+    return !payload || !runsFromAppImage() || hdArtCopies(*payload, repo).ready;
 }
 
 FutureFiles settleFutureFiles(const std::vector<std::filesystem::path> &dirs) {

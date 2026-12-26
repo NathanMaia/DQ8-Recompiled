@@ -1,7 +1,7 @@
 // A stand-in for the HD art generator (tools/hdtex/gerar_pacote.py) for the HD art client's tests.
-// It keeps the same protocol: the lock on _trabalho\trava.lock, status.txt written through a
-// temporary file and a rename, the process id in pid=, the cancel request in _trabalho\cancelar, and
-// the exit codes 0 to 4.
+// It keeps the same protocol: the lock on _trabalho\trava.lock (_trabalho/trava.lock on Linux), status.txt
+// written through a temporary file and a rename, the process id in pid=, the cancel request in
+// _trabalho\cancelar, and the exit codes 0 to 4.
 // Nothing here draws or touches the game. Its run is set by mode.txt in the data folder: words
 // separated by spaces, or key=value.
 //   units=N   images to make (default 2)
@@ -15,7 +15,9 @@
 //   mute      no lock and no status: wait for the file parar, then exit
 //   quiet     no beat while it waits
 //   hang      stop beating after the first image, and exit once the file parar appears
-// Windows only.
+//   child     Linux: start a process of its own that holds filho.lock in the data folder while it lives
+// Windows and Linux. Elsewhere the stand-in does nothing.
+#if defined(_WIN32) || defined(__linux__)
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -24,20 +26,85 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 #include <chrono>
 #include <cstdint>
-#include <cwchar>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
+
+// The calls that differ between the two systems.
+#if defined(_WIN32)
+using LockHandle = HANDLE;
+const LockHandle kNoLock = INVALID_HANDLE_VALUE;
+
+uint64_t selfPid() { return GetCurrentProcessId(); }
+void sleepFor(int ms) { Sleep(static_cast<DWORD>(ms)); }
+
+bool replaceFile(const fs::path &from, const fs::path &to) {
+    return MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+}
+
+// The lock the real generator takes: byte 0 of trava.lock, held until the process ends.
+bool takeLock(const fs::path &file, LockHandle &handle) {
+    handle = CreateFileW(file.c_str(), GENERIC_READ | GENERIC_WRITE,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return false;
+    OVERLAPPED overlapped{};
+    if (LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped))
+        return true;
+    CloseHandle(handle);
+    handle = INVALID_HANDLE_VALUE;
+    return false;
+}
+
+void closeLock(LockHandle handle) { CloseHandle(handle); }
+#else
+using LockHandle = int;
+constexpr LockHandle kNoLock = -1;
+
+uint64_t selfPid() { return static_cast<uint64_t>(getpid()); }
+void sleepFor(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+// rename replaces the target in one step, as MoveFileExW does on Windows.
+bool replaceFile(const fs::path &from, const fs::path &to) {
+    std::error_code ec;
+    fs::rename(from, to, ec);
+    return !ec;
+}
+
+// The lock the real generator takes: flock on trava.lock, held until the process ends.
+bool takeLock(const fs::path &file, LockHandle &handle) {
+    handle = open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (handle < 0)
+        return false;
+    if (flock(handle, LOCK_EX | LOCK_NB) == 0)
+        return true;
+    close(handle);
+    handle = kNoLock;
+    return false;
+}
+
+void closeLock(LockHandle handle) { close(handle); }
+#endif
 
 struct Mode {
     int units = 2;
@@ -47,6 +114,7 @@ struct Mode {
     bool mute = false;
     bool quiet = false;
     bool hang = false;
+    bool child = false;
     int recipe = 2;
     bool noRecipe = false;
     std::string end = "done";
@@ -77,6 +145,8 @@ Mode readMode(const fs::path &file) {
             mode.quiet = true;
         else if (key == "hang")
             mode.hang = true;
+        else if (key == "child")
+            mode.child = true;
         else if (key == "recipe")
             mode.recipe = std::stoi(value);
         else if (key == "norecipe")
@@ -88,6 +158,36 @@ Mode readMode(const fs::path &file) {
     }
     return mode;
 }
+
+void removeQuietly(const fs::path &file) {
+    std::error_code ec;
+    fs::remove(file, ec);
+}
+
+#if !defined(_WIN32)
+// A process of the stand-in's own, as the generator starts the upscaler: it stays in the stand-in's process
+// group and holds filho.lock until it ends. It ends once the file parar appears, or after two minutes.
+// The stand-in has one thread, so the child may use the library after fork.
+bool startChild(const fs::path &data, LockHandle runLock) {
+    LockHandle childLock = kNoLock;
+    if (!takeLock(data / "filho.lock", childLock))
+        return false;
+    const pid_t child = fork();
+    if (child == 0) {
+        closeLock(runLock);
+        // Like the upscaler, it holds neither the log nor the log's lock.
+        const int null = open("/dev/null", O_RDWR);
+        for (int fd = 0; fd <= 2; ++fd)
+            dup2(null, fd);
+        std::error_code ec;
+        for (int tick = 0; tick < 6000 && !fs::exists(data / "parar", ec); ++tick)
+            sleepFor(20);
+        _exit(0);
+    }
+    closeLock(childLock); // the child alone holds it now
+    return child > 0;
+}
+#endif
 
 // One run: its counts, its state, and the status.txt that shows them.
 class Run {
@@ -115,26 +215,24 @@ public:
     // a moment, so the rename is tried again for a while.
     void publish() {
         ++sequence_;
-        const fs::path temp = work_ / (L"status.txt." + std::to_wstring(GetCurrentProcessId()) + L"." +
-                                       std::to_wstring(sequence_) + L".tmp");
+        const fs::path temp =
+            work_ / ("status.txt." + std::to_string(selfPid()) + "." + std::to_string(sequence_) + ".tmp");
         const std::string text = render();
         {
             std::ofstream out(temp, std::ios::binary | std::ios::trunc);
             out.write(text.data(), static_cast<std::streamsize>(text.size()));
         }
         for (int attempt = 0; attempt < 300; ++attempt) {
-            if (MoveFileExW(temp.c_str(), (work_ / L"status.txt").c_str(),
-                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            if (replaceFile(temp, work_ / "status.txt"))
                 return;
-            }
-            Sleep(10);
+            sleepFor(10);
         }
-        DeleteFileW(temp.c_str());
+        removeQuietly(temp);
     }
 
     bool cancelRequested() const {
         std::error_code ec;
-        return fs::exists(work_ / L"cancelar", ec);
+        return fs::exists(work_ / "cancelar", ec);
     }
 
     // Waits for ms, beating every 250 ms unless quiet. False when a cancel request came.
@@ -151,7 +249,7 @@ public:
                     publish();
                 }
             }
-            Sleep(10);
+            sleepFor(10);
         }
         return !cancelRequested();
     }
@@ -166,7 +264,7 @@ private:
         if (!mode_.noRecipe)
             out << "recipe=" << mode_.recipe << "\n";
         out << "id=" << id_ << "\n"
-            << "pid=" << GetCurrentProcessId() << "\n"
+            << "pid=" << selfPid() << "\n"
             << "state=" << state_ << "\n"
             << "stage=frames\n"
             << "stage_index=1\n"
@@ -196,71 +294,54 @@ private:
     Clock::time_point started_ = Clock::now();
 };
 
-// The lock the real generator takes: byte 0 of trava.lock, held until the process ends.
-bool takeLock(const fs::path &file, HANDLE &handle) {
-    handle = CreateFileW(file.c_str(), GENERIC_READ | GENERIC_WRITE,
-                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
-                         FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (handle == INVALID_HANDLE_VALUE)
-        return false;
-    OVERLAPPED overlapped{};
-    if (LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped))
-        return true;
-    CloseHandle(handle);
-    handle = INVALID_HANDLE_VALUE;
-    return false;
-}
-
-void removeQuietly(const fs::path &file) {
-    std::error_code ec;
-    fs::remove(file, ec);
-}
-
 // Ends the run with the lock released: its handle is closed, and the process exits with code.
-int finish(HANDLE lock, int code) {
-    CloseHandle(lock);
+int finish(LockHandle lock, int code) {
+    closeLock(lock);
     return code;
 }
-} // namespace
 
-int wmain(int argc, wchar_t **argv) {
+// The run from the command line. The arguments are kept as paths, so a folder with accents keeps its name.
+int runStandIn(const std::vector<fs::path> &args) {
     fs::path data;
     fs::path package;
     uint64_t id = 0;
-    for (int i = 1; i + 1 < argc; ++i) {
-        const std::wstring option = argv[i];
-        if (option == L"--dados")
-            data = argv[i + 1];
-        else if (option == L"--saida")
-            package = argv[i + 1];
-        else if (option == L"--id")
-            id = std::wcstoull(argv[i + 1], nullptr, 10);
+    for (size_t i = 1; i + 1 < args.size(); ++i) {
+        if (args[i] == fs::path("--dados"))
+            data = args[i + 1];
+        else if (args[i] == fs::path("--saida"))
+            package = args[i + 1];
+        else if (args[i] == fs::path("--id"))
+            id = std::strtoull(args[i + 1].string().c_str(), nullptr, 10);
     }
     if (data.empty() || package.empty())
         return 2;
 
-    const Mode mode = readMode(data / L"mode.txt");
+    const Mode mode = readMode(data / "mode.txt");
     if (mode.early)
         return mode.exitCode >= 0 ? mode.exitCode : 0;
 
     std::error_code ec;
     if (mode.mute) {
-        while (!fs::exists(data / L"parar", ec))
-            Sleep(20);
+        while (!fs::exists(data / "parar", ec))
+            sleepFor(20);
         return mode.exitCode >= 0 ? mode.exitCode : 0;
     }
 
-    const fs::path work = package / L"_trabalho";
+    const fs::path work = package / "_trabalho";
     fs::create_directories(work, ec);
-    HANDLE lock = INVALID_HANDLE_VALUE;
-    if (!takeLock(work / L"trava.lock", lock))
+    LockHandle lock = kNoLock;
+    if (!takeLock(work / "trava.lock", lock))
         return 3; // another run owns this package; its status is not touched
+#if !defined(_WIN32)
+    if (mode.child && !startChild(data, lock))
+        return finish(lock, 2);
+#endif
 
     Run run(work, data, mode, id);
     // Unlike the real generator, which honors a cancel request that is already there, this stand-in removes
     // it at its start, so the tests cover the client sending the request again.
-    removeQuietly(work / L"cancelar");
-    fs::create_directories(work / L"cache", ec);
+    removeQuietly(work / "cancelar");
+    fs::create_directories(work / "cache", ec);
     run.setState("starting");
     run.publish();
     run.setState("running");
@@ -269,7 +350,7 @@ int wmain(int argc, wchar_t **argv) {
     bool cancelled = false;
     for (int unit = 1; unit <= run.units() && !cancelled; ++unit) {
         if (run.gate()) {
-            while (!fs::exists(data / (L"passo-" + std::to_wstring(unit)), ec)) {
+            while (!fs::exists(data / ("passo-" + std::to_string(unit)), ec)) {
                 if (!run.wait(20)) {
                     cancelled = true;
                     break;
@@ -284,8 +365,8 @@ int wmain(int argc, wchar_t **argv) {
         run.publish();
         if (run.hang() && unit == 1) {
             // Silent from here on: no beat, until the test lets the run end without a final status.
-            while (!fs::exists(data / L"parar", ec))
-                Sleep(20);
+            while (!fs::exists(data / "parar", ec))
+                sleepFor(20);
             return finish(lock, run.exitCode(0));
         }
     }
@@ -295,7 +376,7 @@ int wmain(int argc, wchar_t **argv) {
         run.publish();
         run.setState("cancelled");
         run.publish();
-        removeQuietly(work / L"cancelar");
+        removeQuietly(work / "cancelar");
         return finish(lock, run.exitCode(4));
     }
 
@@ -310,13 +391,30 @@ int wmain(int argc, wchar_t **argv) {
     if (run.end() == "cancelled") {
         run.setState("cancelled");
         run.publish();
-        removeQuietly(work / L"cancelar");
+        removeQuietly(work / "cancelar");
         return finish(lock, run.exitCode(4));
     }
     run.setState("done");
     run.publish();
     return finish(lock, run.exitCode(0));
 }
+} // namespace
+
+#if defined(_WIN32)
+int wmain(int argc, wchar_t **argv) {
+    std::vector<fs::path> args;
+    for (int i = 0; i < argc; ++i)
+        args.emplace_back(argv[i]);
+    return runStandIn(args);
+}
+#else
+int main(int argc, char **argv) {
+    std::vector<fs::path> args;
+    for (int i = 0; i < argc; ++i)
+        args.emplace_back(argv[i]);
+    return runStandIn(args);
+}
+#endif
 #else
 int main() { return 0; }
 #endif

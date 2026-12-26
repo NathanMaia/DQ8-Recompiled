@@ -193,9 +193,12 @@ python -I -X utf8 gerar_pacote.py --dados <Extracted_Usa> --saida <pacote> --ups
 
 - `--dados`: extracted game folder, with `DATA.DAT` and `DATA.HD6`.
 - `--saida`: package folder. `regioes.txt` is copied into it.
-- `--upscaler`: the `realesrgan-ncnn-vulkan` executable.
+- `--upscaler`: the `realesrgan-ncnn-vulkan` executable (`.exe` on Windows, no extension on Linux).
 - `--modelos`: its models folder. It must hold `realesrgan-x4plus` and `realesrgan-x4plus-anime`, each as `.param` and `.bin`.
 - `--id`: id of the run, chosen by the client. `status.txt` repeats it.
+
+The same generator runs on Windows and on Linux. On Linux ARM64 it needs an upscaler built
+for that system, so it is available there only when that build passed.
 
 Before any image, the run checks the inputs, the four model files of `thirdparty/`
 (each present, with its registered SHA-256; the message names a file that is missing or
@@ -285,6 +288,37 @@ is an exception when its mean RGB difference is above 1.0 or its mean alpha diff
 is above 0.5. Missing or extra images, different sizes and a different `regioes.txt`
 also fail. Exit codes: `0` equal within the limits, `1` differences found, `2` an input
 cannot be read.
+
+### pacote_zip.py
+
+Moves a finished package as one `.zip` file: the pack. It uses only the standard library, so
+Pillow is not needed.
+
+```
+python -I -X utf8 pacote_zip.py exportar --pacote <pacote> --zip <arquivo.zip>
+python -I -X utf8 pacote_zip.py examinar --pacote <pacote> --zip <arquivo.zip>
+python -I -X utf8 pacote_zip.py importar --pacote <pacote> --zip <arquivo.zip> --modo completar|substituir
+```
+
+- `exportar` writes the images of the package that are listed under `imagens` in `pacote.json`
+  into the zip, with a `dq8-hd-pack.json` manifest.
+- `examinar` reads the zip and says what importing it would do. It writes nothing.
+- `importar` checks the zip, extracts it into a temporary `importar-*` folder in `_trabalho`, and
+  copies the images into the package. `completar` adds only missing images; `substituir` also
+  replaces images that differ. Image names come from `pacote.json`, never from the zip.
+  The `recipe` written to `status.txt` is the oldest among the marked images left in the folder; the
+  `recipe` printed in the output is the zip's.
+
+A zip that fails any check is refused as a whole, and a refused zip changes nothing in the
+package. Output is `key=value` lines, flushed as they are written: `progress=n/total` while it
+works, then `result=ok` with the counts (`images`, `recipe`, `recipe_state`, `new`, `same`,
+`different`, `skipped`, `missing`), or one `error=` line. Exit codes: `0` ok, `1` zip refused,
+`2` disk or permission failure, `3` package in use by another run, `4` cancelled.
+
+Importing obeys a `cancelar-pacote` file in `_trabalho`, not the generator's `cancelar`. After
+`stage=publish` a cancel request is no longer heeded, because the images are being written.
+
+An import killed while writing is undone by the next run: replaced files are put back (`recovered=n`), whatever stood in their place is moved to `_trabalho/recuperados`, and added images stay.
 
 ## Tests
 

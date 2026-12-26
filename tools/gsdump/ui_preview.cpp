@@ -337,6 +337,9 @@ int main(int argc, char **argv) {
     overlay.openSettings(ui::SettingsPage::Display);
     settle(30);
     shoot("settings-display");
+    overlay.openSettings(ui::SettingsPage::Enhancements);
+    settle(30);
+    shoot("settings-enhancements");
 
     // Something held, so the pad diagram lights up. Only inputs the menu does
     // not navigate with: L1/R1 turn its pages and the left stick moves in it.
@@ -384,7 +387,7 @@ int main(int argc, char **argv) {
     settle(20);
     shoot("shortcuts");
 
-    // The HD art section in each state, over a status made up for it. showHdArt scrolls the page to it.
+    // The HD art page in each state, over a status made up for it. showHdArt opens that page.
     overlay.setMenuOpen(false);
     const auto hdArtShot = [&](const char *name, ui::HdArtReading reading, bool confirm) {
         *hdReading = std::move(reading);
@@ -447,7 +450,24 @@ int main(int argc, char **argv) {
         reading.snapshot.failed = 2;
         hdArtShot("hdart-error", reading, false);
     }
-    hdArtShot("hdart-ready", madeUp(hdart::State::Done), false);
+    {
+        // Stopped by the player: the images made so far are kept, and Continue resumes them.
+        ui::HdArtReading reading = madeUp(hdart::State::Cancelled);
+        reading.snapshot.detail = "17/40";
+        hdArtShot("hdart-cancelled", reading, false);
+    }
+    {
+        ui::HdArtReading reading = madeUp(hdart::State::Cancelling);
+        reading.snapshot.percent = 42;
+        reading.snapshot.detail = "17/40";
+        hdArtShot("hdart-stopping", reading, false);
+    }
+    {
+        // Complete and current: the Status counts the images in the pack.
+        ui::HdArtReading reading = madeUp(hdart::State::Done);
+        reading.snapshot.detail = "853/853";
+        hdArtShot("hdart-ready", reading, false);
+    }
     {
         // Made under an older recipe: still usable, with the Update HD art button.
         ui::HdArtReading reading = madeUp(hdart::State::Done);
@@ -472,6 +492,13 @@ int main(int argc, char **argv) {
         hdArtShot("hdart-incomplete", reading, false);
     }
     {
+        // A pack copied into the folder by hand: no job made it, and the folder holds 12 images. HD interface
+        // art is off here, so the page says where to turn it on.
+        ui::HdArtReading reading = madeUp(hdart::State::None);
+        reading.images = 12;
+        hdArtShot("hdart-copied", reading, false);
+    }
+    {
         // Working, its beat stopped, and its lock is still held: the generator is hung.
         ui::HdArtReading reading = madeUp(hdart::State::Running);
         reading.snapshot.interrupted = true;
@@ -479,6 +506,44 @@ int main(int argc, char **argv) {
         reading.snapshot.percent = 42;
         reading.snapshot.detail = "17/40";
         hdArtShot("hdart-not-responding", reading, false);
+    }
+    {
+        // The HD art page scrolled down by the mouse wheel, then another page: that page starts at its top.
+        // A job makes the page long enough to scroll. Before the start error below, which would otherwise
+        // stay under the button.
+        ui::HdArtReading reading = madeUp(hdart::State::Running);
+        reading.snapshot.percent = 42;
+        reading.snapshot.detail = "17/40";
+        reading.snapshot.stage = "frames";
+        reading.snapshot.stageIndex = 2;
+        reading.snapshot.stageCount = 5;
+        reading.snapshot.elapsedMs = 65000;
+        reading.snapshot.hasEta = true;
+        reading.snapshot.etaMs = 240000;
+        *hdReading = reading;
+        overlay.showHdArt();
+        settle(20);
+        const auto wheelAt = [&](float x, float y, float notches) {
+            SDL_Event motion{};
+            motion.type = SDL_EVENT_MOUSE_MOTION;
+            motion.motion.windowID = SDL_GetWindowID(window);
+            motion.motion.x = x;
+            motion.motion.y = y;
+            SDL_PushEvent(&motion);
+            SDL_Event wheel{};
+            wheel.type = SDL_EVENT_MOUSE_WHEEL;
+            wheel.wheel.windowID = SDL_GetWindowID(window);
+            wheel.wheel.y = notches;
+            wheel.wheel.mouse_x = x;
+            wheel.wheel.mouse_y = y;
+            SDL_PushEvent(&wheel);
+        };
+        wheelAt(800.0f, 520.0f, -20.0f);
+        settle(30);
+        shoot("hdart-scrolled");
+        overlay.openSettings(ui::SettingsPage::Enhancements);
+        settle(30);
+        shoot("settings-after-scroll");
     }
     {
         // The generator could not start: its message shows under the button.

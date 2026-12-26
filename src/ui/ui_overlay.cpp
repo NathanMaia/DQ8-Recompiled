@@ -144,6 +144,8 @@ void Overlay::setMenuOpen(bool open) {
         m_settingsOpen = m_aboutOpen = m_shortcutsOpen = false;
         m_capture.active = false;
         m_closePopups = true;
+        // Opening the menu again counts the HD art pack afresh.
+        m_hdArtPageShown = false;
     }
     applyPause();
 }
@@ -639,9 +641,8 @@ void Overlay::drawMenuBar() {
             ImGui::EndMenu();
         }
         if (beginMenu("Settings")) {
-            static constexpr const char *kPages[] = {"Display", "Sound", "Controls", "Interface"};
             for (int page = 0; page < static_cast<int>(SettingsPage::Count); ++page)
-                if (menuItem(kPages[page], nullptr, m_settingsOpen && m_page == static_cast<SettingsPage>(page)))
+                if (menuItem(kSettingsPageNames[page], nullptr, m_settingsOpen && m_page == static_cast<SettingsPage>(page)))
                     openSettings(static_cast<SettingsPage>(page));
             ImGui::EndMenu();
         }

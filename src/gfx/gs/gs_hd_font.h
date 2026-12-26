@@ -5,7 +5,8 @@
 //
 // No graphics API here: the texture cache decides when a texture is this
 // atlas and uploads what hdFontUpscale returns. The font bytes are read from
-// the system at run time; no game art is embedded.
+// the system at run time, or on Linux from the bundled Liberation fonts; no game
+// art is embedded.
 #pragma once
 
 #include <array>
@@ -146,7 +147,7 @@ inline constexpr uint64_t kHdFontKnownHashes[] = {
 struct HdFontFileSet {
     std::vector<uint8_t> primary;
     std::vector<uint8_t> symbols;
-    std::string primaryPath; // the file primary came from; empty if none
+    std::string primaryPath; // the file primary came from, "<built-in>", or empty
 };
 
 // Reads the primary font from %SystemRoot%\Fonts, trying cambriab.ttf,
@@ -155,8 +156,17 @@ struct HdFontFileSet {
 // The secondary font is %SystemRoot%\Fonts\seguisym.ttf. A file is kept only
 // if it is a usable font: it opens, and A, a and 0 each have an outline. A
 // candidate that fails is skipped and the next one is tried. A missing,
-// unreadable or unusable file leaves its field empty.
+// unreadable or unusable file leaves its field empty. When no candidate
+// serves and DQ8_HD_FONT_FILE is unset, the built-in Liberation Serif Bold
+// is the primary, if this build has it (Linux); a bad DQ8_HD_FONT_FILE never
+// falls back to it.
 HdFontFileSet hdFontLoadFiles();
+
+// Liberation Serif Bold and Liberation Sans Bold from thirdparty/liberation-fonts,
+// compiled into Linux builds only. Empty elsewhere. They are the last resort in
+// hdFontLoadFiles and hdHudLoadFont.
+std::span<const uint8_t> hdFontBuiltinSerifBold();
+std::span<const uint8_t> hdFontBuiltinSansBold();
 
 // Whole file as bytes; empty on any failure.
 std::vector<uint8_t> hdFontReadFile(const std::string &path);

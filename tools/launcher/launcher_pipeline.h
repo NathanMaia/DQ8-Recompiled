@@ -83,6 +83,9 @@ struct PipelineOptions {
     int jobs = 1;                    // parallel compile jobs
     // A release's tools and sources, unpacked into repo first; none from a checkout.
     std::optional<Payload> payload;
+    // The game's settings.ini. Once the build has succeeded, the HD art locator beside it is written again, so
+    // that it names what this build left (an AppImage's copies). Empty: none is written.
+    std::filesystem::path hdArtSettings;
 };
 
 // What the disc check found, for the window to show before anything is built.

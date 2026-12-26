@@ -1,7 +1,9 @@
 import hashlib
 import importlib.util
 import io
+import os
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -102,6 +104,20 @@ class ExtractMembersTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             payload.extract_members(self.archive, ["realesrgan-x4plus.exe"], self.root / "upscaler")
 
+    def test_the_executable_member_gets_mode_755_and_the_others_do_not(self):
+        dest = self.root / "upscaler"
+        with mock.patch.object(payload.os, "chmod") as chmod:
+            payload.extract_members(self.archive, ["realesrgan-ncnn-vulkan.exe", "models/realesrgan-x4plus.bin"],
+                                    dest, executable=("realesrgan-ncnn-vulkan.exe",))
+        chmod.assert_called_once_with(dest / "realesrgan-ncnn-vulkan.exe", 0o755)
+
+    @unittest.skipUnless(os.name == "posix", "Windows keeps no Unix mode on disk")
+    def test_the_executable_member_is_executable_on_disk(self):
+        dest = self.root / "upscaler"
+        payload.extract_members(self.archive, ["realesrgan-ncnn-vulkan.exe"], dest,
+                                executable=("realesrgan-ncnn-vulkan.exe",))
+        self.assertEqual(stat.S_IMODE((dest / "realesrgan-ncnn-vulkan.exe").stat().st_mode), 0o755)
+
     def test_the_payload_ships_no_debug_runtime_or_demos(self):
         self.assertEqual(payload.UPSCALER_RUNTIME, ("vcomp140.dll",))
         shipped = list(payload.UPSCALER_FILES) + list(payload.UPSCALER_RUNTIME)
@@ -115,19 +131,33 @@ class ExtractMembersTests(unittest.TestCase):
                 self.assertFalse((repo / "tools" / "upscaler" / name).exists())
 
 
+# Each payload's notices, with the upscaler version it names: Windows and Linux have HD art, macOS has none.
+TARGETS_WITH_NOTICES = (("windows-x86_64", "0.2.5.0"), ("linux-x86_64", "0.2.5.0"), ("macos-arm64", None))
+
+
 class NoticesTests(unittest.TestCase):
     def test_windows_names_pillow_and_not_ffmpeg(self):
-        text = payload.notices("v1", "windows-x86_64")
-        self.assertIn(f"Pillow {payload.PILLOW[0]}", text)
+        text = payload.notices("v1", "windows-x86_64", "0.2.5.0")
+        self.assertIn(f"Pillow {payload.PILLOW['windows-x86_64'][0]}", text)
         self.assertNotIn("FFmpeg", text)
 
-    def test_other_platforms_do_not_name_pillow(self):
-        self.assertNotIn("Pillow", payload.notices("v1", "linux-x86_64"))
+    def test_linux_names_pillow_the_upscaler_and_ffmpeg(self):
+        text = " ".join(payload.notices("v1", "linux-x86_64", "0.2.5.0").split())
+        self.assertIn(f"Pillow {payload.PILLOW['linux-x86_64'][0]} MIT-CMU", text)
+        self.assertIn("Real-ESRGAN-ncnn-vulkan 0.2.5.0 MIT", text)
+        self.assertIn("FFmpeg", text)
+
+    def test_a_payload_without_hd_art_names_neither_pillow_nor_the_upscaler(self):
+        for target in ("linux-arm64", "macos-arm64"):
+            with self.subTest(target=target):
+                text = payload.notices("v1", target, None)
+                self.assertNotIn("Pillow", text)
+                self.assertNotIn("Real-ESRGAN-ncnn-vulkan", text)
 
     def test_the_models_in_source_name_their_licenses_on_every_platform(self):
         # source/ carries two models that are not under the GPL, so every release says so.
-        for target in ("windows-x86_64", "linux-x86_64", "macos-arm64"):
-            text = " ".join(payload.notices("v1", target).split())
+        for target, upscaler in TARGETS_WITH_NOTICES:
+            text = " ".join(payload.notices("v1", target, upscaler).split())
             self.assertIn("thirdparty/fsmangav2", text)
             self.assertIn("CC BY-NC-SA 4.0", text)
             self.assertIn("not under DQ8Recomp's GPL 3", text)
@@ -139,16 +169,25 @@ class NoticesTests(unittest.TestCase):
         # notice can name this file under source/.
         repo = Path(__file__).resolve().parents[2]
         self.assertTrue((repo / "thirdparty" / "fsmangav2" / "Real-ESRGAN-LICENSE.txt").is_file())
-        for target in ("windows-x86_64", "linux-x86_64", "macos-arm64"):
-            text = " ".join(payload.notices("v1", target).split())
+        for target, upscaler in TARGETS_WITH_NOTICES:
+            text = " ".join(payload.notices("v1", target, upscaler).split())
             self.assertIn("source/thirdparty/fsmangav2/Real-ESRGAN-LICENSE.txt", text)
+
+    def test_the_liberation_fonts_are_credited_on_every_platform_with_their_license_in_the_repository(self):
+        repo = Path(__file__).resolve().parents[2]
+        self.assertIn(b"SIL OPEN FONT LICENSE", (repo / "thirdparty" / "liberation-fonts" / "LICENSE").read_bytes())
+        for target, upscaler in TARGETS_WITH_NOTICES:
+            text = " ".join(payload.notices("v1", target, upscaler).split())
+            self.assertIn("Liberation 2.1.5 SIL Open Font License 1.1", text)
+            self.assertIn("thirdparty/liberation-fonts", text)
 
 
 class PinTests(unittest.TestCase):
     def test_every_download_is_pinned_by_a_full_sha256(self):
         digests = [digest for _, digest in payload.PYTHON.values()]
-        digests += [payload.WINDOWS_PYTHON[2], payload.SDL3[2], payload.SDL3_COPY[1], payload.FFMPEG[2],
-                    payload.PILLOW[2], payload.UPSCALER[2]]
+        digests += [payload.WINDOWS_PYTHON[2], payload.SDL3[2], payload.SDL3_COPY[1], payload.FFMPEG[2]]
+        digests += [digest for _, _, digest in payload.PILLOW.values()]
+        digests += [digest for _, _, digest in payload.UPSCALER.values()]
         digests += list(payload.UPSCALER_FILES.values())
         for _, _, pins in payload.WHEELS.values():
             digests += [digest for _, digest in pins.values()]
@@ -156,8 +195,32 @@ class PinTests(unittest.TestCase):
             self.assertRegex(digest, r"^[0-9a-f]{64}$")
 
     def test_windows_fetches_the_cp312_wheel_and_the_release_zip(self):
-        self.assertTrue(payload.PILLOW[1].endswith("-cp312-cp312-win_amd64.whl"))
-        self.assertTrue(payload.UPSCALER[1].endswith("/realesrgan-ncnn-vulkan-20220424-windows.zip"))
+        self.assertTrue(payload.PILLOW["windows-x86_64"][1].endswith("-cp312-cp312-win_amd64.whl"))
+        self.assertTrue(payload.UPSCALER["windows-x86_64"][1].endswith("/realesrgan-ncnn-vulkan-20220424-windows.zip"))
+
+    def test_linux_x86_64_fetches_the_pillow_wheel_and_the_ubuntu_zip_at_their_checked_pins(self):
+        # The URLs and SHA-256 values were checked against PyPI's metadata and the release's zip.
+        self.assertEqual(payload.PYPI + payload.PILLOW["linux-x86_64"][1],
+                         "https://files.pythonhosted.org/packages/e6/99/"
+                         "fdf65cc539e266ab93546c261bdf98411fe165c6e4e13f9dbf597097192b/"
+                         "pillow-13.0.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl")
+        self.assertEqual(payload.PILLOW["linux-x86_64"][2],
+                         "42d63be3af4f9b951b199b0a9d23365d37ab14687e6d77b74940432c8515c4ca")
+        self.assertEqual(payload.UPSCALER["linux-x86_64"][1],
+                         "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/"
+                         "realesrgan-ncnn-vulkan-20220424-ubuntu.zip")
+        self.assertEqual(payload.UPSCALER["linux-x86_64"][2],
+                         "e5aa6eb131234b87c0c51f82b89390f5e3e642b7b70f2b9bbe95b6a285a40c96")
+
+    def test_linux_arm64_fetches_the_aarch64_pillow_wheel_at_its_checked_pin(self):
+        # The URL and SHA-256 are PyPI's metadata for Pillow 13.0.0; the wheel itself was not downloaded.
+        self.assertEqual(payload.PYPI + payload.PILLOW["linux-arm64"][1],
+                         "https://files.pythonhosted.org/packages/3b/bb/"
+                         "9e30e8ed18c20800ee327a12107d5249ad8dc444867b3adfcc21654e3c71/"
+                         "pillow-13.0.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl")
+        self.assertEqual(payload.PILLOW["linux-arm64"][2],
+                         "8bf295fe459343bc6093c8e5e0df60bfa189e0fcb775a22e2c2488fdeccc6c0d")
+        self.assertEqual(payload.PILLOW["linux-arm64"][0], payload.PILLOW["linux-x86_64"][0])
 
 
 class FetchTests(unittest.TestCase):
@@ -346,6 +409,196 @@ class UpscalerLicenseTests(unittest.TestCase):
     def test_every_license_file_is_shipped(self):
         folder = Path(payload.__file__).resolve().parent / "upscaler-licenses"
         self.assertEqual(sorted(payload.UPSCALER_LICENSES), sorted(p.name for p in folder.iterdir()))
+
+class HdArtTests(unittest.TestCase):
+    """add_hd_art on stand-ins: a zip for the upscaler, a wheel for Pillow, and a checkout whose
+    models carry stand-in pins. The downloads are recorded, never fetched."""
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.tools = self.root / "out" / "tools"
+        self.licenses = self.root / "out" / "licenses"
+        model = self.repo / "tools" / "upscaler" / "models" / "realesrgan-x4plus.bin"
+        model.parent.mkdir(parents=True)
+        model.write_bytes(b"model")
+        patch = mock.patch.object(payload, "UPSCALER_MODELS",
+                                  {"models/realesrgan-x4plus.bin": hashlib.sha256(b"model").hexdigest()})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.upscaler_zip = self.root / "upscaler.zip"
+        with zipfile.ZipFile(self.upscaler_zip, "w") as zipped:
+            zipped.writestr("realesrgan-ncnn-vulkan", b"binary")
+            zipped.writestr("vcomp140.dll", b"runtime")
+        self.wheel = self.root / "pillow.whl"
+        with zipfile.ZipFile(self.wheel, "w") as zipped:
+            zipped.writestr("PIL/__init__.py", b"")
+            zipped.writestr("pillow.libs/libjpeg-stand-in.so", b"library")
+            zipped.writestr("pillow-13.0.0.dist-info/METADATA", b"Metadata-Version: 2.1\n")
+            zipped.writestr("pillow-13.0.0.dist-info/licenses/LICENSE", b"Pillow license")
+        self.requests = []
+
+    def download(self, url, sha256):
+        """Stands in for payload.fetch: returns the stand-in for the URL and records the request."""
+        self.requests.append((url, sha256))
+        return self.upscaler_zip if url.endswith(".zip") else self.wheel
+
+    def test_site_packages_is_where_each_python_keeps_its_packages(self):
+        tools = Path("out") / "tools"
+        self.assertEqual(payload.site_packages("windows-x86_64", tools), tools / "python" / "Lib" / "site-packages")
+        self.assertEqual(payload.site_packages("linux-x86_64", tools),
+                         tools / "python" / "lib" / "python3.12" / "site-packages")
+
+    def test_linux_x86_64_gets_the_pinned_binary_the_checkouts_models_and_pillow(self):
+        version = payload.add_hd_art("linux-x86_64", self.repo, self.tools, self.licenses, self.download)
+        self.assertEqual(version, "0.2.5.0")
+        self.assertEqual(self.requests, [
+            (payload.UPSCALER["linux-x86_64"][1], payload.UPSCALER["linux-x86_64"][2]),
+            (payload.PYPI + payload.PILLOW["linux-x86_64"][1], payload.PILLOW["linux-x86_64"][2]),
+        ])
+        upscaler = self.tools / "upscaler"
+        self.assertEqual((upscaler / "realesrgan-ncnn-vulkan").read_bytes(), b"binary")
+        self.assertEqual((upscaler / "models" / "realesrgan-x4plus.bin").read_bytes(), b"model")
+        self.assertFalse((upscaler / "vcomp140.dll").exists())
+        site = payload.site_packages("linux-x86_64", self.tools)
+        self.assertTrue((site / "PIL" / "__init__.py").is_file())
+        self.assertTrue((site / "pillow.libs" / "libjpeg-stand-in.so").is_file())
+        self.assertTrue((self.licenses / "Pillow" / "LICENSE").is_file())
+        self.assertTrue((self.licenses / "Real-ESRGAN" / "ncnn-LICENSE.txt").is_file())
+
+    def test_the_linux_binary_gets_mode_755(self):
+        with mock.patch.object(payload.os, "chmod", wraps=os.chmod) as chmod:
+            payload.add_hd_art("linux-x86_64", self.repo, self.tools, self.licenses, self.download)
+        chmod.assert_any_call(self.tools / "upscaler" / "realesrgan-ncnn-vulkan", 0o755)
+
+    @unittest.skipUnless(os.name == "posix", "Windows keeps no Unix mode on disk")
+    def test_the_linux_binary_is_executable_on_disk(self):
+        payload.add_hd_art("linux-x86_64", self.repo, self.tools, self.licenses, self.download)
+        mode = stat.S_IMODE((self.tools / "upscaler" / "realesrgan-ncnn-vulkan").stat().st_mode)
+        self.assertEqual(mode, 0o755)
+
+    def test_windows_keeps_pillow_in_lib_site_packages_and_takes_its_runtime_from_the_release(self):
+        with mock.patch.object(payload, "UPSCALER_FILES", {}), \
+                mock.patch.object(payload, "UPSCALER_RUNTIME", ("vcomp140.dll",)):
+            version = payload.add_hd_art("windows-x86_64", self.repo, self.tools, self.licenses, self.download)
+        self.assertEqual(version, "0.2.5.0")
+        self.assertTrue((self.tools / "python" / "Lib" / "site-packages" / "PIL" / "__init__.py").is_file())
+        self.assertEqual((self.tools / "upscaler" / "vcomp140.dll").read_bytes(), b"runtime")
+        self.assertEqual([url for url, _ in self.requests],
+                         [payload.UPSCALER["windows-x86_64"][1], payload.PYPI + payload.PILLOW["windows-x86_64"][1]])
+
+    def test_upscaler_dir_replaces_the_pinned_binary_and_keeps_the_checkouts_models(self):
+        built = self.root / "built"
+        built.mkdir()
+        (built / "realesrgan-ncnn-vulkan").write_bytes(b"built here")
+        with mock.patch.object(payload.os, "chmod", wraps=os.chmod) as chmod:
+            version = payload.add_hd_art("linux-x86_64", self.repo, self.tools, self.licenses, self.download, built)
+        self.assertEqual(version, "built from source")
+        binary = self.tools / "upscaler" / "realesrgan-ncnn-vulkan"
+        self.assertEqual(binary.read_bytes(), b"built here")
+        chmod.assert_any_call(binary, 0o755)
+        self.assertTrue((self.tools / "upscaler" / "models" / "realesrgan-x4plus.bin").is_file())
+        self.assertEqual([url for url, _ in self.requests], [payload.PYPI + payload.PILLOW["linux-x86_64"][1]])
+
+    def test_upscaler_dir_without_the_binary_stops_before_any_download(self):
+        with self.assertRaises(SystemExit):
+            payload.add_hd_art("linux-x86_64", self.repo, self.tools, self.licenses, self.download,
+                               self.root / "empty")
+        self.assertEqual(self.requests, [])
+
+    def test_upscaler_dir_is_for_linux_only(self):
+        for target in ("windows-x86_64", "macos-arm64"):
+            with self.subTest(target=target), self.assertRaises(SystemExit):
+                payload.add_hd_art(target, self.repo, self.tools, self.licenses, self.download, self.root)
+        self.assertEqual(self.requests, [])
+
+    def test_a_built_upscaler_needs_a_pillow_pinned_for_its_platform(self):
+        built = self.root / "built"
+        built.mkdir()
+        (built / "realesrgan-ncnn-vulkan").write_bytes(b"built here")
+        with mock.patch.dict(payload.PILLOW):
+            del payload.PILLOW["linux-arm64"]
+            with self.assertRaisesRegex(SystemExit, "Pillow pinned for linux-arm64"):
+                payload.add_hd_art("linux-arm64", self.repo, self.tools, self.licenses, self.download, built)
+        self.assertEqual(self.requests, [])
+        self.assertFalse((self.tools / "upscaler").exists())
+
+    def test_linux_arm64_with_a_built_upscaler_gets_its_binary_the_checkouts_models_and_pillow(self):
+        built = self.root / "built"
+        built.mkdir()
+        (built / "realesrgan-ncnn-vulkan").write_bytes(b"built here")
+        with mock.patch.object(payload.os, "chmod", wraps=os.chmod) as chmod:
+            version = payload.add_hd_art("linux-arm64", self.repo, self.tools, self.licenses, self.download, built)
+        self.assertEqual(version, "built from source")
+        self.assertEqual([url for url, _ in self.requests], [payload.PYPI + payload.PILLOW["linux-arm64"][1]])
+        binary = self.tools / "upscaler" / "realesrgan-ncnn-vulkan"
+        self.assertEqual(binary.read_bytes(), b"built here")
+        chmod.assert_any_call(binary, 0o755)
+        self.assertTrue((self.tools / "upscaler" / "models" / "realesrgan-x4plus.bin").is_file())
+        site = payload.site_packages("linux-arm64", self.tools)
+        self.assertTrue((site / "PIL" / "__init__.py").is_file())
+        self.assertTrue((self.licenses / "Pillow" / "LICENSE").is_file())
+
+    def test_a_platform_without_a_pinned_upscaler_gets_no_hd_art(self):
+        for target in ("linux-arm64", "macos-arm64"):
+            with self.subTest(target=target):
+                self.assertIsNone(payload.add_hd_art(target, self.repo, self.tools, self.licenses, self.download))
+        self.assertEqual(self.requests, [])
+        self.assertFalse((self.tools / "upscaler").exists())
+        self.assertFalse((self.licenses / "Pillow").exists())
+
+    def test_a_checkout_without_its_models_stops_before_any_download(self):
+        (self.repo / "tools" / "upscaler" / "models" / "realesrgan-x4plus.bin").unlink()
+        with self.assertRaises(SystemExit):
+            payload.add_hd_art("linux-x86_64", self.repo, self.tools, self.licenses, self.download)
+        self.assertEqual(self.requests, [])
+
+    def test_the_import_check_names_pillow_only_where_the_payload_has_the_hd_art(self):
+        self.assertIn("PIL.Image", payload.import_check_modules(True))
+        self.assertNotIn("PIL", payload.import_check_modules(False))
+        self.assertIn("threading", payload.import_check_modules(False))
+
+
+class ManifestTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.out = Path(self.temp.name) / "payload"
+        tools = self.out / "tools"
+        self.tools = {"python": tools / "python" / "bin" / "python3", "cmake_bin": tools / "cmake" / "bin",
+                      "ninja_bin": tools / "ninja" / "bin", "pkgconf": tools / "pkgconf" / "bin" / "pkgconf"}
+        self.recompiler = tools / "ps2recomp" / "ps2_recomp"
+
+    def test_a_payload_without_hd_art_names_no_upscaler_and_no_pillow(self):
+        manifest = payload.payload_manifest("v1", "linux-arm64", self.out, self.tools, self.recompiler,
+                                            ["glslang-src"], None)
+        self.assertNotIn("upscaler", manifest["paths"])
+        self.assertNotIn("Pillow", manifest["versions"])
+        self.assertNotIn("Real-ESRGAN-ncnn-vulkan", manifest["versions"])
+        self.assertEqual(manifest["versions"]["FFmpeg"], payload.FFMPEG[0])
+        self.assertEqual(manifest["fetched"], ["glslang-src"])
+
+    def test_a_payload_with_hd_art_names_the_upscaler_and_pillow(self):
+        manifest = payload.payload_manifest("v1", "linux-x86_64", self.out, self.tools, self.recompiler, [],
+                                            "0.2.5.0")
+        self.assertEqual(manifest["paths"]["upscaler"], "tools/upscaler/realesrgan-ncnn-vulkan")
+        self.assertEqual(manifest["versions"]["Pillow"], payload.PILLOW["linux-x86_64"][0])
+        self.assertEqual(manifest["versions"]["Real-ESRGAN-ncnn-vulkan"], "0.2.5.0")
+
+    def test_a_built_linux_arm64_upscaler_is_named_with_its_pillow(self):
+        manifest = payload.payload_manifest("v1", "linux-arm64", self.out, self.tools, self.recompiler, [],
+                                            "built from source")
+        self.assertEqual(manifest["paths"]["upscaler"], "tools/upscaler/realesrgan-ncnn-vulkan")
+        self.assertEqual(manifest["versions"]["Pillow"], payload.PILLOW["linux-arm64"][0])
+        self.assertEqual(manifest["versions"]["Real-ESRGAN-ncnn-vulkan"], "built from source")
+
+    def test_windows_names_its_upscaler_exe_and_no_ffmpeg(self):
+        manifest = payload.payload_manifest("v1", "windows-x86_64", self.out, self.tools,
+                                            self.recompiler.with_suffix(".exe"), [], "0.2.5.0")
+        self.assertEqual(manifest["paths"]["upscaler"], "tools/upscaler/realesrgan-ncnn-vulkan.exe")
+        self.assertNotIn("FFmpeg", manifest["versions"])
+
 
 if __name__ == "__main__":
     unittest.main()

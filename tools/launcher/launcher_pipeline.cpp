@@ -26,7 +26,7 @@ constexpr size_t kTranslatedPathLength = 107u;
 constexpr const char *kFixSourceFolder =
     "Move the DQ8Recomp source folder to a shorter path, such as C:\\DQ8Recomp, then build again.";
 constexpr const char *kFixGameFiles =
-    "Choose a shorter folder for the game files in Options, such as C:\\DQ8Recomp, then build again.";
+    "Choose a shorter folder for the game files on the Game folder page, such as C:\\DQ8Recomp, then build again.";
 // ninja's separator between outputs and inputs, once its escapes are undone. No path holds it.
 const std::string kNinjaColon(1, '\x01');
 
@@ -1053,13 +1053,17 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
                 skip(Stage::UnpackSource, "Using this checkout");
                 return settleTimes();
             }
-            switch (unpackPayload(*payload, repo,
+            std::string hdArtProblem;
+            const Unpacked unpacked = unpackPayload(*payload, repo,
                                   [&](uint64_t done, uint64_t total) {
                                       set(Stage::UnpackSource, total ? double(done) / double(total) : 0.0,
                                           gigabytes(done) + " of " + gigabytes(total));
                                       return !m_cancel.load();
                                   },
-                                  error)) {
+                                  error, &hdArtProblem);
+            if (!hdArtProblem.empty())
+                line("The HD art tools were not copied; the game builds without them: " + hdArtProblem);
+            switch (unpacked) {
             case Unpacked::AlreadyThere: skip(Stage::UnpackSource, "Unpacked before"); return settleTimes();
             case Unpacked::Copied:
                 set(Stage::UnpackSource, 1.0, "Version " + payload->version);
@@ -1193,6 +1197,14 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
             markBuilt(repo, {options.workspace, payload ? payload->version : std::string(), options.disc});
             return true;
         });
+    if (ok && !options.hdArtSettings.empty()) {
+        // The locator names what the build left: an AppImage's copies, made by the unpack. Without a locator the
+        // HD art is unavailable; the build itself has succeeded.
+        std::string hdError;
+        if (writeHdArtTools(options.hdArtSettings, payload ? &*payload : nullptr, repo, hdError, repo) ==
+            HdArtTools::Failed)
+            line("HD art locator: " + hdError);
+    }
     m_succeeded = ok;
     m_running = false;
 }

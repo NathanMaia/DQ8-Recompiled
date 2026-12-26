@@ -36,8 +36,41 @@ if(NOT TARGET ps2_runtime)
         "${DQ8_GFX_PS2X_RUNTIME}/src/lib/gs/ps2_gs_memory.cpp")
 endif()
 
+# Linux has no %SystemRoot%\Fonts, so the HD text and HUD fall back to two
+# Liberation fonts (SIL OFL 1.1, see thirdparty/liberation-fonts), compiled in
+# here. DQ8_HD_EMBEDDED_FONTS switches that fallback on in gs_hd_font.cpp.
+set(DQ8_GFX_GS_BUNDLED_FONTS OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(DQ8_GFX_FONT_DIR "${DQ8_GFX_ROOT}/thirdparty/liberation-fonts")
+    set(DQ8_GFX_FONT_SERIF_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/generated/hd_font_serif_bold.cpp")
+    set(DQ8_GFX_FONT_SANS_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/generated/hd_font_sans_bold.cpp")
+    add_custom_command(
+        OUTPUT "${DQ8_GFX_FONT_SERIF_SOURCE}"
+        COMMAND "${CMAKE_COMMAND}" "-DINPUT=${DQ8_GFX_FONT_DIR}/LiberationSerif-Bold.ttf"
+                "-DOUTPUT=${DQ8_GFX_FONT_SERIF_SOURCE}" -DSYMBOL=kHdFontSerifBoldData
+                -P "${DQ8_GFX_ROOT}/cmake/Dq8EmbedBinary.cmake"
+        DEPENDS "${DQ8_GFX_FONT_DIR}/LiberationSerif-Bold.ttf"
+                "${DQ8_GFX_ROOT}/cmake/Dq8EmbedBinary.cmake"
+        COMMENT "Embedding Liberation Serif Bold"
+        VERBATIM)
+    add_custom_command(
+        OUTPUT "${DQ8_GFX_FONT_SANS_SOURCE}"
+        COMMAND "${CMAKE_COMMAND}" "-DINPUT=${DQ8_GFX_FONT_DIR}/LiberationSans-Bold.ttf"
+                "-DOUTPUT=${DQ8_GFX_FONT_SANS_SOURCE}" -DSYMBOL=kHdFontSansBoldData
+                -P "${DQ8_GFX_ROOT}/cmake/Dq8EmbedBinary.cmake"
+        DEPENDS "${DQ8_GFX_FONT_DIR}/LiberationSans-Bold.ttf"
+                "${DQ8_GFX_ROOT}/cmake/Dq8EmbedBinary.cmake"
+        COMMENT "Embedding Liberation Sans Bold"
+        VERBATIM)
+    list(APPEND DQ8_GFX_GS_SOURCES "${DQ8_GFX_FONT_SERIF_SOURCE}" "${DQ8_GFX_FONT_SANS_SOURCE}")
+    set(DQ8_GFX_GS_BUNDLED_FONTS ON)
+endif()
+
 add_library(dq8_gfx_gs STATIC ${DQ8_GFX_GS_SOURCES})
 target_link_libraries(dq8_gfx_gs PUBLIC dq8_host_simd)
+if(DQ8_GFX_GS_BUNDLED_FONTS)
+    target_compile_definitions(dq8_gfx_gs PRIVATE DQ8_HD_EMBEDDED_FONTS=1)
+endif()
 if(MSVC AND DQ8_HOST_OPTIMIZATIONS)
     target_compile_options(dq8_gfx_gs PRIVATE
         $<$<CONFIG:Release>:/Oi /Gy /Gw /GF /Zc:inline /fp:fast /arch:AVX2 /GS- /Qspectre->)

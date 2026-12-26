@@ -7,6 +7,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -28,6 +29,21 @@ bool pick(const std::string &name, const char *const (&names)[N], const T (&valu
             out = values[index];
             return true;
         }
+    return false;
+}
+
+// A page as a script names it: its menu name in lower case without spaces, so "HD art" is "hdart".
+bool settingsPageNamed(const std::string &name, SettingsPage &page) {
+    for (size_t index = 0; index < static_cast<size_t>(SettingsPage::Count); ++index) {
+        std::string written;
+        for (const char *letter = kSettingsPageNames[index]; *letter; ++letter)
+            if (*letter != ' ')
+                written += static_cast<char>(std::tolower(static_cast<unsigned char>(*letter)));
+        if (name == written) {
+            page = static_cast<SettingsPage>(index);
+            return true;
+        }
+    }
     return false;
 }
 } // namespace
@@ -83,9 +99,6 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
     const bool on = first != "off";
     std::fprintf(stderr, "[ui] script frame %llu, %.1f s: %s %s\n", static_cast<unsigned long long>(frame),
                  now() - m_scriptStart, command.c_str(), joined(step.arguments).c_str());
-    static constexpr const char *kPages[] = {"display", "sound", "controls", "interface"};
-    static constexpr SettingsPage kPageValues[] = {SettingsPage::Display, SettingsPage::Sound, SettingsPage::Controls,
-                                                   SettingsPage::Interface};
     static constexpr const char *kAspects[] = {"auto", "4:3", "16:9", "native", "stretch"};
     static constexpr gfx::SdlGpuAspect kAspectValues[] = {gfx::SdlGpuAspect::Auto, gfx::SdlGpuAspect::Standard,
                                                           gfx::SdlGpuAspect::Wide, gfx::SdlGpuAspect::Native,
@@ -107,7 +120,7 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
         markDirty();
     if (command == "menu") {
         setMenuOpen(on);
-    } else if (command == "settings" && pick(first, kPages, kPageValues, page)) {
+    } else if (command == "settings" && settingsPageNamed(first, page)) {
         openSettings(page);
     } else if (command == "bindings") {
         showBindings(first == "keyboard");

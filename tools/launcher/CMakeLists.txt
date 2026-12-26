@@ -68,6 +68,7 @@ add_library(dq8_launcher_core STATIC
     launcher_cli.cpp
     launcher_iso.cpp
     launcher_json.cpp
+    launcher_pack.cpp
     launcher_payload.cpp
     launcher_pipeline.cpp
     launcher_process.cpp
@@ -97,7 +98,7 @@ endif()
 dq8_add_icon(dq8-launcher)
 
 enable_testing()
-add_executable(dq8-launcher-tests launcher_tests.cpp)
+add_executable(dq8-launcher-tests launcher_tests.cpp launcher_app.cpp)
 target_link_libraries(dq8-launcher-tests PRIVATE dq8_launcher_core dq8_launcher_ui)
 dq8_use_utf8_code_page(dq8-launcher-tests)
 add_test(NAME launcher COMMAND dq8-launcher-tests "${DQ8_ROOT}" "$<TARGET_FILE:dq8-launcher>")

@@ -29,6 +29,17 @@
 #include <windows.h>
 #endif
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/types.h>
+#include <unistd.h>
+#include <cerrno>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#endif
+
 using namespace dq8;
 
 namespace {
@@ -759,10 +770,11 @@ void hdartHeartbeat() {
 }
 
 void hdartLocate() {
-#if defined(_WIN32)
-    constexpr bool windows = true;
+    // Windows and Linux run the generator; the other systems say so in toolsProblem.
+#if defined(_WIN32) || defined(__linux__)
+    constexpr bool runsHere = true;
 #else
-    constexpr bool windows = false;
+    constexpr bool runsHere = false;
 #endif
     const auto root = std::filesystem::temp_directory_path() / "dq8-hdart-tests";
     std::error_code error;
@@ -782,8 +794,8 @@ void hdartLocate() {
                 found.upscaler == hdart::pathToUtf8(game / "upscaler.exe") &&
                 found.models == hdart::pathToUtf8(game / "modelos") && found.version == "1.0",
             "relative paths are taken from the folder of hdart-tools.txt");
-    require(hdart::toolsProblem(found).empty() == windows,
-            "complete tools can run the generator on Windows only");
+    require(hdart::toolsProblem(found).empty() == runsHere,
+            "complete tools can run the generator on Windows and Linux only");
 
     // A part that is missing makes the tools unusable.
     std::filesystem::remove(game / "upscaler.exe", error);
@@ -829,6 +841,30 @@ void hdartAccentedPaths() {
     require(command.find("--dados \"" + dataDir + "\"") != std::string::npos,
             "a data folder with a space is quoted");
 
+    std::filesystem::remove_all(root, error);
+}
+
+// A pack's images are the <group>/<16 hex digits>.png files of its groups; work folders, other names and deeper
+// files are not counted, and a missing folder counts nothing.
+void hdartCountPackImages() {
+    const std::string name = std::string("dq8-contagem-a\xC3\xA7\xC3\xA3") + "o";
+    const auto root = std::filesystem::temp_directory_path() / hdart::pathFromUtf8(name);
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    std::filesystem::create_directories(root / "icones");
+    writeText(root / "icones" / "0123456789abcdef.png", "png");
+    // Not counted: a work folder, an upper-case name, a picture at the root, and a picture one folder further down.
+    std::filesystem::create_directories(root / "_trabalho" / "icones");
+    writeText(root / "_trabalho" / "icones" / "fedcba9876543210.png", "png");
+    writeText(root / "icones" / "0123456789ABCDEF.png", "png");
+    writeText(root / "0123456789abcdef.png", "png");
+    std::filesystem::create_directories(root / "icones" / "sub");
+    writeText(root / "icones" / "sub" / "fedcba9876543210.png", "png");
+
+    require(hdart::countPackImages(hdart::pathToUtf8(root)) == 1,
+            "only the group's image is counted, not the work folder, upper case, root or deeper files");
+    require(hdart::countPackImages(hdart::pathToUtf8(root / "nao-existe")) == 0,
+            "a missing folder counts nothing");
     std::filesystem::remove_all(root, error);
 }
 
@@ -895,7 +931,7 @@ void hdartExecutableProblem() {
     std::filesystem::remove_all(root, error);
 }
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
 // The live tests run the real client against hdart_fake_generator, whose path main() takes as its
 // argument. Each case has a folder of its own: a game data folder with mode.txt and a tools file that
 // names the stand-in, and a package folder. Its files are not removed, so a failed case can be read.
@@ -910,6 +946,64 @@ void writeQuietly(const std::filesystem::path &path, const std::string &text) {
     std::ofstream file(path, std::ios::binary | std::ios::trunc);
     file << text;
 }
+
+// This test process's id, as a status names a generator's process.
+uint64_t ownProcessId() {
+#if defined(_WIN32)
+    return GetCurrentProcessId();
+#else
+    return static_cast<uint64_t>(getpid());
+#endif
+}
+
+// The work folder's lock file, held by the test the way a generator holds it: byte 0 of trava.lock on
+// Windows, flock on Linux. lock() is false while another holder has it. Closing the object releases it.
+class LockFile {
+public:
+    explicit LockFile(const std::filesystem::path &file) {
+#if defined(_WIN32)
+        handle_ = CreateFileW(file.c_str(), GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+        require(handle_ != INVALID_HANDLE_VALUE, "the test can open the lock file");
+#else
+        fd_ = open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        require(fd_ >= 0, "the test can open the lock file");
+#endif
+    }
+    ~LockFile() {
+#if defined(_WIN32)
+        CloseHandle(handle_);
+#else
+        close(fd_);
+#endif
+    }
+    LockFile(const LockFile &) = delete;
+    LockFile &operator=(const LockFile &) = delete;
+
+    bool lock() {
+#if defined(_WIN32)
+        return LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped_) != FALSE;
+#else
+        return flock(fd_, LOCK_EX | LOCK_NB) == 0;
+#endif
+    }
+    void unlock() {
+#if defined(_WIN32)
+        UnlockFileEx(handle_, 0, 1, 0, &overlapped_);
+#else
+        flock(fd_, LOCK_UN);
+#endif
+    }
+
+private:
+#if defined(_WIN32)
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+    OVERLAPPED overlapped_{};
+#else
+    int fd_ = -1;
+#endif
+};
 
 struct LiveCase {
     std::filesystem::path root;
@@ -1063,22 +1157,31 @@ void liveAttachKeepsStatus() {
             "the attached client sees the job's own done status");
 }
 
+// Another holder of the log stands for a generator that started a moment ago: a write handle that does not share
+// writing on Windows, flock on Linux.
 void liveBusyLogAttaches() {
     LiveCase live("log-ocupado", "units=1\n");
     std::filesystem::create_directories(live.work());
     const std::filesystem::path logPath = live.work() / "gerador.log";
-    // Another run holds the log for writing: a generator starting a moment ago does that.
+    writeText(logPath, "guardado");
+#if defined(_WIN32)
     HANDLE hold = CreateFileW(logPath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                              nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     require(hold != INVALID_HANDLE_VALUE, "the test can hold the log");
-    DWORD written = 0;
-    WriteFile(hold, "guardado", 8, &written, nullptr);
+#else
+    LockFile hold(logPath);
+    require(hold.lock(), "the test can hold the log");
+#endif
 
     hdart::HdArtJob job(live.settings);
     std::string error;
     require(startCase(job, live, error), "a busy log attaches instead of failing: " + error);
     require(job.snapshot().state == hdart::State::Starting, "the attached job shows Starting");
+#if defined(_WIN32)
     CloseHandle(hold);
+#else
+    hold.unlock();
+#endif
     require(readText(logPath) == "guardado", "the busy log is not truncated");
     require(!std::filesystem::exists(live.work() / "status.txt"), "no status is written by an attach");
 }
@@ -1253,8 +1356,9 @@ void liveCancelDiesWithTheJob() {
             "the new job finishes once its images are released");
 }
 
-// A python that is not a Windows program is refused before it is launched: the error is the check's own, and
-// no generator status is written. The stand-in itself passes the check.
+// A python that cannot run is refused before it is launched: on Windows it is not a Windows program, and on Linux
+// it has no execute permission, which the file written here does not have. The error is the check's own, and no
+// generator status is written. The stand-in itself passes the check.
 void liveBrokenPythonRefused() {
     LiveCase live("python-invalido", "units=1\n");
     writeText(live.data / "python-danificado.exe", sixteenBitProgram());
@@ -1262,12 +1366,16 @@ void liveBrokenPythonRefused() {
                                               "upscaler=upscaler.exe\nmodels=modelos\n");
     hdart::HdArtJob job(live.settings);
     std::string error;
-    require(!startCase(job, live, error), "a python that is not a Windows program does not start");
+    require(!startCase(job, live, error), "a python that cannot run does not start");
     require(error.find("The generator's python is ") == 0, "the error is the check's own: " + error);
+#if defined(__linux__)
+    require(error.find("not executable") != std::string::npos,
+            "on Linux the refusal is the execute permission: " + error);
+#endif
     require(error.find("Could not start") == std::string::npos, "the launch is not attempted");
     require(!std::filesystem::exists(live.work() / "status.txt"), "no status is written by a refused start");
     require(hdart::executableProblem(hdart::pathToUtf8(g_fakeGenerator)).empty(),
-            "the stand-in is a Windows program and passes the check");
+            "the stand-in is a program this system runs and passes the check");
 }
 
 // Force stop ends a hung generator: the images made stay, the job is interrupted and not an error, and Continue
@@ -1280,7 +1388,7 @@ void liveForceStopHung() {
     require(waitUntil(job, [](const hdart::Snapshot &s) { return s.interrupted && s.alive; }, 40),
             "the generator is hung while its lock is held");
     const hdart::Status status = hdart::parseStatus(readText(live.work() / "status.txt"));
-    require(status.pid != 0 && status.pid != GetCurrentProcessId(), "the status names the generator's own process");
+    require(status.pid != 0 && status.pid != ownProcessId(), "the status names the generator's own process");
 
     require(job.cancel(), "a cancel is sent to the hung job");
     require(job.forceStop(error), "Force stop ends the hung generator: " + error);
@@ -1301,13 +1409,8 @@ void liveForceStopRefusesStranger() {
     LiveCase live("parar-estranho", "units=1\n");
     const std::filesystem::path work = live.work();
     std::filesystem::create_directories(work);
-    HANDLE lock = CreateFileW((work / "trava.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    require(lock != INVALID_HANDLE_VALUE, "the test can open the lock file");
-    OVERLAPPED overlapped{};
-    require(LockFileEx(lock, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped),
-            "the test holds the lock, as a generator would");
+    LockFile lock(work / "trava.lock");
+    require(lock.lock(), "the test holds the lock, as a generator would");
 
     writeText(work / "status.txt", "version=1\nid=9\nstate=running\nbeat=1\n");
     hdart::HdArtJob job(live.settings);
@@ -1318,15 +1421,18 @@ void liveForceStopRefusesStranger() {
     require(!job.forceStop(error) && error.find("does not say which process") != std::string::npos,
             "a status with no process id stops nothing: " + error);
 
-    writeText(work / "status.txt", "version=1\nid=9\nstate=running\nbeat=1\npid=" +
-                                       std::to_string(GetCurrentProcessId()) + "\n");
+    // The test's own process is named: it is not a python running this job's script, so it is left running.
+    writeText(work / "status.txt", "version=1\nid=9\nstate=running\nbeat=1\npid=" + std::to_string(ownProcessId()) +
+                                       "\n");
     std::this_thread::sleep_for(std::chrono::milliseconds(1500)); // the client reads the status once a second
     require(!job.forceStop(error) && error.find("is not the generator's python") != std::string::npos,
             "a process that is not a python is left running: " + error);
     require(job.snapshot().interrupted && job.snapshot().alive, "the job is still hung, and nothing was ended");
-    UnlockFileEx(lock, 0, 1, 0, &overlapped);
-    CloseHandle(lock);
+    lock.unlock();
 }
+
+#if defined(_WIN32)
+// Windows only for now: these start a second process with CreateProcessW and end it with TerminateProcess.
 // A stand-in named python.exe that only waits: the process that took the id a generator once had. Started by the
 // test as its own child, and ended by it.
 struct StrangerPython {
@@ -1418,10 +1524,114 @@ void liveForceStopRefusals() {
     UnlockFileEx(lock, 0, 1, 0, &overlapped);
     CloseHandle(lock);
 }
+#endif
+
+#if defined(__linux__)
+// A process of this test that only waits, started with the script and the id given. It is this test's own child:
+// the destructor ends and reaps it, and it dies with the test if the test is killed.
+class LinuxStranger {
+public:
+    LinuxStranger(const LiveCase &live, const std::string &script, uint64_t id) {
+        std::vector<std::string> args = {g_fakeGenerator.string(), script, "--dados", live.data.string(), "--saida",
+                                         (live.root / "outro").string(), "--id", std::to_string(id)};
+        std::vector<char *> argv;
+        for (std::string &arg : args)
+            argv.push_back(arg.data());
+        argv.push_back(nullptr);
+        const pid_t parent = getpid();
+        child_ = fork();
+        require(child_ >= 0, "the test can start a process");
+        if (child_ == 0) {
+            // Only system calls until exec: the test process has other threads.
+            prctl(PR_SET_PDEATHSIG, static_cast<unsigned long>(SIGKILL));
+            if (getppid() == parent)
+                execv(argv[0], argv.data());
+            _exit(127);
+        }
+        pid_ = child_;
+    }
+    ~LinuxStranger() {
+        if (child_ > 0) { // not yet reaped, so the pid is still this child's
+            kill(child_, SIGKILL);
+            while (waitpid(child_, nullptr, 0) < 0 && errno == EINTR) {
+            }
+        }
+    }
+    LinuxStranger(const LinuxStranger &) = delete;
+    LinuxStranger &operator=(const LinuxStranger &) = delete;
+
+    pid_t pid() const { return pid_; }
+    // True once it has ended, waiting up to ms. It is reaped here.
+    bool endsWithin(int ms) {
+        for (int waited = 0; child_ > 0; waited += 10) {
+            const pid_t done = waitpid(child_, nullptr, WNOHANG);
+            if (done == child_ || (done < 0 && errno != EINTR)) {
+                child_ = -1;
+                break;
+            }
+            if (waited >= ms)
+                return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return true;
+    }
+
+private:
+    pid_t child_ = -1;
+    pid_t pid_ = -1;
+};
+
+// True once nothing holds the file's lock, waiting up to the seconds given.
+bool lockFreedWithin(const std::filesystem::path &file, int seconds) {
+    LockFile probe(file);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    while (!probe.lock()) {
+        if (std::chrono::steady_clock::now() >= until)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return true;
+}
+
+// A process that runs the job's script under another id is left running. The same kind of process with the job's
+// id is ended, so the id alone made the difference.
+void liveForceStopRefusesOtherId() {
+    LiveCase live("parar-outro-id", "mute\n");
+    const std::filesystem::path work = live.work();
+    std::filesystem::create_directories(work);
+    LockFile lock(work / "trava.lock");
+    require(lock.lock(), "the test holds the lock, as a generator would");
+    hdart::HdArtJob job(live.settings);
+    const std::string script = job.tools().script;
+    LinuxStranger other(live, script, 8);
+    LinuxStranger same(live, script, 9);
+    const auto statusText = [](pid_t pid) {
+        return "version=1\nid=9\nstate=running\nbeat=1\npid=" + std::to_string(pid) + "\n";
+    };
+    writeText(work / "status.txt", statusText(other.pid()));
+    job.watchPackage(hdart::pathToUtf8(live.package));
+    require(waitUntil(job, [](const hdart::Snapshot &s) { return s.interrupted && s.alive; }, 25),
+            "a stalled status with the lock held is hung");
+    require(!other.endsWithin(0) && !same.endsWithin(0), "both processes wait");
+
+    std::string error;
+    require(!job.forceStop(error) && error.find("is not the generator's python") != std::string::npos,
+            "the script under another id is left running: " + error);
+    require(!other.endsWithin(300), "nothing was ended");
+
+    // Same job and beat, so it is still stalled; only the process named changes.
+    writeText(work / "status.txt", statusText(same.pid()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(2000)); // the client reads the status once a second
+    require(job.forceStop(error), "the script under the job's id is ended: " + error);
+    require(same.endsWithin(3000), "the confirmed process has ended");
+    require(!other.endsWithin(0), "the other id's process still waits");
+    lock.unlock();
+}
+#endif
 
 // A client that only watches ends a hung generator it did not start.
 void liveForceStopByWatcher() {
-    LiveCase live("parar-observador", "hang units=2\n");
+    LiveCase live("parar-observador", "hang child units=2\n");
     hdart::HdArtJob owner(live.settings);
     std::string error;
     require(startCase(owner, live, error), "a job starts: " + error);
@@ -1429,7 +1639,15 @@ void liveForceStopByWatcher() {
     watcher.watchPackage(hdart::pathToUtf8(live.package));
     const auto hung = [](const hdart::Snapshot &s) { return s.interrupted && s.alive; };
     require(waitUntil(watcher, hung, 40), "the watcher sees the generator hung");
+#if defined(__linux__)
+    // The stand-in's child holds filho.lock while it lives.
+    const std::filesystem::path childLock = live.data / "filho.lock";
+    require(!LockFile(childLock).lock(), "the generator's child runs");
+#endif
     require(watcher.forceStop(error), "the watcher's Force stop ends it: " + error);
+#if defined(__linux__)
+    require(lockFreedWithin(childLock, 5), "Force stop ends the generator's child too");
+#endif
     require(waitUntil(watcher, [](const hdart::Snapshot &s) { return s.interrupted && !s.alive; }, 15),
             "once ended it is gone");
 }
@@ -1453,12 +1671,8 @@ void liveCancelBoundToJob() {
     LiveCase live("cancelar-outro", "units=1\n");
     const std::filesystem::path work = live.work();
     std::filesystem::create_directories(work);
-    HANDLE lock = CreateFileW((work / "trava.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    OVERLAPPED overlapped{};
-    require(LockFileEx(lock, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped),
-            "the test holds the lock");
+    LockFile lock(work / "trava.lock");
+    require(lock.lock(), "the test holds the lock");
     writeText(work / "status.txt", "version=1\nid=9\nstate=running\nbeat=1\n");
     hdart::HdArtJob job(live.settings);
     job.watchPackage(hdart::pathToUtf8(live.package));
@@ -1469,14 +1683,70 @@ void liveCancelBoundToJob() {
     std::filesystem::remove(work / "cancelar");
     std::this_thread::sleep_for(std::chrono::milliseconds(2500));
     require(!std::filesystem::exists(work / "cancelar"), "the old cancel is not sent again to the new job");
-    UnlockFileEx(lock, 0, 1, 0, &overlapped);
-    CloseHandle(lock);
+    lock.unlock();
 }
+
+#if defined(__linux__)
+// True when path and target are the same file. Both are followed, so a /proc descriptor link names its file.
+bool sameFile(const std::filesystem::path &path, const std::filesystem::path &target) {
+    std::error_code ec;
+    const bool same = std::filesystem::equivalent(path, target, ec);
+    return !ec && same;
+}
+
+// The paths of the descriptors a process holds, as its /proc/<pid>/fd lists them.
+std::vector<std::filesystem::path> openDescriptors(const std::filesystem::path &fds) {
+    std::vector<std::filesystem::path> paths;
+    std::error_code ec;
+    std::filesystem::directory_iterator end;
+    for (std::filesystem::directory_iterator it(fds, ec); !ec && it != end; it.increment(ec))
+        paths.push_back(it->path());
+    return paths;
+}
+
+// A file this test opens without O_CLOEXEC is not handed to the generator. The launch sets close-on-exec on every
+// descriptor above 2 before exec, so the generator's /proc/<pid>/fd has no link to the marker while it runs.
+void liveMarkerNotInherited() {
+    LiveCase live("marcador", "gate units=1\n");
+    const std::filesystem::path marker = live.root / "marcador.txt";
+    writeText(marker, "marcador");
+    // Without O_CLOEXEC on purpose: a descriptor the launch did not close would reach the generator.
+    const int fd = open(marker.c_str(), O_RDONLY);
+    require(fd >= 0, "the test can open the marker");
+    // Positive control: this process's own descriptor is seen as the marker, so the comparison below can match.
+    require(sameFile("/proc/self/fd/" + std::to_string(fd), marker), "the test's own descriptor is the marker");
+
+    hdart::HdArtJob job(live.settings);
+    std::string error;
+    require(startCase(job, live, error), "a job starts: " + error);
+    // Running, not merely Starting: only then has the generator written the status.txt read below.
+    require(waitUntil(job, [](const hdart::Snapshot &s) { return isState(s, hdart::State::Running); }, 10),
+            "the generator is running");
+    const hdart::Status status = hdart::parseStatus(readText(live.work() / "status.txt"));
+    require(status.pid != 0 && status.pid != ownProcessId(), "the status names the generator's own process");
+
+    const std::filesystem::path fds = "/proc/" + std::to_string(status.pid) + "/fd";
+    bool logSeen = false;
+    bool markerSeen = false;
+    for (const std::filesystem::path &entry : openDescriptors(fds)) {
+        logSeen = logSeen || sameFile(entry, live.work() / "gerador.log");
+        markerSeen = markerSeen || sameFile(entry, marker);
+    }
+    // The generator's log is its standard output, so the listing is the generator's own.
+    require(logSeen, "the generator's log is among its descriptors");
+    require(!markerSeen, "no descriptor of the generator is the marker opened without O_CLOEXEC");
+
+    close(fd);
+    live.release(1);
+    require(waitUntil(job, [](const hdart::Snapshot &s) { return isState(s, hdart::State::Done); }, 30),
+            "the run reaches done");
+}
+#endif
 #endif
 } // namespace
 
 int main(int argc, char **argv) try {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
     // The stand-in generator's path is the one argument the tests take.
     if (argc > 1)
         g_fakeGenerator = argv[1];
@@ -1505,10 +1775,11 @@ int main(int argc, char **argv) try {
     hdartHeartbeat();
     hdartLocate();
     hdartAccentedPaths();
+    hdartCountPackImages();
     hdartCommand();
     hdartJobWithoutTools();
     hdartExecutableProblem();
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
     if (g_fakeGenerator.empty())
         throw std::runtime_error("the HD art live tests need the path of hdart_fake_generator as argument 1");
     liveRunToDone();
@@ -1516,7 +1787,6 @@ int main(int argc, char **argv) try {
     liveRelativePaths();
     liveSecondClientFollows();
     liveAttachKeepsStatus();
-    liveBusyLogAttaches();
     liveRetryAfterCrash();
     liveCancel();
     liveCancelAtStart();
@@ -1527,10 +1797,17 @@ int main(int argc, char **argv) try {
     liveBrokenPythonRefused();
     liveForceStopHung();
     liveForceStopRefusesStranger();
-    liveForceStopRefusals();
     liveForceStopByWatcher();
     liveForceStopMute();
     liveCancelBoundToJob();
+    liveBusyLogAttaches();
+#endif
+#if defined(_WIN32)
+    liveForceStopRefusals();
+#endif
+#if defined(__linux__)
+    liveForceStopRefusesOtherId();
+    liveMarkerNotInherited();
 #endif
     std::puts("PASS: menu settings file, bindings, navigation, picture fit and the HD art client");
     return 0;

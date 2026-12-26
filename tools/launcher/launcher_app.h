@@ -1,7 +1,8 @@
 // The launcher's window: from the player's disc image to a playable game in
-// six pages, drawn in the in-game menu's style.
+// seven pages, drawn in the in-game menu's style.
 #pragma once
 
+#include "launcher_pack.h"
 #include "launcher_pipeline.h"
 #include "launcher_tools.h"
 #include "ui/hdart_job.h"
@@ -19,7 +20,7 @@
 
 namespace dq8::launcher {
 
-enum class Page : uint8_t { Disc, Tools, Options, Build, HdArt, Play, Count };
+enum class Page : uint8_t { Disc, Tools, Setup, Build, Picture, HdArt, Play, Count };
 
 // What the launcher remembers between runs, beside the game's settings.ini.
 struct LauncherConfig {
@@ -42,15 +43,39 @@ std::string defaultGamesFolder();
 // rather than a pointer to the app.
 struct DialogPicks {
     std::mutex mutex;
-    std::optional<std::string> disc, workspace;
+    std::optional<std::string> disc, workspace, pack, packSave;
 };
 
 // Fixed states for the screenshots, drawn with no live work behind them.
 enum class Preview : uint8_t {
-    DiscEmpty, DiscReady, ToolsReady, ToolsMissing, Options, Building, BuildFailed, HdArtIdle, HdArtBuilding,
-    HdArtInterrupted, HdArtNotResponding, HdArtFailed, HdArtReady, HdArtIncomplete, HdArtOutdated, Play, Count
+    DiscEmpty, DiscReady, ToolsReady, ToolsMissing, Setup, Picture, Building, BuildFailed, HdArtIdle, HdArtBuilding,
+    HdArtInterrupted, HdArtNotResponding, HdArtFailed, HdArtReady, HdArtIncomplete, HdArtOutdated, HdArtImport,
+    HdArtImportReplace, HdArtExport, HdArtPublishing, HdArtNoUpscaler, Play, Count
 };
 const char *previewName(Preview preview);
+
+// Where the HD art page's pack import or export stands. Examining reads the pack; Confirming waits for the
+// player to choose how an import treats the images already there.
+enum class PackPhase : uint8_t { Idle, ConfirmingExport, Examining, Confirming, Importing, Exporting };
+
+// What the HD art page's Status line says about the pack folder: the images it holds and the job that made
+// them. A folder copied by hand has images and no job, so it counts as installed, its version unknown.
+enum class PackStatus : uint8_t {
+    NotInstalled, Making, InstalledCurrent, InstalledUnknown, Outdated, Missing, Unfinished
+};
+inline PackStatus packStatus(uint64_t images, const hdart::Snapshot &job) {
+    if (images == 0)
+        return PackStatus::NotInstalled;
+    if (hdart::jobWorking(job))
+        return PackStatus::Making;
+    if (job.state == hdart::State::Done) {
+        if (job.failed > 0)
+            return PackStatus::Missing;
+        return job.outdated ? PackStatus::Outdated : PackStatus::InstalledCurrent;
+    }
+    // No status at all: the folder was filled by hand. A run that stopped or failed left its own status.
+    return job.state == hdart::State::None ? PackStatus::InstalledUnknown : PackStatus::Unfinished;
+}
 
 class LauncherApp {
 public:
@@ -63,21 +88,37 @@ public:
     ~LauncherApp();
 
     void handleEvent(const SDL_Event &event);
-    // Inside an ImGui frame.
+    // Inside an ImGui frame. Calls update() first.
     void draw();
+    // What a frame does besides drawing: the pickers' and the installer's answers, the pack run, the build's end, and
+    // the HD art folder's count. `time` is the frame's time (draw() passes ImGui's); the tests pass their own, so
+    // the count's two-second interval can pass without a frame.
+    void update(double time);
     void showPreview(Preview preview);
     void setPage(Page page) { m_page = page; }
     bool checkingTools() const { return m_checkingTools.load(); }
+    void setWorkspace(const std::string &folder);
+    bool pageDone(Page page) const;
+    // launcherBuilt: the HD art tools are optional.
+    bool buildFinished() const;
+    // How far the last pack panel drawn was from the page's end.
+    float packScrollLeft() const { return m_packScrollLeft; }
 
 private:
     void drawBackground();
     void drawSidebar(float width);
     void drawDiscPage();
     void drawToolsPage();
-    void drawOptionsPage();
+    void drawSetupPage();
     void drawBuildPage();
+    void drawPicturePage();
     void drawLogTools();
+    // The HD art page: four sections, each drawn in every state.
     void drawHdArtPage();
+    void drawHdArtStatus();
+    void drawHdArtInGame();
+    void drawHdArtMake();
+    void drawHdArtPack();
     void drawPlayPage();
     void drawFooter();
     // What a bug report needs: the launcher, the machine, the steps and the
@@ -111,8 +152,23 @@ private:
     // The game's data folder and the HD texture pack folder, worked out as the game does.
     std::filesystem::path hdArtData() const;
     std::filesystem::path hdArtPackage() const;
+    // Whether the generator can run here: in a preview, unless the preview says it cannot.
+    bool generatorAvailable() const;
+    // A pack run is going, or the generator is making art: each one waits for the other.
+    bool packBusy() const;
+    bool hdArtBusy() const;
+    // Writes the HD art locator for the folder in use and makes the job again, which reads it only then.
+    void refreshHdArtTools();
+    // Counts the HD art folder's images when due, whatever page is open: the sidebar's check mark needs them.
+    void refreshHdArtCount();
+    void startToolsCopy();
+    // Starts a pack run. False, with the reason in m_packNote, when it cannot start.
+    bool startPack(PackAction action, const std::filesystem::path &zip, PackImportMode mode, PackPhase phase);
+    // The pack run the page shows: the job's, or the preview's fixed one.
+    PackJob::Snapshot packRun() const;
+    // Takes the end of a pack run, once a frame.
+    void pollPack();
     bool pageReachable(Page page) const;
-    bool pageDone(Page page) const;
     void goTo(Page page);
 
     std::filesystem::path m_repo;
@@ -120,7 +176,7 @@ private:
     SDL_Window *m_window = nullptr;
     LauncherConfig m_config;
     // RecompLauncher's data folder is set: the folder is its to choose, so the
-    // Options page does not change it.
+    // Game folder page does not change it.
     bool m_dataManaged = false;
     // Started by RecompLauncher (RECOMPLAUNCHER=1), which installs the tools
     // itself: the install buttons stay hidden.
@@ -155,7 +211,7 @@ private:
     bool m_waitingForInstaller = false;
     double m_lastInstallCheck = 0.0;
 
-    // Options page: the game's own settings, written before it starts.
+    // Picture and HD art pages: the game's own settings, written before it starts.
     ui::Settings m_gameSettings;
     // The file's settings as the launcher last read or wrote them. A field of
     // m_gameSettings that differs from these is the launcher's own choice.
@@ -192,6 +248,41 @@ private:
     std::string m_hdArtStopError;   // a Force stop that was refused, shown while the job stays hung
     uint64_t m_hdArtFeedbackJob = 0; // the job Cancel or Force stop was asked of; another job drops that feedback
     hdart::Snapshot m_previewHdArt;
+    // The folder's images, counted while the page is open (refreshHdArtCount).
+    uint64_t m_hdArtImages = 0;
+    bool m_hdArtFolderExists = false;
+    std::string m_hdArtCountedFor;
+    double m_hdArtCountedAt = -1.0e9;
+    hdart::State m_hdArtCountedState = hdart::State::None;
+    uint64_t m_hdArtCountedId = 0;
+    int m_packScrollFrames = 0;
+    float m_packScrollLeft = 0.0f;
+    bool m_hdArtCopiesMissing = false;
+    // An AppImage's HD art tools copied on their own, without the build.
+    struct ToolsCopy {
+        std::thread thread;
+        std::atomic<bool> running{false}, finished{false}, cancel{false};
+        std::atomic<double> fraction{0.0};
+        std::mutex mutex;
+        std::string error;
+    };
+    ToolsCopy m_toolsCopy;
+    // Import and export of an HD art pack, through the script's client (launcher_pack.h). One run at a time.
+    PackJob m_pack;
+    PackPhase m_packPhase = PackPhase::Idle;
+    PackReport m_packExamined;        // what the examine found, while the import waits for the player
+    PackImportMode m_packMode = PackImportMode::AddMissing;
+    std::filesystem::path m_packZip;  // the pack file of the examine, the import or the export
+    bool m_packCancelAsked = false;   // Cancel was pressed on the run; shown until the run ends
+    std::string m_packNote;           // what the last run said, shown while the page is idle
+    bool m_packNoteWarn = false;
+    PackJob::Snapshot m_previewPack;  // the preview's fixed run
+    bool m_previewNoGenerator = false; // the preview's generator is not available
+    // The page body goes to the top once when a page opens.
+    bool m_scrollPageTop = false;
+    // The pack panel and message last drawn: when either changes, the page scrolls to them once.
+    PackPhase m_packPhaseShown = PackPhase::Idle;
+    std::string m_packNoteShown;
 
     std::shared_ptr<DialogPicks> m_picks = std::make_shared<DialogPicks>();
     mutable bool m_built = false;

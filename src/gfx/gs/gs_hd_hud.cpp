@@ -725,6 +725,15 @@ HdHudFontFile hdHudLoadFont() {
         if (tryFont(fonts + name))
             break;
     }
+    // Linux has no %SystemRoot%\Fonts: the bundled face stands in when no
+    // candidate served.
+    if (file.bytes.empty()) {
+        const std::span<const uint8_t> builtin = hdFontBuiltinSansBold();
+        if (!builtin.empty() && hdFontUsable(builtin)) {
+            file.bytes.assign(builtin.begin(), builtin.end());
+            file.path = "<built-in>";
+        }
+    }
     return file;
 }
 

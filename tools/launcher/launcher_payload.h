@@ -69,10 +69,19 @@ bool payloadFits(const Payload &payload, const std::filesystem::path &repo, size
 // Copies the source tree, fetched sources and libraries into repo unless this
 // version is there already, keeping repo/build. The copies are dated when they
 // were made. Refuses a folder it did not make, such as a git checkout, and one
-// too long for Windows' paths. progress(done, total) in bytes; false cancels.
+// too long for Windows' paths.
 enum class Unpacked : uint8_t { Copied, AlreadyThere, Failed };
+// progress(done, total) in bytes; false cancels. The HD art tools are optional: when only their copy fails, the
+// unpack still succeeds and hdArtProblem gets the reason.
 Unpacked unpackPayload(const Payload &payload, const std::filesystem::path &repo,
+                       const std::function<bool(uint64_t, uint64_t)> &progress, std::string &error,
+                       std::string *hdArtProblem = nullptr);
+// Copies an AppImage release's HD art tools under build/hdart-tools. False, with the reason, when it could not;
+// the partial copy is removed.
+bool installHdArtTools(const Payload &payload, const std::filesystem::path &repo,
                        const std::function<bool(uint64_t, uint64_t)> &progress, std::string &error);
+// A process with an argument (its program included) under folder; 0 when none. Linux only, where AppImages are.
+long processRunningFrom(const std::filesystem::path &folder);
 
 // Gives the files under dirs dated after now, outside .git, now's time. A clock
 // set back leaves such files, and so does unzipping a release west of UTC with
@@ -90,12 +99,27 @@ FutureFiles settleFutureFiles(const std::vector<std::filesystem::path> &dirs);
 
 // The HD art generator's locator: hdart-tools.txt beside the game's settings.ini, which
 // src/ui/hdart_job.h reads. It is rewritten at each start. A release gives its own Python,
-// script and upscaler. A checkout gives the system's Python, and its upscaler only where it
-// has one at tools/upscaler; without one it writes nothing, and says NotConfigured. Defined in
-// launcher_tools.cpp.
+// script and upscaler. Run from an AppImage, with `unpacked` (the unpacked source), it names the
+// copies unpackPayload made instead, and says NotConfigured until they are there. A checkout gives
+// the system's Python, and its upscaler only where it has one at tools/upscaler; without one it
+// writes nothing, and says NotConfigured. Defined in launcher_tools.cpp.
 enum class HdArtTools : uint8_t { Written, NotConfigured, Failed };
 HdArtTools writeHdArtTools(const std::filesystem::path &settingsFile, const Payload *payload,
-                           const std::filesystem::path &checkout, std::string &error);
+                           const std::filesystem::path &checkout, std::string &error,
+                           const std::filesystem::path &unpacked = {});
+// An AppImage's own mount, where the payload is, goes away when the launcher closes, and a generator may
+// outlive it. So an AppImage release copies its HD art tools under build/hdart-tools of the unpacked
+// source (unpackPayload), and the locator names those copies. The AppImage runtime sets APPIMAGE.
+bool runsFromAppImage();
+std::filesystem::path hdArtToolsFolder(const std::filesystem::path &repo);
+struct HdArtCopies {
+    std::filesystem::path python, upscaler, models; // where the locator names them, inside the copies
+    bool ready = false;                              // unpackPayload finished copying this payload's version
+};
+HdArtCopies hdArtCopies(const Payload &payload, const std::filesystem::path &repo);
+// Whether the HD art tools the build names are in place: an AppImage's copies, which a build made before they
+// existed does not have until the pipeline runs again. Not an AppImage, or no payload: nothing to copy, so true.
+bool hdArtToolsReady(const Payload *payload, const std::filesystem::path &repo);
 // The first file called `name` in the folders of searchPath (PATH's form, with the platform's
 // separator), as a full path; empty when none. Windows' Store alias for python.exe is skipped,
 // since it opens the Store and runs nothing.

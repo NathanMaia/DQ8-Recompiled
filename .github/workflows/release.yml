@@ -60,7 +60,10 @@ jobs:
             os: windows-2025
             suffix: Windows-x86_64.zip
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # The ARM64 job also builds the optional upscaler, under its own 40-minute step limit. Should the
+    # payload fail with it, the payload is built a second time, so the job's limit leaves room for the
+    # upscaler, that second build and the launcher.
+    timeout-minutes: ${{ matrix.name == 'Linux ARM64' && 110 || 60 }}
     defaults:
       run:
         shell: bash
@@ -89,10 +92,40 @@ jobs:
             libwayland-dev wayland-protocols libdecor-0-dev libegl1-mesa-dev libgl-dev libgbm-dev \
             libdrm-dev libudev-dev libasound2-dev libpulse-dev squashfs-tools
 
+      # Experimental, Linux ARM64 only. The pinned release zip has no ARM64 binary, so the upscaler is
+      # built from its upstream commit and checked on a 4x4 image (tools/upscaler/build-linux.sh). The
+      # step has its own limit and may fail: the payload is then built without the upscaler, as it
+      # always was, and the warning below says so.
+      - name: Build the HD art upscaler (Linux ARM64, experimental)
+        id: upscaler
+        if: matrix.name == 'Linux ARM64'
+        continue-on-error: true
+        timeout-minutes: 40
+        run: |
+          sudo apt-get install -y cmake libvulkan-dev glslang-tools mesa-vulkan-drivers
+          sh tools/upscaler/build-linux.sh build build/upscaler/bin build/upscaler/work
+
+      - name: Warn when the Linux ARM64 payload has no upscaler
+        if: matrix.name == 'Linux ARM64' && steps.upscaler.outcome != 'success'
+        run: |
+          echo "::warning::The Linux ARM64 HD art upscaler was not built, so this payload has no HD art generator. Its HD art packs can still be imported."
+
       - name: Build the payload and the launcher
         if: runner.os != 'Windows'
+        env:
+          UPSCALER_OUTCOME: ${{ steps.upscaler.outcome }}
         run: |
-          python3 tools/launcher/payload.py --out build/payload --version "$VERSION"
+          # The Linux ARM64 payload takes the upscaler only when its step built and checked it.
+          # Should the payload then fail with it, it is built again without it: payload.py
+          # empties its --out and work folders first. The other platforms never have that
+          # outcome, so any failure of theirs stops the job.
+          payload() { python3 tools/launcher/payload.py --out build/payload --version "$VERSION" "$@"; }
+          if [[ "$UPSCALER_OUTCOME" != success ]]; then
+            payload
+          elif ! payload --upscaler-dir build/upscaler/bin; then
+            echo "::warning::The Linux ARM64 payload failed with the HD art upscaler; building it again without it, so it has no HD art generator. Its HD art packs can still be imported."
+            payload
+          fi
           tools="$PWD/build/payload/tools"
           "$tools/cmake/bin/cmake" -S tools/launcher -B build/launcher -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_MAKE_PROGRAM="$tools/ninja/bin/ninja" \
@@ -101,6 +134,24 @@ jobs:
           if [[ "$RUNNER_OS" == macOS ]]; then export SDL_GPU_DRIVER=metal; fi
           # The payload leaves ctest out; the runner has its own.
           ctest --test-dir build/launcher --output-on-failure
+
+      # The x86-64 payload's HD art depends on its upscaler, so the upscaler must be named in
+      # payload.json and must run here: its libraries resolve, the glibc it needs is logged, and it
+      # turns a 4x4 image into 16x16 on Vulkan's CPU device (mesa's lavapipe).
+      - name: Check the HD art upscaler of the x86-64 payload
+        if: matrix.name == 'Linux x86-64'
+        run: |
+          sudo apt-get install -y mesa-vulkan-drivers
+          upscaler=$(python3 -I - build/payload/payload.json <<'PY'
+          import json
+          import sys
+          paths = json.load(open(sys.argv[1], encoding="utf-8"))["paths"]
+          if "upscaler" not in paths:
+              sys.exit("::error::payload.json names no paths.upscaler: the x86-64 payload needs its HD art upscaler")
+          print(paths["upscaler"])
+          PY
+          )
+          sh tools/upscaler/build-linux.sh check "build/payload/$upscaler" build/payload/tools/upscaler/models build/upscaler/check
 
       # pwsh stops on nothing by itself, hence every exit code is checked.
       - name: Build the payload and the launcher (Windows)
@@ -215,6 +266,15 @@ jobs:
                         source.tar.gz ffmpeg-source.tar.xz; do
             [[ -f "DQ8Recomp-$version-$suffix" ]] || { echo "::error::DQ8Recomp-$version-$suffix is missing"; exit 1; }
           done
+          # The x86-64 release's HD art needs its upscaler, so the payload.json inside it must name one.
+          tar -xzOf "DQ8Recomp-$version-Linux-x86_64.tar.gz" DQ8Recomp/payload/payload.json > "$RUNNER_TEMP/payload.json"
+          python3 -I - "$RUNNER_TEMP/payload.json" <<'PY'
+          import json
+          import sys
+          paths = json.load(open(sys.argv[1], encoding="utf-8"))["paths"]
+          if "upscaler" not in paths:
+              sys.exit("::error::the Linux x86-64 payload.json names no paths.upscaler")
+          PY
           ffmpeg="DQ8Recomp-$version-ffmpeg-source.tar.xz"
           sha256sum -- * > ../SHA256SUMS.txt
           mv ../SHA256SUMS.txt .

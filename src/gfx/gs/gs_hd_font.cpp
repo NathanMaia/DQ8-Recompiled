@@ -13,6 +13,14 @@
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "imstb_truetype.h"
 
+#if defined(DQ8_HD_EMBEDDED_FONTS)
+// Generated from thirdparty/liberation-fonts by src/gfx/CMakeLists.txt (Linux).
+extern const unsigned char kHdFontSerifBoldData[];
+extern const unsigned int kHdFontSerifBoldData_size;
+extern const unsigned char kHdFontSansBoldData[];
+extern const unsigned int kHdFontSansBoldData_size;
+#endif
+
 namespace dq8::gfx {
 
 namespace {
@@ -910,6 +918,22 @@ std::vector<uint8_t> hdFontReadFile(const std::string &path) {
     return bytes;
 }
 
+std::span<const uint8_t> hdFontBuiltinSerifBold() {
+#if defined(DQ8_HD_EMBEDDED_FONTS)
+    return {kHdFontSerifBoldData, kHdFontSerifBoldData_size};
+#else
+    return {};
+#endif
+}
+
+std::span<const uint8_t> hdFontBuiltinSansBold() {
+#if defined(DQ8_HD_EMBEDDED_FONTS)
+    return {kHdFontSansBoldData, kHdFontSansBoldData_size};
+#else
+    return {};
+#endif
+}
+
 HdFontFileSet hdFontLoadFiles() {
     HdFontFileSet set;
     const char *root = std::getenv("SystemRoot");
@@ -942,6 +966,15 @@ HdFontFileSet hdFontLoadFiles() {
     std::vector<uint8_t> symbols = hdFontReadFile(fonts + "seguisym.ttf");
     if (usableFont(symbols))
         set.symbols = std::move(symbols);
+    // Linux has no %SystemRoot%\Fonts. The bundled face stands in only when no
+    // candidate served and the variable is unset: a bad forced file stays empty.
+    if (set.primary.empty() && !(forced && *forced)) {
+        const std::span<const uint8_t> builtin = hdFontBuiltinSerifBold();
+        if (!builtin.empty() && usableFont(builtin)) {
+            set.primary.assign(builtin.begin(), builtin.end());
+            set.primaryPath = "<built-in>";
+        }
+    }
     return set;
 }
 

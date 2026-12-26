@@ -2,7 +2,9 @@ Built from @COMMIT@ on `main`.
 
 ## What's New
 
-- **Sharper game art (optional, Windows only):** the launcher, or the F1 menu inside the game, can now make high definition versions of the text, menus, icons, portraits and maps on your own computer, from your own disc. It takes a few minutes, and a progress bar shows how far it got. The Windows download already includes the upscaler.
+- **Sharper game art (optional):** the launcher, or the F1 menu inside the game, can now make high definition versions of the text, menus, icons, portraits and maps on your own computer, from your own disc. It takes a few minutes, and a progress bar shows how far it got. It works on Windows and on Linux on x86-64, whose downloads already include the upscaler. Linux on ARM64 is experimental: its download includes the upscaler only when that build passed.
+- **Sharper text on Linux:** the HD text no longer needs the Windows fonts; it uses a font included with the project.
+- **HD art packs:** on any platform, the launcher's HD art page can export finished HD art as a .zip file and import one made on another computer, even without the upscaler. You can also unzip a pack into the `mods/textures` folder and press **Reload HD art** in the F1 menu. The project does not host or distribute packs; the images are Square Enix's art, enlarged.
 - **Updating your HD art:** when a later version improves how it is made, press **Update HD art** to redo only what changed.
 - **Controller buttons:** the game's prompts can show Xbox or Nintendo button icons, to match your controller.
 - **Sharper textures at an angle:** a new anisotropic filtering setting, up to 16x.
@@ -35,7 +37,7 @@ These downloads build Dragon Quest VIII from your own disc: the launcher transla
 
 Also attached:
 
-- `DQ8Recomp-@VERSION@-source.tar.gz`: the source with its submodules, which GitHub's own source archives leave out. It also has the source archives of the libraries it builds from (`thirdparty/archives`) and the upscaler's files (`tools/upscaler`), so these need no download. (The Windows build still takes `vcomp140.dll` from the official Real-ESRGAN download.)
+- `DQ8Recomp-@VERSION@-source.tar.gz`: the source with its submodules, which GitHub's own source archives leave out. It also has the source archives of the libraries it builds from (`thirdparty/archives`) and the upscaler's files (`tools/upscaler`), so these need no download. The HD art upscaler is the exception: the Windows build still takes `vcomp140.dll` from the official Real-ESRGAN download, and the Linux x86-64 download takes the upscaler itself from the official Real-ESRGAN Ubuntu download.
 - `@FFMPEG_SOURCE@`: the source of the FFmpeg libraries in the Linux downloads, under the LGPL 2.1.
 - `SHA256SUMS.txt`: the SHA-256 of every file.
 

@@ -6,8 +6,9 @@ C++ compiler, so a player downloads one archive and installs nothing else.
       source/        this checkout with its submodules, tracked files only
       fetch/         the sources CMake's FetchContent would clone with git
       tools/         Python, CMake, Ninja and pkgconf, relocatable, and the
-                     recompiler, built from source/; on Windows also Pillow
-                     and the upscaler that make the HD art
+                     recompiler, built from source/; on Windows and Linux also
+                     Pillow and the upscaler that make the HD art (Linux ARM64 has
+                     them only when given --upscaler-dir)
       deps/          SDL3 (static) and FFmpeg (shared, MPEG-2 only)
       licenses/      the licenses of what tools/ and deps/ were built from
       payload.json   versions and where each tool lives
@@ -106,13 +107,23 @@ WHEELS = {
     }),
 }
 
-# Windows only, for the HD art generator. Pillow is the wheel PyPI has for this
-# Python, and it goes into that Python's own site-packages, as an install would.
-PILLOW = ("13.0.0", "ff/cd/73a79ecdc822076002eb24b5e1e4a530b0bb5310fcb6d239abbec877110b/"
-          "pillow-13.0.0-cp312-cp312-win_amd64.whl",
-          "ff3fe9eb621fbb9db4c4be33ab946f6bac5f98ab50ca8d3260503653656c961b")
-# Windows only: the upscaler's files as the checkout's tools/upscaler keeps them,
-# each pinned by SHA-256. The payload ships these.
+# The HD art generator's Pillow, for each platform whose payload can carry HD art: the ones with a
+# pinned upscaler, and Linux ARM64, which carries one only when it is built (--upscaler-dir). The
+# wheel is the one PyPI has for this Python. It goes into that Python's own site-packages, as an install would.
+PILLOW = {
+    "windows-x86_64": ("13.0.0", "ff/cd/73a79ecdc822076002eb24b5e1e4a530b0bb5310fcb6d239abbec877110b/"
+                       "pillow-13.0.0-cp312-cp312-win_amd64.whl",
+                       "ff3fe9eb621fbb9db4c4be33ab946f6bac5f98ab50ca8d3260503653656c961b"),
+    "linux-x86_64": ("13.0.0", "e6/99/fdf65cc539e266ab93546c261bdf98411fe165c6e4e13f9dbf597097192b/"
+                     "pillow-13.0.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+                     "42d63be3af4f9b951b199b0a9d23365d37ab14687e6d77b74940432c8515c4ca"),
+    # PyPI's metadata for Pillow 13.0.0 (https://pypi.org/pypi/pillow/13.0.0/json); the wheel was not downloaded.
+    "linux-arm64": ("13.0.0", "3b/bb/9e30e8ed18c20800ee327a12107d5249ad8dc444867b3adfcc21654e3c71/"
+                    "pillow-13.0.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
+                    "8bf295fe459343bc6093c8e5e0df60bfa189e0fcb775a22e2c2488fdeccc6c0d"),
+}
+# The upscaler's files as the checkout's tools/upscaler keeps them, each pinned by SHA-256:
+# Windows' binary and the models. The payload ships these.
 UPSCALER_FILES = {
     "realesrgan-ncnn-vulkan.exe": "07e49f7cbb4ede01ae4dd4c399d3a7e5846e3d2085c3128eff881e55cb7b1a0c",
     "models/realesrgan-x4plus.bin": "713ee713b0353afaa27976f0563a64a5043bd70b9bd8936c2e26e25ebcdbcddf",
@@ -124,12 +135,21 @@ UPSCALER_FILES = {
 # Microsoft's file), so the payload always takes it from the release zip below. The copy the
 # repository used to keep had SHA-256 8f72ef2e483465444b2059fc6744d6cb22cd8d8a27f6fa56befd2a42dcd0f78b.
 UPSCALER_RUNTIME = ("vcomp140.dll",)
-# Windows only, for a checkout that lacks some of UPSCALER_FILES, and for UPSCALER_RUNTIME:
-# Real-ESRGAN-ncnn-vulkan from its release zip, pinned whole. Only the members of UPSCALER_FILES
-# and UPSCALER_RUNTIME are kept: the demos, and vcomp140d.dll, the debug runtime.
-UPSCALER = ("0.2.5.0", "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/"
-            "realesrgan-ncnn-vulkan-20220424-windows.zip",
-            "abc02804e17982a3be33675e4d471e91ea374e65b70167abc09e31acb412802d")
+# The models alone, from the checkout, on Linux, where the binary comes from the release zip below
+# or from --upscaler-dir.
+UPSCALER_MODELS = {name: sha256 for name, sha256 in UPSCALER_FILES.items() if name.startswith("models/")}
+# Real-ESRGAN-ncnn-vulkan from its release zip, pinned whole, for each platform with a pinned upscaler.
+# Windows keeps only the members of UPSCALER_FILES and UPSCALER_RUNTIME (the demos, and vcomp140d.dll,
+# the debug runtime, are left out). Linux keeps only its binary: the zip has no Unix exec bit, so
+# extract_members sets one.
+UPSCALER = {
+    "windows-x86_64": ("0.2.5.0", "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/"
+                       "realesrgan-ncnn-vulkan-20220424-windows.zip",
+                       "abc02804e17982a3be33675e4d471e91ea374e65b70167abc09e31acb412802d"),
+    "linux-x86_64": ("0.2.5.0", "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/"
+                     "realesrgan-ncnn-vulkan-20220424-ubuntu.zip",
+                     "e5aa6eb131234b87c0c51f82b89390f5e3e642b7b70f2b9bbe95b6a285a40c96"),
+}
 
 SDL3 = ("3.4.16", "https://github.com/libsdl-org/SDL/releases/download/release-3.4.16/SDL3-3.4.16.tar.gz",
         "7322236cd12090c3eb40b9728be4d49c76f66ad17d04369584d4ecad5cf77c68")
@@ -264,9 +284,10 @@ def unpack_wheel(wheel: Path, prefix: str, dest: Path) -> None:
                 os.chmod(target, mode)
 
 
-def extract_members(archive: Path, names: list, dest: Path) -> None:
+def extract_members(archive: Path, names: list, dest: Path, executable: tuple = ()) -> None:
     """Copies the named members of a zip into dest under the same paths. The rest
-    of the archive stays out of the payload."""
+    of the archive stays out of the payload. Those named in executable get mode 755:
+    a zip made on Windows keeps no Unix mode, and a binary needs one to run."""
     with zipfile.ZipFile(archive) as zipped:
         listed = set(zipped.namelist())
         missing = [name for name in names if name not in listed]
@@ -277,6 +298,8 @@ def extract_members(archive: Path, names: list, dest: Path) -> None:
             target.parent.mkdir(parents=True, exist_ok=True)
             with zipped.open(name) as source, open(target, "wb") as out:
                 shutil.copyfileobj(source, out)
+            if name in executable:
+                os.chmod(target, 0o755)
 
 
 def copy_upscaler(checkout: Path, dest: Path, pins: dict) -> bool:
@@ -294,6 +317,63 @@ def copy_upscaler(checkout: Path, dest: Path, pins: dict) -> bool:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(checkout / name, target)
     return True
+
+
+def site_packages(target: str, tools_dir: Path) -> Path:
+    """Where the target's Python keeps its packages: Lib\\site-packages in Windows'
+    installation, lib/python3.12/site-packages in python-build-standalone's."""
+    python = tools_dir / "python"
+    if target.startswith("windows"):
+        return python / "Lib" / "site-packages"
+    return python / "lib" / "python3.12" / "site-packages"
+
+
+def add_hd_art(target: str, repo: Path, tools_dir: Path, licenses: Path, download,
+               upscaler_dir: Path | None = None) -> str | None:
+    """Puts the HD art generator's Pillow and upscaler under the payload, and returns the
+    upscaler's version for the notices and payload.json. A target without a pinned upscaler
+    gets neither, and this returns None: its payload has no HD art, so the launcher only
+    offers to import a pack. upscaler_dir, on Linux, holds a realesrgan-ncnn-vulkan built
+    from source, used in place of the pinned release. The models come from the checkout
+    either way."""
+    if upscaler_dir is not None and not target.startswith("linux"):
+        sys.exit(f"payload: --upscaler-dir is for Linux, not {target}")
+    if upscaler_dir is None and target not in UPSCALER:
+        return None
+    if target not in PILLOW:
+        sys.exit(f"payload: the HD art needs a Pillow pinned for {target}, and there is none")
+    upscaler = tools_dir / "upscaler"
+    name = exe("realesrgan-ncnn-vulkan", target)
+    if target.startswith("windows"):
+        if copy_upscaler(repo / "tools" / "upscaler", upscaler, UPSCALER_FILES):
+            from_release = list(UPSCALER_RUNTIME)
+        else:
+            print("payload: the checkout's tools/upscaler lacks some of its files; "
+                  "taking the upscaler from its release", flush=True)
+            from_release = list(UPSCALER_FILES) + list(UPSCALER_RUNTIME)
+        extract_members(download(UPSCALER[target][1], UPSCALER[target][2]), from_release, upscaler)
+        version = UPSCALER[target][0]
+    else:
+        if not copy_upscaler(repo / "tools" / "upscaler", upscaler, UPSCALER_MODELS):
+            sys.exit("payload: the checkout's tools/upscaler lacks some of its models")
+        if upscaler_dir is None:
+            extract_members(download(UPSCALER[target][1], UPSCALER[target][2]), [name], upscaler,
+                            executable=(name,))
+            version = UPSCALER[target][0]
+        else:
+            built = upscaler_dir / name
+            if not built.is_file():
+                sys.exit(f"payload: --upscaler-dir has no {name}: {built} is missing")
+            shutil.copy2(built, upscaler / name)
+            os.chmod(upscaler / name, 0o755)
+            version = "built from source"
+    # The wheel's own package and its .dist-info, into the Python the payload runs.
+    pillow = download(PYPI + PILLOW[target][1], PILLOW[target][2])
+    unpack_wheel(pillow, "", site_packages(target, tools_dir))
+    wheel_licenses(pillow, licenses / "Pillow")
+    keep_licenses(Path(__file__).resolve().parent / "upscaler-licenses", UPSCALER_LICENSES,
+                  licenses / "Real-ESRGAN")
+    return version
 
 
 def run(args: list, cwd: Path | None = None, env: dict | None = None) -> None:
@@ -362,14 +442,19 @@ UPSCALER_LICENSES = ["Real-ESRGAN-LICENSE.txt", "Real-ESRGAN-ncnn-vulkan-LICENSE
                      "glslang-LICENSE.txt", "libwebp-LICENSE.txt"]
 
 
-def notices(version: str, target: str) -> str:
+def notices(version: str, target: str, upscaler: str | None) -> str:
+    """The README.txt of a payload. upscaler is the upscaler's version, or None for a
+    payload without HD art, which then names neither Pillow nor the upscaler."""
     ffmpeg = ("" if target.startswith("windows") else
               f"  FFmpeg {FFMPEG[0]:<9} LGPL 2.1 or later. Its source is published with every\n"
               f"                   release, as DQ8Recomp-{version}-ffmpeg-source.tar.xz.\n")
-    pillow = (f"  Pillow {PILLOW[0]:<9} MIT-CMU (HPND) License, with the licenses of the libraries it bundles\n"
-              f"  Real-ESRGAN-ncnn-vulkan {UPSCALER[0]} MIT, with Real-ESRGAN and its models and ncnn\n"
+    pillow = (f"  Pillow {PILLOW[target][0]:<9} MIT-CMU (HPND) License, with the licenses of the libraries it bundles\n"
+              f"  Real-ESRGAN-ncnn-vulkan {upscaler} MIT, with Real-ESRGAN and its models and ncnn\n"
               "                   (BSD 3-Clause), in Real-ESRGAN/.\n"
-              if target.startswith("windows") else "")
+              if upscaler is not None else "")
+    liberation = ("  Liberation 2.1.5 SIL Open Font License 1.1 (Red Hat, Inc. and Google). The fonts of the HD\n"
+                  "                   text and HUD on Linux; source/thirdparty/liberation-fonts has them with\n"
+                  "                   their license, and Liberation/ holds it.\n")
     python =(f"  Python {WINDOWS_PYTHON[0]:<9} PSF License. python.org's build also bundles OpenSSL,\n"
               "                   SQLite, libffi and others, whose licenses follow Python's own.\n"
               if target.startswith("windows") else
@@ -385,7 +470,7 @@ def notices(version: str, target: str) -> str:
             f"  Ninja {WHEELS['ninja'][0]:<10} Apache License 2.0\n"
             f"  pkgconf {WHEELS['pkgconf'][0]:<8} ISC License\n"
             f"  SDL3 {SDL3[0]:<11} zlib License\n"
-            + ffmpeg + pillow +
+            + ffmpeg + pillow + liberation +
             "\nsource/ is DQ8Recomp with its submodules, and fetch/ the sources CMake would\n"
             "download for the build; both keep their own license files. tools/ps2recomp\n"
             "is PS2Recomp (GPL 3), built from source/thirdparty/PS2Recomp with the ELFIO,\n"
@@ -559,6 +644,41 @@ def harvest_fetch(source: Path, work: Path, fetch_dir: Path, tools: dict, deps: 
     return names
 
 
+def import_check_modules(hd_art: bool) -> str:
+    """The modules a payload's Python must import once pruned: the translation's scripts'
+    and, where the payload has HD art, Pillow's."""
+    return "hashlib, json, subprocess, threading" + (", PIL.Image" if hd_art else "")
+
+
+def payload_manifest(version: str, target: str, out: Path, tools: dict, recompiler: Path, fetched: list,
+                     upscaler: str | None) -> dict:
+    """payload.json: where each tool lives and its version. upscaler is the upscaler's
+    version, or None for a payload without HD art, which then names neither the upscaler
+    nor Pillow."""
+    def under_out(path: Path) -> str:
+        return str(path.relative_to(out).as_posix())
+
+    windows = target.startswith("windows")
+    paths = {
+        "source": "source", "fetch": "fetch", "deps": "deps",
+        "python": under_out(tools["python"]),
+        "cmake": under_out(tools["cmake_bin"]),
+        "ninja": under_out(tools["ninja_bin"]),
+        "pkgconf": under_out(tools["pkgconf"]),
+        "recompiler": under_out(recompiler),
+    }
+    versions = {"Python": WINDOWS_PYTHON[0] if windows else PYTHON_VERSION,
+                "CMake": WHEELS["cmake"][0], "Ninja": WHEELS["ninja"][0],
+                "pkgconf": WHEELS["pkgconf"][0], "SDL3": SDL3[0]}
+    if not windows:
+        versions["FFmpeg"] = FFMPEG[0]
+    if upscaler is not None:
+        paths["upscaler"] = under_out(out / "tools" / "upscaler" / exe("realesrgan-ncnn-vulkan", target))
+        versions["Pillow"] = PILLOW[target][0]
+        versions["Real-ESRGAN-ncnn-vulkan"] = upscaler
+    return {"version": version, "platform": target, "paths": paths, "versions": versions, "fetched": fetched}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", type=Path, required=True, help="the payload directory to create")
@@ -567,11 +687,17 @@ def main() -> None:
     parser.add_argument("--work", type=Path, help="scratch directory for the builds")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     parser.add_argument("--version", help="names the payload; the commit's short hash by default")
+    parser.add_argument("--upscaler-dir", type=Path,
+                        help="Linux only: a folder holding a realesrgan-ncnn-vulkan built from source (the "
+                             "Linux ARM64 release does it with tools/upscaler/build-linux.sh), used in place of "
+                             "the pinned release. The models still come from the checkout.")
     args = parser.parse_args()
 
     target = host_platform()
     if target not in PYTHON and target != "windows-x86_64":
         sys.exit(f"payload: no pins for {target}")
+    if args.upscaler_dir is not None and not target.startswith("linux"):
+        sys.exit(f"payload: --upscaler-dir is for Linux, not {target}")
     out = args.out.resolve()
     if out.exists():
         shutil.rmtree(out)
@@ -595,25 +721,14 @@ def main() -> None:
     if target.startswith("windows"):
         # A NuGet package is a zip; its tools/ is the installation.
         unpack_wheel(download(WINDOWS_PYTHON[1], WINDOWS_PYTHON[2]), "tools/", tools_dir / "python")
-        # The HD art generator's Pillow: the wheel's own package and its .dist-info.
-        pillow = download(PYPI + PILLOW[1], PILLOW[2])
-        unpack_wheel(pillow, "", tools_dir / "python" / "Lib" / "site-packages")
-        wheel_licenses(pillow, licenses / "Pillow")
-        upscaler_dir = tools_dir / "upscaler"
-        if copy_upscaler(repo / "tools" / "upscaler", upscaler_dir, UPSCALER_FILES):
-            from_release = list(UPSCALER_RUNTIME)
-        else:
-            print("payload: the checkout's tools/upscaler lacks some of its files; "
-                  "taking the upscaler from its release", flush=True)
-            from_release = list(UPSCALER_FILES) + list(UPSCALER_RUNTIME)
-        extract_members(download(UPSCALER[1], UPSCALER[2]), from_release, upscaler_dir)
-        keep_licenses(Path(__file__).resolve().parent / "upscaler-licenses", UPSCALER_LICENSES, licenses / "Real-ESRGAN")
     else:
         triple, sha = PYTHON[target]
         name = f"cpython-{PYTHON_VERSION}+{PYTHON_RELEASE}-{triple}-install_only_stripped.tar.gz"
         url = (f"https://github.com/astral-sh/python-build-standalone/releases/download/{PYTHON_RELEASE}/"
                + name.replace("+", "%2B"))
         untar(download(url, sha), tools_dir)  # unpacks python/
+    # The HD art generator's Pillow and upscaler, once the Python they go into is in place.
+    upscaler = add_hd_art(target, repo, tools_dir, licenses, download, args.upscaler_dir)
     # The shallowest one is CPython's own; deeper ones belong to bundled packages.
     found = sorted((tools_dir / "python").rglob("LICENSE.txt"), key=lambda path: len(path.parts))
     if not found:
@@ -645,10 +760,12 @@ def main() -> None:
     env = tools_env(tools, deps, target)
     build_sdl3(download(SDL3[1], SDL3[2], SDL3_COPY), work, deps, tools, env, args.jobs)
     keep_licenses(work / "SDL3-src", ["LICENSE.txt"], licenses / "SDL3")
+    # The Liberation fonts ship in source/ on every platform, and Linux's build embeds them.
+    keep_licenses(repo / "thirdparty" / "liberation-fonts", ["LICENSE"], licenses / "Liberation")
     if not target.startswith("windows"):
         build_ffmpeg(download(FFMPEG[1], FFMPEG[2]), work, deps, target, env, args.jobs)
         keep_licenses(work / f"ffmpeg-{FFMPEG[0]}", ["COPYING.LGPLv2.1", "LICENSE.md"], licenses / "FFmpeg")
-    (licenses / "README.txt").write_text(notices(version, target))
+    (licenses / "README.txt").write_text(notices(version, target, upscaler))
     for unused in ("share/doc", "share/man", "share/ffmpeg"):
         shutil.rmtree(deps / unused, ignore_errors=True)
 
@@ -656,31 +773,12 @@ def main() -> None:
     recompiler = build_recompiler(work / "recomp", tools_dir, tools, env, target, args.jobs)
     prune(out, target)
     # What the translation's scripts import, after the pruning: a release once
-    # went out without threading. On Windows, the HD art generator's Pillow too:
-    # it finds site-packages only if the Python's ._pth file lets it.
-    modules = "hashlib, json, subprocess, threading" + (", PIL.Image" if target.startswith("windows") else "")
-    run([python, "-I", "-c", f"import {modules}"])
+    # went out without threading. The HD art generator's Pillow too, where the
+    # payload has it: Windows' Python finds site-packages only if its ._pth file lets it.
+    run([python, "-I", "-c", f"import {import_check_modules(upscaler is not None)}"])
     check_pruned(out, work, fetched, tools, env, target)
 
-    upscaler = tools_dir / "upscaler" / "realesrgan-ncnn-vulkan.exe"
-    manifest = {
-        "version": version,
-        "platform": target,
-        "paths": {
-            "source": "source", "fetch": "fetch", "deps": "deps",
-            "python": str(python.relative_to(out).as_posix()),
-            "cmake": str(tools["cmake_bin"].relative_to(out).as_posix()),
-            "ninja": str(tools["ninja_bin"].relative_to(out).as_posix()),
-            "pkgconf": str(pkgconf.relative_to(out).as_posix()),
-            "recompiler": str(recompiler.relative_to(out).as_posix()),
-        } | ({"upscaler": str(upscaler.relative_to(out).as_posix())} if target.startswith("windows") else {}),
-        "versions": {"Python": WINDOWS_PYTHON[0] if target.startswith("windows") else PYTHON_VERSION,
-                     "CMake": WHEELS["cmake"][0], "Ninja": WHEELS["ninja"][0],
-                     "pkgconf": WHEELS["pkgconf"][0], "SDL3": SDL3[0]}
-                    | ({"Pillow": PILLOW[0], "Real-ESRGAN-ncnn-vulkan": UPSCALER[0]} if target.startswith("windows")
-                       else {"FFmpeg": FFMPEG[0]}),
-        "fetched": fetched,
-    }
+    manifest = payload_manifest(version, target, out, tools, recompiler, fetched, upscaler)
     (out / "payload.json").write_text(json.dumps(manifest, indent=2) + "\n")
     shutil.rmtree(work, ignore_errors=True)
     print(f"payload: done, {version}, fetched {len(fetched)} sources", flush=True)

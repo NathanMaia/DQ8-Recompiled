@@ -199,12 +199,13 @@ std::optional<HdHudSet> hdHudRecognise(const HdHudSource &atlas);
 
 struct HdHudFontFile {
     std::vector<uint8_t> bytes; // empty if none was usable
-    std::string path;           // the file the bytes came from; empty if none
+    std::string path;           // the file the bytes came from, "<built-in>", or empty
 };
 
 // Reads the first usable of seguisb.ttf, trebucbd.ttf and arialbd.ttf from
 // %SystemRoot%\Fonts. The environment variable DQ8_HD_HUD_FONT_FILE, when set,
-// is the only candidate tried.
+// is the only candidate tried. When no candidate serves and the variable is
+// unset, the built-in Liberation Sans Bold is used if this build has it (Linux).
 HdHudFontFile hdHudLoadFont();
 
 } // namespace dq8::gfx

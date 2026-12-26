@@ -130,12 +130,14 @@ void printLine(const std::string &line) {
 }
 
 // The HD art generator's locator, beside settings.ini, as the window writes it at each start. A failure
-// goes to `out`: the stdout of --prepare and --play holds only their progress lines.
+// goes to `out`: the stdout of --prepare and --play holds only their progress lines. `unpacked` is the
+// unpacked source, which an AppImage's locator names the copies in (see writeHdArtTools).
 void writeHdArtLocator(const std::optional<std::filesystem::path> &checkout, const std::optional<Payload> &payload,
-                       std::FILE *out) {
+                       const std::filesystem::path &unpacked, std::FILE *out) {
     std::string hdError;
     if (writeHdArtTools(utf8Path(ui::defaultSettingsPath()), payload.has_value() ? &*payload : nullptr,
-                        checkout.has_value() ? *checkout : std::filesystem::path(), hdError) == HdArtTools::Failed)
+                        checkout.has_value() ? *checkout : std::filesystem::path(), hdError, unpacked) ==
+        HdArtTools::Failed)
         std::fprintf(out, "[launcher] HD art locator: %s\n", hdError.c_str());
 }
 
@@ -148,7 +150,6 @@ int headlessBuild(const std::optional<std::filesystem::path> &checkout, const st
         std::fprintf(stderr, "--build needs --disc\n");
         return 2;
     }
-    writeHdArtLocator(checkout, payload, stdout);
     Pipeline pipeline;
     PipelineOptions options;
     options.workspace = utf8Path(!config.workspace.empty() ? config.workspace
@@ -158,6 +159,8 @@ int headlessBuild(const std::optional<std::filesystem::path> &checkout, const st
     options.payload = payload;
     options.disc = utf8Path(config.disc);
     options.jobs = config.jobs > 0 ? config.jobs : defaultJobs();
+    options.hdArtSettings = utf8Path(ui::defaultSettingsPath());
+    writeHdArtLocator(checkout, payload, options.repo, stdout);
     std::printf("[launcher] building into %s with %d jobs%s\n", pathUtf8(options.workspace).c_str(), options.jobs,
                 payload ? (", from release " + payload->version).c_str() : "");
     pipeline.start(options, payload ? payloadEnvironment(*payload, options.repo)
@@ -231,11 +234,34 @@ int prepareGame(const std::optional<std::filesystem::path> &checkout, const std:
         std::fprintf(stderr, "--prepare needs --disc\n");
         return 2;
     }
-    writeHdArtLocator(checkout, payload, stderr);
     const std::filesystem::path workspace = workspaceOf(config, payload, checkout);
     const std::filesystem::path repo = payload ? unpackedSource(workspace) : *checkout;
+    writeHdArtLocator(checkout, payload, repo, stderr);
     const BuiltFrom from{workspace, payload ? payload->version : std::string(), utf8Path(config.disc)};
     if (launcherBuilt(repo, from)) {
+        // An AppImage's missing HD art tools are copied on their own: the build is not run again for something
+        // optional, and a failure leaves the game ready.
+        if (!hdArtToolsReady(payload ? &*payload : nullptr, repo)) {
+            std::string error;
+            Uint64 shownAt = 0;
+            const bool copied = installHdArtTools(*payload, repo, [&](uint64_t done, uint64_t total) {
+                if (SDL_GetTicks() - shownAt >= 1000) {
+                    shownAt = SDL_GetTicks();
+                    printLine(progressLine(total ? 0.99 * double(done) / double(total) : 0.0,
+                                           "Copying the HD art tools"));
+                }
+                return !g_interrupted.load();
+            }, error);
+            // Cancelled while the tools were copied: the line and the code a cancelled build gives.
+            if (g_interrupted.load()) {
+                printLine("Cancelled.");
+                return 1;
+            }
+            if (copied)
+                writeHdArtLocator(checkout, payload, repo, stderr);
+            else
+                std::fprintf(stderr, "HD art tools not copied: %s\n", error.c_str());
+        }
         printLine(progressLine(1.0, "Already built"));
         return 0;
     }
@@ -267,6 +293,7 @@ int prepareGame(const std::optional<std::filesystem::path> &checkout, const std:
     options.workspace = workspace;
     options.jobs = config.jobs > 0 ? config.jobs : defaultJobs();
     options.payload = payload;
+    options.hdArtSettings = utf8Path(ui::defaultSettingsPath());
     Pipeline pipeline;
     pipeline.start(options, environment);
 
@@ -326,9 +353,9 @@ int playGame(const std::optional<std::filesystem::path> &checkout, const std::op
         std::fprintf(stderr, "--play needs --disc\n");
         return 2;
     }
-    writeHdArtLocator(checkout, payload, stderr);
     const std::filesystem::path workspace = workspaceOf(config, payload, checkout);
     const std::filesystem::path repo = payload ? unpackedSource(workspace) : *checkout;
+    writeHdArtLocator(checkout, payload, repo, stderr);
     const BuiltFrom from{workspace, payload ? payload->version : std::string(), utf8Path(config.disc)};
     if (!launcherBuilt(repo, from)) {
         printLine("The game is not built for this disc yet. Run Set Up again.");
@@ -533,8 +560,9 @@ int main(int argc, char **argv) {
             settle(1);
             SDL_Delay(20);
         }
-        for (const auto &[page, name] : {std::pair{Page::Disc, "live-disc"}, std::pair{Page::Tools, "live-tools"},
-                                         std::pair{Page::Options, "live-options"}}) {
+        for (const auto &[page, name] :
+             {std::pair{Page::Disc, "live-disc"}, std::pair{Page::Tools, "live-tools"},
+              std::pair{Page::Setup, "live-setup"}, std::pair{Page::Picture, "live-picture"}}) {
             app->setPage(page);
             settle(12);
             shoot(snapshotDir, name);
@@ -545,6 +573,13 @@ int main(int argc, char **argv) {
             app->showPreview(preview);
             settle(12);
             shoot(previewDir, previewName(preview));
+            const bool packPanel = preview == Preview::HdArtImport || preview == Preview::HdArtImportReplace ||
+                                   preview == Preview::HdArtExport || preview == Preview::HdArtPublishing;
+            if (packPanel && app->packScrollLeft() > 0.5f) {
+                std::fprintf(stderr, "FAIL: %s leaves %.0f px below the page\n", previewName(preview),
+                             app->packScrollLeft());
+                status = 1;
+            }
         }
         if (status == 0)
             std::printf("PASS: launcher preview drew every page\n");

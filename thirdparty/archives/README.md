@@ -82,9 +82,10 @@ The CI jobs in `.github/workflows/build.yml` build SDL into `$RUNNER_TEMP/sdl` w
 
 ## Not kept in this folder
 
+- **Real-ESRGAN for Linux.** `payload.py` downloads the official Ubuntu release zip, pinned by SHA-256, for the Linux x86-64 payload (`tools/upscaler` keeps only the Windows program and the models). The Linux ARM64 build compiles it from pinned source (`tools/upscaler/build-linux.sh`).
 - **FFmpeg.** `tools/launcher/payload.py` pins FFmpeg 7.1.5 by SHA-256, downloads it from ffmpeg.org, and builds it for Linux and macOS payloads as a shared library whose only codecs are the MPEG-2 decoder and parser. Release sources also publish FFmpeg's source tarball (`.github/workflows/release.yml`). Windows payloads carry no FFmpeg: PS2Recomp's `ps2xRuntime` CMake downloads a prebuilt FFmpeg from GitHub, pinned by SHA-256, when the Windows build runs.
 - **Microsoft tools.** The Visual Studio Build Tools (compiler and Windows SDK), which the launcher installs with winget (`tools/launcher/launcher_tools.cpp`), and the Visual C++ runtime that `release.yml` copies beside the Windows launcher from the runner. The exception is `vcomp140.dll`, the OpenMP runtime of the upscaler. It is Microsoft's file, so the repository does not keep it: `payload.py` takes it from the upscaler's release zip, pinned whole.
-- **Python and Pillow.** `payload.py` downloads python-build-standalone 3.12.15 (macOS and Linux), python.org's NuGet package of Python 3.12.10 (Windows), the Pillow 13.0.0 wheel from PyPI (Windows only), and CMake 4.4.4, Ninja 1.13.2 and pkgconf 3.0.7 wheels from PyPI.
+- **Python and Pillow.** `payload.py` downloads python-build-standalone 3.12.15 (macOS and Linux), python.org's NuGet package of Python 3.12.10 (Windows), the Pillow 13.0.0 wheels from PyPI (Windows and Linux x86-64, and Linux ARM64 when its upscaler is built), and CMake 4.4.4, Ninja 1.13.2 and pkgconf 3.0.7 wheels from PyPI.
 - **AppImage runtime.** `tools/appimage/build-appimage.sh` downloads type2-runtime (release 20251108) from GitHub and checks it against the pins in `tools/appimage/runtime.lock`.
 - **Git submodules.** `thirdparty/PS2Recomp`, `thirdparty/simde` and `thirdparty/imgui` are declared in `.gitmodules`, not kept as archives.
 

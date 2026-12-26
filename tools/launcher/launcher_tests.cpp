@@ -1,9 +1,11 @@
 // The launcher's parts that need no window: hashing, the ISO reader, the hash
 // database's JSON, build progress and version parsing, child processes, and
 // paths under a user folder whose name is not ASCII.
+#include "launcher_app.h"
 #include "launcher_cli.h"
 #include "launcher_iso.h"
 #include "launcher_json.h"
+#include "launcher_pack.h"
 #include "launcher_payload.h"
 #include "launcher_pipeline.h"
 #include "launcher_process.h"
@@ -31,6 +33,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -405,7 +408,7 @@ void pathLimits() {
     require(payloadFits(payload, repo, copy + 1u, error) && error.empty(), "a release whose longest copy just fits");
     require(!payloadFits(payload, repo, copy, error), "one whose longest copy is a character too long does not");
     require(error.find("need 1 more") != std::string::npos && error.find(pathUtf8(games)) != std::string::npos &&
-                error.find("Options") != std::string::npos,
+                error.find("Game folder") != std::string::npos,
             "and the game files folder is the one to change: " + error);
 
     // The launcher's own folder is: no folder for the game would help.
@@ -419,7 +422,7 @@ void pathLimits() {
     require((nearRepo / longest).native().size() < own, "this test's copies are the shorter paths");
     error.clear();
     require(!payloadFits(deepPayload, nearRepo, own, error) && error.find(pathUtf8(far)) != std::string::npos &&
-                error.find("Move") != std::string::npos && error.find("Options") == std::string::npos,
+                error.find("Move") != std::string::npos && error.find("Game folder") == std::string::npos,
             "the launcher's folder is the one to move: " + error);
 
     // The unpack itself: refused whole on Windows, before a file is copied.
@@ -430,7 +433,7 @@ void pathLimits() {
     error.clear();
     const Unpacked unpacked = unpackPayload(payload, unpackedSource(deep), {}, error);
     if (kPathLimit != 0u) {
-        require(unpacked == Unpacked::Failed && error.find("Options") != std::string::npos,
+        require(unpacked == Unpacked::Failed && error.find("Game folder") != std::string::npos,
                 "a folder too long for Windows is refused: " + error);
         require(!std::filesystem::exists(unpackedSource(deep), ec), "with nothing copied into it");
     } else {
@@ -1670,12 +1673,12 @@ void hdArtLocator() {
 
     // With one, the checkout's locator takes the system's Python, when this machine has one.
 #if defined(_WIN32)
-    const char *pythonName = "python.exe";
+    const char *pythonName = "python.exe", *upscalerName = "realesrgan-ncnn-vulkan.exe";
 #else
-    const char *pythonName = "python3";
+    const char *pythonName = "python3", *upscalerName = "realesrgan-ncnn-vulkan";
 #endif
     std::filesystem::create_directories(checkout / "tools" / "upscaler", ec);
-    std::ofstream(checkout / "tools" / "upscaler" / "realesrgan-ncnn-vulkan.exe") << "upscaler";
+    std::ofstream(checkout / "tools" / "upscaler" / upscalerName) << "upscaler";
     const std::filesystem::path python = findProgram(pythonName, joinedPath(extraToolDirs()));
     const HdArtTools result = writeHdArtTools(fresh, nullptr, checkout, error);
     if (python.empty()) {
@@ -1684,7 +1687,7 @@ void hdArtLocator() {
         require(result == HdArtTools::Written, "a checkout with its upscaler and a system Python writes: " + error);
         tools = locatorAt(fresh);
         require(tools.found && utf8Path(tools.python) == python &&
-                    utf8Path(tools.upscaler) == checkout / "tools" / "upscaler" / "realesrgan-ncnn-vulkan.exe" &&
+                    utf8Path(tools.upscaler) == checkout / "tools" / "upscaler" / upscalerName &&
                     utf8Path(tools.models) == checkout / "tools" / "upscaler" / "models" &&
                     utf8Path(tools.script) == checkout / "tools" / "hdtex" / "gerar_pacote.py" && tools.version.empty(),
                 "the system's Python, and the checkout's upscaler, models and script");
@@ -1692,6 +1695,281 @@ void hdArtLocator() {
     std::filesystem::remove_all(root, ec);
     // The folder's parent is created with it, so the parent goes too.
     std::filesystem::remove_all(unicodeFolder(), ec);
+}
+
+// Sets an environment variable for this process, in SDL's copy and in the C runtime's, which std::getenv reads.
+// An empty value unsets it.
+void setVariable(const char *name, const std::string &value) {
+    value.empty() ? SDL_unsetenv_unsafe(name) : SDL_setenv_unsafe(name, value.c_str(), 1);
+#if defined(_WIN32)
+    _putenv_s(name, value.c_str());
+#else
+    value.empty() ? unsetenv(name) : setenv(name, value.c_str(), 1);
+#endif
+}
+
+// The variable's value, or nothing when it is not set.
+std::optional<std::string> environmentValue(const char *name) {
+    const char *value = SDL_getenv_unsafe(name);
+    return value ? std::optional<std::string>(value) : std::nullopt;
+}
+
+// A release for the AppImage tests, under root/payload: a source tree, Python with Pillow, the upscaler and its models,
+// as payload.json names them. Written again on each call, so a second call is a newer release. The caller clears root.
+Payload testPayload(const std::filesystem::path &root, const std::string &version) {
+    const std::filesystem::path payloadDir = root / "payload";
+    std::error_code ec;
+    for (const char *dir : {"source/tools/hdtex", "fetch", "deps/lib/pkgconfig", "tools/python/bin",
+                            "tools/python/lib/python3.12/site-packages/PIL", "tools/cmake/bin", "tools/ninja/bin",
+                            "tools/pkgconf/bin", "tools/upscaler/models"})
+        std::filesystem::create_directories(payloadDir / dir, ec);
+    std::ofstream(payloadDir / "source" / "setup.py") << "# setup";
+    std::ofstream(payloadDir / "source" / "tools" / "hdtex" / "gerar_pacote.py") << "# script";
+    std::ofstream(payloadDir / "tools" / "python" / "bin" / "python3") << "python";
+    std::ofstream(payloadDir / "tools" / "python" / "lib" / "python3.12" / "site-packages" / "PIL" / "__init__.py")
+        << "# Pillow";
+    std::ofstream(payloadDir / "tools" / "upscaler" / "realesrgan-ncnn-vulkan") << "upscaler";
+    std::ofstream(payloadDir / "tools" / "upscaler" / "models" / "realesrgan-x4plus.bin") << "model";
+    std::ofstream(payloadDir / "tools" / "upscaler" / "models" / "realesrgan-x4plus.param") << "model";
+    std::ofstream(payloadDir / "payload.json", std::ios::trunc)
+        << "{\"version\": \"" + version + "\", \"platform\": \"test\", \"paths\": {\"source\": \"source\", "
+           "\"fetch\": \"fetch\", \"deps\": \"deps\", \"python\": \"tools/python/bin/python3\", "
+           "\"cmake\": \"tools/cmake/bin\", \"ninja\": \"tools/ninja/bin\", \"pkgconf\": \"tools/pkgconf/bin/pkgconf\", "
+           "\"recompiler\": \"\", \"upscaler\": \"tools/upscaler/realesrgan-ncnn-vulkan\"}, \"versions\": {}, "
+           "\"fetched\": []}";
+    std::string error;
+    const std::optional<Payload> payload = loadPayload(payloadDir, error);
+    require(payload && !payload->upscaler.empty(), "the test payload loads with its upscaler: " + error);
+    return *payload;
+}
+
+// An AppImage's release copies its HD art tools beside the unpacked source, and its locator names the copies: the
+// payload sits in the AppImage's mount, which goes away when the launcher closes. Without an AppImage nothing is
+// copied, and the locator names the payload, as before.
+void hdArtAppImageCopies() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-hdart-copies";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path payloadDir = root / "payload", games = root / "games";
+    const Payload payload = testPayload(root, "v4");
+
+    // APPIMAGE marks the run; the test sets it, and puts back what was there.
+    const char *oldAppImage = SDL_getenv_unsafe("APPIMAGE");
+    const std::optional<std::string> saved = oldAppImage ? std::optional<std::string>(oldAppImage) : std::nullopt;
+    std::string error;
+    const auto locatorAt = [](const std::filesystem::path &settingsFile) {
+        return dq8::hdart::locateTools(pathUtf8(settingsFile), "");
+    };
+
+    // Not an AppImage: nothing is copied, and the locator names the payload's own tools.
+    SDL_unsetenv_unsafe("APPIMAGE");
+    const std::filesystem::path plainRepo = games / "plain" / "DQ8Recomp-source";
+    const std::filesystem::path plainSettings = root / "plain" / "settings.ini";
+    require(unpackPayload(payload, plainRepo, {}, error) == Unpacked::Copied, "a plain unpack copies: " + error);
+    require(!std::filesystem::exists(hdArtToolsFolder(plainRepo), ec), "without an AppImage nothing is copied");
+    require(writeHdArtTools(plainSettings, &payload, {}, error, plainRepo) == HdArtTools::Written,
+            "without an AppImage the locator is written: " + error);
+    dq8::hdart::Tools tools = locatorAt(plainSettings);
+    require(tools.found && utf8Path(tools.python) == payload.python && utf8Path(tools.upscaler) == payload.upscaler &&
+                utf8Path(tools.models) == payload.models,
+            "and it names the payload's own Python, upscaler and models");
+
+    // An AppImage: the tools are copied beside the unpacked source, and the locator names the copies.
+    SDL_setenv_unsafe("APPIMAGE", "dq8-test.AppImage", 1);
+    const std::filesystem::path repo = games / "appimage" / "DQ8Recomp-source", copies = hdArtToolsFolder(repo);
+    const std::filesystem::path appSettings = root / "appimage" / "settings.ini";
+    const std::filesystem::path copiedPython = copies / "python" / "bin" / "python3";
+    const std::filesystem::path copiedUpscaler = copies / "upscaler" / "realesrgan-ncnn-vulkan";
+    require(writeHdArtTools(appSettings, &payload, {}, error, repo) == HdArtTools::NotConfigured &&
+                !std::filesystem::exists(appSettings.parent_path() / "hdart-tools.txt", ec),
+            "before the unpack there are no copies to name, so no locator is written");
+    require(unpackPayload(payload, repo, {}, error) == Unpacked::Copied,
+            "an AppImage's unpack copies the tools: " + error);
+    require(std::filesystem::is_regular_file(copiedPython, ec) &&
+                std::filesystem::is_regular_file(copies / "python" / "lib" / "python3.12" / "site-packages" / "PIL" /
+                                                     "__init__.py",
+                                                 ec) &&
+                std::filesystem::is_regular_file(copiedUpscaler, ec) &&
+                std::filesystem::is_regular_file(copies / "upscaler" / "models" / "realesrgan-x4plus.bin", ec),
+            "the Python with its packages, the upscaler and its models are copied");
+    require(unpackPayload(payload, repo, {}, error) == Unpacked::AlreadyThere,
+            "with the copies there, the same version is not copied again");
+
+    // Copies gone, as in a build made outside an AppImage: only they are copied again, and the source keeps its times.
+    const std::filesystem::path setup = repo / "setup.py";
+    const auto setupTime = std::filesystem::last_write_time(setup, ec);
+    std::filesystem::remove_all(copies, ec);
+    require(unpackPayload(payload, repo, {}, error) == Unpacked::Copied &&
+                std::filesystem::is_regular_file(copiedPython, ec) &&
+                std::filesystem::last_write_time(setup, ec) == setupTime,
+            "without its copies, the tools are copied alone, and the source is not copied again: " + error);
+
+    require(writeHdArtTools(appSettings, &payload, {}, error, repo) == HdArtTools::Written,
+            "an AppImage's locator is written: " + error);
+    tools = locatorAt(appSettings);
+    require(tools.found && utf8Path(tools.python) == copiedPython && utf8Path(tools.upscaler) == copiedUpscaler &&
+                utf8Path(tools.models) == copies / "upscaler" / "models" &&
+                utf8Path(tools.script) == repo / "tools" / "hdtex" / "gerar_pacote.py" && tools.version == "v4",
+            "the locator names the copies, and the script in the unpacked source");
+
+    // The payload goes, as the AppImage's mount does when the launcher closes: each path the locator names stays.
+    std::filesystem::remove_all(payloadDir, ec);
+    require(std::filesystem::is_regular_file(utf8Path(tools.python), ec) &&
+                std::filesystem::is_regular_file(utf8Path(tools.upscaler), ec) &&
+                std::filesystem::is_directory(utf8Path(tools.models), ec) &&
+                std::filesystem::is_regular_file(utf8Path(tools.script), ec),
+            "with the payload gone, every path the locator names is still there");
+
+    if (saved)
+        SDL_setenv_unsafe("APPIMAGE", saved->c_str(), 1);
+    else
+        SDL_unsetenv_unsafe("APPIMAGE");
+    std::filesystem::remove_all(root, ec);
+}
+
+// Item 5: a failed copy of the HD art tools leaves the unpack done, a cancel stops the copy, and the next unpack copies
+// them. The tools are optional, so their failure does not fail the unpack.
+void hdArtCopyOptional() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-hdart-optional";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const Payload payload = testPayload(root, "v5");
+    const std::optional<std::string> savedAppImage = environmentValue("APPIMAGE");
+    setVariable("APPIMAGE", "dq8-test.AppImage");
+    const std::filesystem::path repo = root / "games" / "DQ8Recomp-source", copies = hdArtToolsFolder(repo);
+    std::string error, problem;
+    // Once Python is copied, a folder where the upscaler's program goes makes that copy fail.
+    const auto block = [&](uint64_t, uint64_t) {
+        if (std::filesystem::exists(copies / "python", ec))
+            std::filesystem::create_directories(copies / "upscaler" / "realesrgan-ncnn-vulkan", ec);
+        return true;
+    };
+    require(unpackPayload(payload, repo, block, error, &problem) == Unpacked::Copied && !problem.empty() &&
+                !std::filesystem::exists(copies, ec) && std::filesystem::exists(repo / "setup.py", ec),
+            "a failed copy of the HD art tools leaves the unpack done, and no half copy");
+    // Once Python is copied, the copy is cancelled.
+    const auto cancel = [&](uint64_t, uint64_t) { return !std::filesystem::exists(copies / "python", ec); };
+    require(unpackPayload(payload, repo, cancel, error) == Unpacked::Failed && !std::filesystem::exists(copies, ec),
+            "a cancel stops the copy");
+    require(unpackPayload(payload, repo, {}, error) == Unpacked::Copied && hdArtCopies(payload, repo).ready,
+            "and the next unpack copies the tools: " + error);
+    setVariable("APPIMAGE", savedAppImage.value_or(""));
+    std::filesystem::remove_all(root, ec);
+}
+
+#if defined(__linux__)
+// Item 3: an update waits for a generator that runs from the copies, and removes nothing under it.
+void hdArtGeneratorInUse() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-hdart-running";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const Payload payload = testPayload(root, "v5");
+    const std::optional<std::string> savedAppImage = environmentValue("APPIMAGE");
+    setVariable("APPIMAGE", "dq8-test.AppImage");
+    const std::filesystem::path repo = root / "games" / "DQ8Recomp-source", copies = hdArtToolsFolder(repo);
+    std::string error;
+    require(unpackPayload(payload, repo, {}, error) == Unpacked::Copied, "the v5 unpack copies: " + error);
+    // A stand-in generator: a program in the copies that waits for a line on its input, as a generator waits for work.
+    const std::filesystem::path program = copies / "python" / "bin" / "python3";
+    std::ofstream(program, std::ios::trunc) << "#!/bin/sh\nread line\n";
+    std::filesystem::permissions(program, std::filesystem::perms::owner_exec, std::filesystem::perm_options::add, ec);
+    const std::string programPath = pathUtf8(program);
+    const char *argv[] = {programPath.c_str(), nullptr};
+    SDL_Process *running = SDL_CreateProcess(argv, true); // its stdin pipe keeps it waiting
+    const bool found = running && processRunningFrom(copies) != 0;
+    const Payload next = testPayload(root, "v6");
+    const bool refused = unpackPayload(next, repo, {}, error) == Unpacked::Failed &&
+                         std::filesystem::is_regular_file(program, ec) &&
+                         std::filesystem::is_regular_file(repo / "setup.py", ec);
+    // The stand-in ends before any check can stop the test, so no process is left behind.
+    if (running) {
+        SDL_KillProcess(running, true);
+        SDL_WaitProcess(running, true, nullptr);
+        SDL_DestroyProcess(running);
+    }
+    require(found, "the running generator is found");
+    require(refused, "an update waits for it, and removes nothing: " + error);
+    require(unpackPayload(next, repo, {}, error) == Unpacked::Copied, "then it updates: " + error);
+    setVariable("APPIMAGE", savedAppImage.value_or(""));
+    std::filesystem::remove_all(root, ec);
+}
+#endif
+
+// Items 1, 4 and 5 in the window's own code, with no window: the locator follows the folder in use, the HD art check
+// mark counts the folder with the page closed, and a built game plays without the HD art tools.
+void launcherHdArtState() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-hdart-window";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const Payload payload = testPayload(root, "v5");
+    // The window reads and writes its settings and launcher.ini: they go to this test's folder, not the player's.
+    const std::optional<std::string> savedAppImage = environmentValue("APPIMAGE"),
+                                     savedSettings = environmentValue("DQ8_SETTINGS_FILE"),
+                                     savedData = environmentValue("RECOMPLAUNCHER_DATA");
+    setVariable("APPIMAGE", "dq8-test.AppImage");
+    setVariable("DQ8_SETTINGS_FILE", pathUtf8(root / "settings.ini"));
+    setVariable("RECOMPLAUNCHER_DATA", pathUtf8(root / "data"));
+    const std::filesystem::path a = root / "a", b = root / "b", disc = root / "DQ8.iso";
+    std::string error;
+    for (const auto &ws : {a, b})
+        require(unpackPayload(payload, unpackedSource(ws), {}, error) == Unpacked::Copied,
+                "the unpack copies: " + error);
+    std::filesystem::create_directories(gamePath(unpackedSource(a)).parent_path(), ec);
+    std::filesystem::create_directories(extractedDisc(a), ec);
+    std::ofstream(gamePath(unpackedSource(a))) << "game";
+    std::ofstream(extractedDisc(a) / "SLUS_212.07") << "elf";
+    markBuilt(unpackedSource(a), {a, payload.version, disc});
+    LauncherConfig overrides;
+    overrides.workspace = pathUtf8(a);
+    overrides.disc = pathUtf8(disc);
+    std::filesystem::remove_all(hdArtToolsFolder(unpackedSource(a)), ec);
+    {
+        LauncherApp app({}, payload, nullptr, overrides);
+        require(app.buildFinished(), "a built game plays without the HD art tools");
+    }
+    require(installHdArtTools(payload, unpackedSource(a), {}, error), "the tools are copied on their own: " + error);
+    const auto python = [&] {
+        return utf8Path(dq8::hdart::locateTools(pathUtf8(root / "settings.ini"), "").python);
+    };
+    {
+        LauncherApp app({}, payload, nullptr, overrides);
+        require(python() == hdArtCopies(payload, unpackedSource(a)).python, "the locator names a's copies");
+        app.setWorkspace(pathUtf8(b));
+        require(python() == hdArtCopies(payload, unpackedSource(b)).python, "another folder rewrites it at once");
+        const std::filesystem::path group = extractedDisc(b) / "mods" / "textures" / "icons";
+        std::filesystem::create_directories(group, ec);
+        std::ofstream(group / "0123456789abcdef.png") << "png";
+        double now = 0.0;
+        app.update(now); // the HD art page is not open
+        require(app.pageDone(Page::HdArt), "the check mark does not wait for the page to be opened");
+        // A job that finishes with another page open: the folder is counted with no HD art page shown. The folder is
+        // new, so it is counted at once; then the generator writes its images and its status, which the job reads
+        // about once a second, on its own thread.
+        const std::filesystem::path other = root / "c";
+        const std::filesystem::path otherPackage = extractedDisc(other) / "mods" / "textures";
+        app.setWorkspace(pathUtf8(other));
+        app.setPage(Page::Play);
+        now += 10.0;
+        app.update(now);
+        require(!app.pageDone(Page::HdArt), "an empty folder with no job is not installed");
+        std::filesystem::create_directories(otherPackage / "icons", ec);
+        std::ofstream(otherPackage / "icons" / "0123456789abcdef.png") << "png";
+        std::filesystem::create_directories(otherPackage / "_trabalho", ec);
+        std::ofstream(otherPackage / "_trabalho" / "status.txt", std::ios::binary | std::ios::trunc)
+            << "version=1\nrecipe=2\nid=4\nstate=done\n";
+        // Each frame is three seconds after the last, so the count's two-second interval never holds the change back.
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!app.pageDone(Page::HdArt) && std::chrono::steady_clock::now() < until) {
+            now += 3.0;
+            app.update(now);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        require(app.pageDone(Page::HdArt), "a job that finishes with another page open is counted");
+    }
+    setVariable("APPIMAGE", savedAppImage.value_or(""));
+    setVariable("DQ8_SETTINGS_FILE", savedSettings.value_or(""));
+    setVariable("RECOMPLAUNCHER_DATA", savedData.value_or(""));
+    std::filesystem::remove_all(root, ec);
 }
 
 // The launcher reads a package's status with watchPackage, as it does at start. A finished pack that the generator
@@ -1716,6 +1994,376 @@ void hdArtOutdated() {
             "a pack made under recipe 1 is outdated");
     require(!outdatedFor("receita-atual", "version=1\nrecipe=2\nid=3\nstate=done\n"),
             "a pack made under the current recipe is not outdated");
+    std::filesystem::remove_all(root, ec);
+}
+
+// The HD art page's Status: each job's result has its own line, and a folder copied by hand counts as installed.
+void packStatusOf() {
+    using dq8::hdart::Snapshot;
+    using dq8::hdart::State;
+    const auto job = [](State state, bool outdated = false, uint64_t failed = 0) {
+        Snapshot snapshot;
+        snapshot.state = state;
+        snapshot.outdated = outdated;
+        snapshot.failed = failed;
+        return snapshot;
+    };
+    require(packStatus(0, job(State::None)) == PackStatus::NotInstalled, "an empty folder is not installed");
+    require(packStatus(0, job(State::Done)) == PackStatus::NotInstalled, "a finished job with no images is not installed");
+    require(packStatus(853, job(State::Done)) == PackStatus::InstalledCurrent, "a finished pack is current");
+    require(packStatus(853, job(State::Done, true)) == PackStatus::Outdated, "a pack under an older recipe is outdated");
+    require(packStatus(850, job(State::Done, false, 3)) == PackStatus::Missing, "failed images are missing");
+    require(packStatus(17, job(State::Running)) == PackStatus::Making, "a job still making images is Making");
+    require(packStatus(12, job(State::Error)) == PackStatus::Unfinished, "a failed job leaves an unfinished pack");
+    // A job that stopped reporting: gone when no generator holds it, still making while one does.
+    for (const State state : {State::Starting, State::Running, State::Cancelling}) {
+        Snapshot stalled = job(state);
+        stalled.interrupted = true;
+        require(packStatus(17, stalled) == PackStatus::Unfinished, "a dead job leaves an unfinished pack");
+        stalled.alive = true;
+        require(packStatus(17, stalled) == PackStatus::Making, "a hung job is still Making");
+    }
+
+    // Copied by hand: the image is there, and no job has written a status for it.
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-pack-status";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root / "icones", ec);
+    std::ofstream(root / "icones" / "0123456789abcdef.png", std::ios::binary) << "png";
+    const uint64_t images = dq8::hdart::countPackImages(dq8::hdart::pathToUtf8(root));
+    require(images == 1, "the image copied by hand is counted");
+    require(packStatus(images, Snapshot{}) == PackStatus::InstalledUnknown, "a pack copied by hand is installed");
+    std::filesystem::remove_all(root, ec);
+}
+
+// The pack script's lines, read the way the client reads them: progress and the counts with result=ok, or one
+// error= line. A line outside the contract changes nothing.
+void packLines() {
+    PackReport report;
+    readPackLine("progress=3/10", report);
+    require(report.done == 3 && report.total == 10 && !report.finished, "progress=3/10 is 3 of 10");
+    for (const char *line : {"images=853", "recipe=2", "recipe_state=older", "new=4", "same=800", "different=2",
+                             "skipped=1", "missing=46", "result=ok"})
+        readPackLine(line, report);
+    require(report.finished && report.images == 853 && report.recipe == 2 && report.recipeState == "older" &&
+                report.added == 4 && report.same == 800 && report.different == 2 && report.skipped == 1 &&
+                report.missing == 46,
+            "the counts and result=ok are read");
+
+    PackReport ignored;
+    for (const char *line : {"Traceback (most recent call last):", "progress=x/10", "progress=5", "images=-1",
+                             "images=12345678901234", "recipe_state=ancient", "result=maybe", "unknown=7", "", "="})
+        readPackLine(line, ignored);
+    require(ignored.done == 0 && ignored.total == 0 && !ignored.finished && ignored.images == 0 &&
+                ignored.recipeState.empty() && ignored.error.empty(),
+            "lines outside the contract change nothing");
+    readPackLine("error=The zip has no manifest (a=b).", ignored);
+    require(ignored.error == "The zip has no manifest (a=b).", "an error keeps its whole sentence, '=' included");
+
+    PackReport published;
+    readPackLine("stage=publish", published);
+    require(published.publishing && !published.finished && published.stray.empty(),
+            "stage=publish marks the publish stage, and is a line of the contract");
+    PackReport traced;
+    readPackLine("Traceback (most recent call last):", traced);
+    readPackLine("NotImplementedError: a zip feature this Python does not read", traced);
+    require(traced.stray == "NotImplementedError: a zip feature this Python does not read" && traced.error.empty() &&
+                traced.done == 0 && !traced.publishing,
+            "the last line outside the contract is kept as the stray line, and changes no count");
+}
+
+// Each exit code is one outcome. 0 and 1 also need the script's own last line, so a Python that dies with 1 is a
+// failure, not a refused zip.
+void packExitCodes() {
+    PackReport done, refused;
+    readPackLine("result=ok", done);
+    readPackLine("error=The zip is refused.", refused);
+    require(packOutcome(0, done) == PackOutcome::Done, "0 with result=ok is done");
+    require(packOutcome(0, PackReport{}) == PackOutcome::Failed, "0 without result=ok is a failure");
+    require(packOutcome(1, refused) == PackOutcome::Refused, "1 with an error line is a refused zip");
+    require(packOutcome(1, PackReport{}) == PackOutcome::Failed, "1 without one is a failure, not a refusal");
+    require(packOutcome(2, refused) == PackOutcome::Failed, "2 is a disk or permission failure");
+    require(packOutcome(3, PackReport{}) == PackOutcome::Busy, "3 is a folder in use");
+    require(packOutcome(4, PackReport{}) == PackOutcome::Cancelled, "4 is a cancelled run");
+    require(packOutcome(-1, PackReport{}) == PackOutcome::Failed && packOutcome(9, PackReport{}) == PackOutcome::Failed,
+            "any other code is a failure");
+}
+
+// The command line: the Python in isolated mode, then the script, the action and the folders, all as UTF-8. An
+// import names its mode, and no other action does.
+void packCommands() {
+    const PackTools tools{std::filesystem::path("python"), std::filesystem::path("tools") / "hdtex" / "pacote_zip.py"};
+    const std::filesystem::path folder = unicodeFolder() / "pacote", zip = unicodeFolder() / "pacote.zip";
+    const std::string script = pathUtf8(tools.script);
+    const std::vector<std::string> replaced =
+        packCommand(tools, PackRequest{PackAction::Import, folder, zip, PackImportMode::ReplaceAll});
+    require(replaced == std::vector<std::string>{"python", "-I", "-X", "utf8", script, "importar", "--pacote",
+                                                 pathUtf8(folder), "--zip", pathUtf8(zip), "--modo", "substituir"},
+            "an import that replaces, with the accented folders as UTF-8: " + pathUtf8(folder));
+    require(packCommand(tools, PackRequest{PackAction::Import, folder, zip}).back() == "completar",
+            "an import adds the missing images by default");
+    const std::vector<std::string> exported = packCommand(tools, PackRequest{PackAction::Export, folder, zip});
+    require(exported.size() == 10u && exported[5] == "exportar" && exported.back() == pathUtf8(zip),
+            "an export has no mode");
+    require(packCommand(tools, PackRequest{PackAction::Examine, folder, zip})[5] == "examinar",
+            "an examine names its action");
+}
+
+// The payload's Python and script, or nothing: a payload with no Python, or a folder with no script, finds nothing and
+// says what is missing.
+void packTools() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-pack-tools";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    Payload payload;
+    payload.python = root / "payload" / "tools" / "python" / "python.exe";
+    payload.source = root / "payload" / "source";
+    const std::filesystem::path script = payload.source / "tools" / "hdtex" / "pacote_zip.py";
+    std::filesystem::create_directories(script.parent_path(), ec);
+    std::filesystem::create_directories(payload.python.parent_path(), ec);
+    std::ofstream(script) << "# the script";
+    PackTools tools;
+    std::string error;
+    require(!findPackTools(&payload, root, tools, error) && error.find("Python") != std::string::npos,
+            "a payload with no Python finds nothing, and says so: " + error);
+    std::ofstream(payload.python) << "python";
+    require(findPackTools(&payload, root, tools, error) && tools.python == payload.python && tools.script == script,
+            "a payload's Python and script are the ones it carries: " + error);
+    std::filesystem::remove(script, ec);
+    require(!findPackTools(&payload, root, tools, error) && error.find("pacote_zip.py") != std::string::npos,
+            "a payload with no script names the script");
+    require(!findPackTools(nullptr, root / "checkout", tools, error) && !error.empty(),
+            "a checkout with no script finds nothing, with or without a system Python");
+    std::filesystem::remove_all(root, ec);
+}
+
+// The stand-in for the script, for packJobs: this program run as --pack-probe MODE CODE OUT ARGS... writes ARGS, one per
+// line, to OUT and prints them. Mode run exits with CODE. Mode wait exits with CODE once the cancel request in ARGS[0]
+// (the package folder) appears, or with 0 after thirty seconds. Mode ignore sleeps for a minute. Mode publish sleeps
+// for seven seconds, past the grace, then writes OUT.end and exits with CODE.
+int packProbe(int argc, char **argv) {
+    if (argc < 6)
+        return 2;
+    const std::string mode = argv[2];
+    const int code = std::atoi(argv[3]);
+    {
+        std::ofstream out(utf8Path(argv[4]), std::ios::binary | std::ios::trunc);
+        for (int i = 5; i < argc; ++i) {
+            out << argv[i] << '\n';
+            std::printf("%s\n", argv[i]);
+        }
+    }
+    std::fflush(stdout);
+    if (mode == "ignore") {
+        std::this_thread::sleep_for(std::chrono::seconds(60));
+        return 0;
+    }
+    if (mode == "publish") {
+        std::this_thread::sleep_for(std::chrono::seconds(7));
+        std::filesystem::path finished = utf8Path(argv[4]);
+        finished += ".end";
+        std::ofstream(finished) << "end\n";
+        return code;
+    }
+    if (mode == "wait") {
+        const std::filesystem::path request = utf8Path(argv[5]) / "_trabalho" / "cancelar-pacote";
+        for (int tick = 0; tick < 3000 && !std::filesystem::exists(request); ++tick)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return std::filesystem::exists(request) ? code : 0;
+    }
+    return code;
+}
+
+// Waits until the job's run has ended, a minute at most, and returns what it ended with.
+PackJob::Snapshot settled(const PackJob &job) {
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    PackJob::Snapshot shown = job.snapshot();
+    while (shown.running && std::chrono::steady_clock::now() < limit) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        shown = job.snapshot();
+    }
+    return shown;
+}
+
+// Waits until the job's run reports the publish stage, a minute at most, and says whether it did.
+bool waitForPublish(const PackJob &job) {
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (!job.snapshot().report.publishing && std::chrono::steady_clock::now() < limit)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return job.snapshot().report.publishing;
+}
+
+// The pack job, through packProbe in place of the script. Its lines and exit code come back as the outcome; the
+// arguments reach it unchanged, the accented folder too; a program that cannot start is a failed run; a second start
+// is refused; a request to stop is heeded, and a run that ignores it is killed; closing a job ends its run.
+void packJobs(const std::string &self) {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-pack-job";
+    const std::filesystem::path folder = unicodeFolder() / "pacote", out = root / "args.txt";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::remove_all(unicodeFolder(), ec);
+    std::filesystem::create_directories(root, ec);
+    const auto probeArgs = [&](const std::string &mode, const std::string &code, const std::vector<std::string> &lines) {
+        std::vector<std::string> args = {self, "--pack-probe", mode, code, pathUtf8(out), pathUtf8(folder)};
+        args.insert(args.end(), lines.begin(), lines.end());
+        return args;
+    };
+    std::string error;
+
+    {
+        PackJob job;
+        const std::vector<std::string> args = probeArgs(
+            "run", "0", {"progress=1/2", "progress=2/2", "images=2", "recipe=2", "recipe_state=current", "result=ok"});
+        require(job.start(args, ChildEnvironment{}, folder, error), "a run starts: " + error);
+        const PackJob::Snapshot shown = settled(job);
+        require(shown.ended && shown.outcome == PackOutcome::Done && shown.exitCode == 0 && shown.report.finished &&
+                    shown.report.done == 2 && shown.report.images == 2 && shown.report.recipeState == "current",
+                "its lines come back as the report: " + shown.error);
+        std::ifstream file(out, std::ios::binary);
+        std::vector<std::string> received;
+        for (std::string line; std::getline(file, line);)
+            received.push_back(line);
+        require(received.size() + 5u == args.size() && std::equal(received.begin(), received.end(), args.begin() + 5),
+                "every argument reaches the script unchanged, the accented folder too");
+    }
+
+    const auto settledRun = [&](const std::string &code, const std::vector<std::string> &lines) {
+        PackJob job;
+        std::string startError;
+        require(job.start(probeArgs("run", code, lines), ChildEnvironment{}, folder, startError),
+                "a run starts: " + startError);
+        return settled(job);
+    };
+    const PackJob::Snapshot refused = settledRun("1", {"error=The zip has no manifest."});
+    require(refused.outcome == PackOutcome::Refused && refused.exitCode == 1 &&
+                refused.report.error == "The zip has no manifest.",
+            "exit 1 with an error line is a refused zip");
+    require(settledRun("2", {"error=The disk is full."}).outcome == PackOutcome::Failed, "exit 2 is a failure");
+    require(settledRun("3", {"error=Another run holds the folder."}).outcome == PackOutcome::Busy,
+            "exit 3 is a folder in use");
+    require(settledRun("4", {"error=Cancelled."}).outcome == PackOutcome::Cancelled, "exit 4 is a cancelled run");
+    const std::string tracebackEnd = "NotImplementedError: a zip feature this Python does not read";
+    const PackJob::Snapshot traced = settledRun("1", {"Traceback (most recent call last):", tracebackEnd});
+    require(traced.outcome == PackOutcome::Failed && traced.report.error == tracebackEnd,
+            "a run that fails with no error= line gives its last line outside the contract as the reason: " +
+                traced.report.error);
+
+    {
+        PackJob job;
+        require(job.start({"dq8-no-such-python", "-I"}, ChildEnvironment{}, folder, error),
+                "a program that cannot start is accepted, and its run fails: " + error);
+        const PackJob::Snapshot shown = settled(job);
+        require(shown.ended && shown.outcome == PackOutcome::Failed && shown.exitCode == -1 &&
+                    shown.error.find("Could not start") != std::string::npos,
+                "and the run says it could not start: " + shown.error);
+    }
+
+    {
+        PackJob job;
+        require(job.start(probeArgs("wait", "4", {}), ChildEnvironment{}, folder, error),
+                "a run that waits for the request starts: " + error);
+        const auto began = std::chrono::steady_clock::now();
+        job.cancel();
+        const PackJob::Snapshot shown = settled(job);
+        require(shown.outcome == PackOutcome::Cancelled &&
+                    std::chrono::steady_clock::now() - began < std::chrono::seconds(10),
+                "a script that answers the request ends at once, as cancelled");
+        require(!std::filesystem::exists(folder / "_trabalho" / "cancelar-pacote", ec),
+                "and the request is removed when the run ends");
+    }
+
+    {
+        // A request left by an earlier run is removed when a new run starts, so it cannot stop this one.
+        std::filesystem::create_directories(folder / "_trabalho", ec);
+        std::ofstream(folder / "_trabalho" / "cancelar-pacote", std::ios::binary) << "old\n";
+        PackJob job;
+        require(job.start(probeArgs("ignore", "0", {}), ChildEnvironment{}, folder, error),
+                "a run starts over an old request: " + error);
+        require(!std::filesystem::exists(folder / "_trabalho" / "cancelar-pacote", ec),
+                "starting a run removes the request an earlier run left");
+    }
+
+    {
+        // From the publish stage on, no request to stop is written and the run is not killed: it ends as done.
+        PackJob job;
+        require(job.start(probeArgs("publish", "0", {"stage=publish", "result=ok"}), ChildEnvironment{}, folder, error),
+                "a run that publishes starts: " + error);
+        require(waitForPublish(job), "the publish stage is read");
+        job.cancel();
+        require(!std::filesystem::exists(folder / "_trabalho" / "cancelar-pacote", ec),
+                "a request to stop during publication is not written");
+        const PackJob::Snapshot shown = settled(job);
+        require(shown.outcome == PackOutcome::Done && shown.exitCode == 0,
+                "and the run is not killed, so it ends as done: " + shown.error);
+    }
+
+    {
+        // Closing the job during publication waits for the run to end, and the run is not killed.
+        std::filesystem::path finished = out;
+        finished += ".end";
+        std::filesystem::remove(finished, ec);
+        {
+            PackJob job;
+            require(job.start(probeArgs("publish", "0", {"stage=publish", "result=ok"}), ChildEnvironment{}, folder,
+                                error),
+                    "a run that publishes starts for the close: " + error);
+            require(waitForPublish(job), "the publish stage is read before the close");
+        }
+        require(std::filesystem::exists(finished, ec),
+                "closing the job waits for a publishing run, which is not killed");
+    }
+
+    {
+        PackJob job;
+        const std::vector<std::string> ignoring = probeArgs("ignore", "0", {});
+        require(job.start(ignoring, ChildEnvironment{}, folder, error), "a run that ignores requests starts: " + error);
+        require(!job.start(ignoring, ChildEnvironment{}, folder, error) && error.find("still running") != std::string::npos,
+                "a second start while a run goes is refused");
+        const auto began = std::chrono::steady_clock::now();
+        job.cancel();
+        const PackJob::Snapshot shown = settled(job);
+        const auto took = std::chrono::steady_clock::now() - began;
+        require(shown.outcome == PackOutcome::Cancelled && took >= std::chrono::seconds(4) &&
+                    took < std::chrono::seconds(30),
+                "a request that is ignored ends in a kill after the grace: " + shown.error);
+    }
+
+    {
+        const auto began = std::chrono::steady_clock::now();
+        {
+            PackJob job;
+            require(job.start(probeArgs("ignore", "0", {}), ChildEnvironment{}, folder, error),
+                    "a run starts for the close: " + error);
+        }
+        require(std::chrono::steady_clock::now() - began < std::chrono::seconds(30),
+                "closing a job with a run going returns once the run is killed");
+    }
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::remove_all(unicodeFolder(), ec);
+}
+
+// The real script, when this checkout has it and a Python can run it: a file that is not a zip is refused with exit 1
+// and one error line, and the package folder is left empty.
+void packScript(const std::filesystem::path &repo) {
+    PackTools tools;
+    std::string error;
+    if (!findPackTools(nullptr, repo, tools, error)) {
+        std::printf("note: the pack script was not run: %s\n", error.c_str());
+        return;
+    }
+    const std::filesystem::path root = unicodeFolder(), folder = root / "pacote", zip = root / "nao-e-zip.zip";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(folder, ec);
+    std::ofstream(zip, std::ios::binary) << "not a zip";
+    PackJob job;
+    require(job.start(packCommand(tools, PackRequest{PackAction::Examine, folder, zip}), ChildEnvironment{}, folder,
+                      error),
+            "the script starts: " + error);
+    const PackJob::Snapshot shown = settled(job);
+    require(shown.outcome == PackOutcome::Refused && shown.exitCode == 1 && !shown.report.error.empty(),
+            "a file that is not a zip is refused with one error line: " + shown.error);
+    require(std::filesystem::is_empty(folder, ec), "and the package folder stays empty");
     std::filesystem::remove_all(root, ec);
 }
 
@@ -2149,6 +2797,8 @@ int configureProbe(const std::string &repoText, const std::string &buildText) {
 } // namespace
 
 int main(int argc, char **argv) try {
+    if (argc > 4 && std::strcmp(argv[1], "--pack-probe") == 0)
+        return packProbe(argc, argv);
 #if defined(_WIN32)
     if (argc > 0 && std::filesystem::path(argv[0]).stem() == "taskkill")
         return taskkillProbe(argc, argv);
@@ -2206,7 +2856,19 @@ int main(int argc, char **argv) try {
     settingsUnderUnicodeFolder();
     compilerEnvironment();
     hdArtLocator();
+    hdArtAppImageCopies();
+    hdArtCopyOptional();
+#if defined(__linux__)
+    hdArtGeneratorInUse();
+#endif
+    launcherHdArtState();
     hdArtOutdated();
+    packStatusOf();
+    packCommands();
+    packLines();
+    packExitCodes();
+    packTools();
+    packJobs(argv[0]);
     programSearch();
     runtimeFolders();
     nativePrograms();
@@ -2219,6 +2881,7 @@ int main(int argc, char **argv) try {
 #endif
     if (argc > 2) {
         manifestDefaults(utf8Path(argv[1]));
+        packScript(utf8Path(argv[1]));
         frontEndRuns(argv[2]);
     }
     std::puts("PASS: launcher hashing, ISO reader, JSON, progress, compile costs, versions, child processes and "

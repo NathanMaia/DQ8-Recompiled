@@ -1,11 +1,13 @@
-// gs_hd_font on a synthetic atlas and on Dear ImGui's Roboto (path in argv[1]).
-// Covers measured ink boxes, glyph placement inside the box and the frame, the
-// copy path for uncertain or missing characters, refused palettes, a TTC, the
-// secondary font, index formats, region hashing, bad or missing fonts, the
-// width caps, the frame shift, region origins, corrupt cmap tables and the
-// loader's skipping of unusable files. Also the HUD atlas (gs_hd_hud): cell
-// tables, the set hash, measured boxes, the upscale, the text mask it uses, the
-// HUD font loader, and the 256 x 512 titles atlas (sizes, cells, colour).
+// gs_hd_font on a synthetic atlas, on Dear ImGui's Roboto (argv[1]) and on the
+// two Liberation fonts (argv[2] serif, argv[3] sans). Covers measured ink boxes,
+// glyph placement inside the box and the frame, the copy path for uncertain or
+// missing characters, refused palettes, a TTC, the secondary font, index
+// formats, region hashing, bad or missing fonts, the width caps, the frame
+// shift, region origins, corrupt cmap tables, the loader's skipping of unusable
+// files and its bundled fallback, and the symbols the bundled fonts lack. Also
+// the HUD atlas (gs_hd_hud): cell tables, the set hash, measured boxes, the
+// upscale, the text mask it uses, the HUD font loader, and the 256 x 512 titles
+// atlas (sizes, cells, colour).
 
 #include "gfx/gs/gs_hd_font.h"
 #include "gfx/gs/gs_hd_hud.h"
@@ -23,9 +25,8 @@
 #include <system_error>
 #include <vector>
 
-#if defined(_WIN32)
+// setenv and unsetenv on POSIX, _putenv_s on Windows.
 #include <stdlib.h>
-#endif
 
 namespace {
 
@@ -46,6 +47,15 @@ constexpr uint32_t kOutCellW = 88u;
 constexpr uint32_t kOutCellH = 104u;
 constexpr uint32_t kCols = dq8::gfx::kHdFontCols;
 constexpr uint32_t kRows = dq8::gfx::kHdFontRows;
+
+// Whether this build must have the Liberation fonts built in. It comes from the
+// platform, not from what the library returns: a Linux build without them is a
+// failure, and on Windows the built-in fonts are not compiled in at all.
+#if defined(__linux__)
+constexpr bool kBuiltinFontsExpected = true;
+#else
+constexpr bool kBuiltinFontsExpected = false;
+#endif
 
 int g_failures = 0;
 
@@ -71,6 +81,24 @@ void expectEq(const char *name, const char *field, uint64_t actual,
                     static_cast<unsigned long long>(expected));
         ++g_failures;
     }
+}
+
+// Sets or removes an environment variable for the loader's lookups. An empty
+// value removes it, which the loaders treat as unset.
+void setEnv(const char *name, const std::string &value) {
+#if defined(_WIN32)
+    _putenv_s(name, value.c_str());
+#else
+    if (value.empty())
+        unsetenv(name);
+    else
+        setenv(name, value.c_str(), 1);
+#endif
+}
+
+// Whether a font built into the binary is the same bytes as a file.
+bool sameBytes(std::span<const uint8_t> a, const std::vector<uint8_t> &b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
 }
 
 // ---------------------------------------------------------------------------
@@ -548,6 +576,61 @@ void testLoaderHandlesMissing() {
                 set.symbols.empty() ? "none" : "found");
 }
 
+// Symbols the game may draw that the Liberation fonts might lack. A character
+// without an outline keeps the game's original art, so these are listed, not
+// failed.
+constexpr char32_t kListedSymbols[] = {
+    U'\u2190', U'\u2191', U'\u2192', U'\u2193', // arrows
+    U'\u21D2',                                  // rightwards double arrow
+    U'\u266A', U'\u266B',                       // eighth and beamed notes
+    U'\u25CB', U'\u25CF',                       // white and black circles
+    U'\u25B2', U'\u25BC',                       // up and down triangles
+    U'\u25A1', U'\u25A0',                       // white and black squares
+    U'\u2606', U'\u2605',                       // white and black stars
+    U'\u203B',                                  // reference mark
+    U'\u25B3', U'\u25BD',                       // white up and down triangles
+};
+
+void listMissingSymbols(const char *font, const std::vector<uint8_t> &bytes) {
+    std::string missing;
+    for (char32_t cp : kListedSymbols) {
+        const dq8::gfx::HdFontTextMask m = dq8::gfx::hdFontTextMask(
+            bytes, std::u32string(1, cp), 0.0, 0.0, 10.0, 10.0, 16u, 16u);
+        if (!m.ok) {
+            char code[16];
+            std::snprintf(code, sizeof code, " U+%04X", static_cast<unsigned>(cp));
+            missing += code;
+        }
+    }
+    std::printf("bundled fonts: %s has no outline for:%s\n", font,
+                missing.empty() ? " none" : missing.c_str());
+}
+
+// The two Liberation fonts, given as arguments on every platform. Each must be
+// usable, and the copies built into a Linux binary must be the same files.
+void testBundledFonts(const std::vector<uint8_t> &serif,
+                      const std::vector<uint8_t> &sans) {
+    const char *name = "bundled fonts";
+    if (!dq8::gfx::hdFontUsable(serif))
+        fail(name, "LiberationSerif-Bold.ttf not usable");
+    if (!dq8::gfx::hdFontUsable(sans))
+        fail(name, "LiberationSans-Bold.ttf not usable");
+    const std::span<const uint8_t> builtinSerif =
+        dq8::gfx::hdFontBuiltinSerifBold();
+    const std::span<const uint8_t> builtinSans =
+        dq8::gfx::hdFontBuiltinSansBold();
+    if (kBuiltinFontsExpected && (builtinSerif.empty() || builtinSans.empty()))
+        fail(name, "Linux build without the built-in fonts");
+    if (!builtinSerif.empty() && !sameBytes(builtinSerif, serif))
+        fail(name, "built-in serif differs from LiberationSerif-Bold.ttf");
+    if (!builtinSans.empty() && !sameBytes(builtinSans, sans))
+        fail(name, "built-in sans differs from LiberationSans-Bold.ttf");
+    std::printf("bundled fonts: built-in %s\n",
+                builtinSerif.empty() ? "not compiled in" : "compiled in, same files");
+    listMissingSymbols("LiberationSerif-Bold.ttf", serif);
+    listMissingSymbols("LiberationSans-Bold.ttf", sans);
+}
+
 // Output columns with ink (alpha > 0) in cell (col, row), counted as a width.
 int inkWidth(const HdFontResult &r, uint32_t col, uint32_t row) {
     int lo = static_cast<int>(kOutCellW);
@@ -849,9 +932,12 @@ void testOriginAndLimits(const std::vector<uint8_t> &roboto) {
 }
 
 // Font files named in SystemRoot: a junk cambriab.ttf is skipped for the next
-// candidate, and a junk forced file gives no primary at all. Windows only.
-void testLoaderSkipsUnusable(const std::vector<uint8_t> &roboto) {
-#if defined(_WIN32)
+// candidate. The lookup joins the paths with backslashes, which Linux does not
+// read as separators, so that order runs on Windows only. On both platforms a
+// forced file is the only candidate (a junk one gives no primary), and with
+// nothing under SystemRoot Linux uses the bundled Liberation Serif Bold.
+void testLoaderSkipsUnusable(const std::vector<uint8_t> &roboto,
+                             const std::vector<uint8_t> &serif) {
     const char *name = "loader skip";
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / "dq8_hd_font_loader_test";
@@ -875,36 +961,53 @@ void testLoaderSkipsUnusable(const std::vector<uint8_t> &roboto) {
                    static_cast<std::streamsize>(roboto.size()));
     }
 
-    // Save the environment; an empty value removes a variable on Windows.
+    // Save the environment; an empty value removes a variable.
     const char *oldRoot = std::getenv("SystemRoot");
     const char *oldForced = std::getenv("DQ8_HD_FONT_FILE");
     const std::string savedRoot = oldRoot ? oldRoot : "";
     const std::string savedForced = oldForced ? oldForced : "";
 
-    _putenv_s("SystemRoot", dir.string().c_str());
-    _putenv_s("DQ8_HD_FONT_FILE", "");
+#if defined(_WIN32)
+    setEnv("SystemRoot", dir.string());
+    setEnv("DQ8_HD_FONT_FILE", "");
     const dq8::gfx::HdFontFileSet set = dq8::gfx::hdFontLoadFiles();
     if (set.primaryPath.empty() ||
         fs::path(set.primaryPath).filename().string() != "timesbd.ttf")
         fail(name, "junk cambriab.ttf was not skipped for timesbd.ttf");
     expectEq(name, "primary bytes", set.primary.size(), roboto.size());
-    expectEq(name, "symbols absent", set.symbols.size(), 0u);
+#else
+    std::printf("loader skip: candidate order under SystemRoot is Windows only\n");
+#endif
 
-    _putenv_s("DQ8_HD_FONT_FILE", (fonts / "cambriab.ttf").string().c_str());
+    // Nothing under SystemRoot. Windows has no primary; Linux uses the bundled
+    // Liberation Serif Bold, which must be the file given as argument.
+    setEnv("SystemRoot", (dir / "NoFonts").string());
+    setEnv("DQ8_HD_FONT_FILE", "");
+    const dq8::gfx::HdFontFileSet none = dq8::gfx::hdFontLoadFiles();
+    const std::span<const uint8_t> bundled = dq8::gfx::hdFontBuiltinSerifBold();
+    if (!kBuiltinFontsExpected) {
+        expectEq(name, "no fonts, primary bytes", none.primary.size(), 0u);
+    } else {
+        if (none.primaryPath != "<built-in>")
+            fail(name, "bundled serif not used when no system font serves");
+        if (!sameBytes(bundled, serif))
+            fail(name, "bundled serif differs from LiberationSerif-Bold.ttf");
+    }
+    expectEq(name, "no fonts, symbols absent", none.symbols.size(), 0u);
+
+    // A forced file is the only candidate: a junk one gives no primary, with or
+    // without the bundled font, so a bad DQ8_HD_FONT_FILE leaves the text empty.
+    setEnv("DQ8_HD_FONT_FILE", (fonts / "cambriab.ttf").string());
     expectEq(name, "forced junk primary",
              dq8::gfx::hdFontLoadFiles().primary.size(), 0u);
 
-    _putenv_s("DQ8_HD_FONT_FILE", (fonts / "timesbd.ttf").string().c_str());
+    setEnv("DQ8_HD_FONT_FILE", (fonts / "timesbd.ttf").string());
     expectEq(name, "forced usable primary",
              dq8::gfx::hdFontLoadFiles().primary.size(), roboto.size());
 
-    _putenv_s("DQ8_HD_FONT_FILE", savedForced.c_str());
-    _putenv_s("SystemRoot", savedRoot.c_str());
+    setEnv("DQ8_HD_FONT_FILE", savedForced);
+    setEnv("SystemRoot", savedRoot);
     fs::remove_all(dir, ec);
-#else
-    std::printf("loader skip: Windows only, not run here\n");
-    (void)roboto;
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1423,11 +1526,14 @@ void testHudThinStrokesKeepSetColour(const std::vector<uint8_t> &roboto) {
         fail(name, "block drawn in its own colour");
 }
 
-// A row of 191 inside text18 digit 0 does not change the set's colour, 255.
+// A row of 191 inside text18 digit 0 does not change the set's colour, 255. The
+// row lies over the glyph's own white, so the output must be the same as the
+// output of the atlas without the row.
 void testHudShadeRowKeepsSetColour(const std::vector<uint8_t> &roboto) {
     const char *name = "hud shade row";
     Rgba text = blankHudAtlas();
     paintText18Hud(text);
+    const Rgba plain = text;
     const hud::HdHudCell c = hud::hdHudCells(HudSet::Text18)[0];
     fillHud(text, c.x, c.y + 8u, c.x + c.w - 1u, c.y + 9u,
             hud::HdHudRgb{191u, 191u, 191u});
@@ -1440,14 +1546,16 @@ void testHudShadeRowKeepsSetColour(const std::vector<uint8_t> &roboto) {
     expectEq(name, "cell colour", m.cells[0].ink.r, 255u);
     const hud::HdHudResult r =
         hud::hdHudUpscale(HudSet::Text18, hudSource(text), roboto);
-    if (r.status != hud::HdHudStatus::Ok) {
+    const hud::HdHudResult ref =
+        hud::hdHudUpscale(HudSet::Text18, hudSource(plain), roboto);
+    if (r.status != hud::HdHudStatus::Ok || ref.status != hud::HdHudStatus::Ok) {
         fail(name, "upscale not Ok");
         return;
     }
     if (!cellHasColour(r, c, 255u))
         fail(name, "cell has no set colour");
-    if (cellHasColour(r, c, 191u))
-        fail(name, "row of 191 drawn in its own colour");
+    if (r.rgba != ref.rgba)
+        fail(name, "row of 191 changes the output");
 }
 
 // Whether the cell's full-alpha texels are mostly grey `set`: at least one, and
@@ -1572,8 +1680,13 @@ void testHudOutlineContinuous(const std::vector<uint8_t> &roboto) {
     }
 }
 
-void testHudLoader(const std::vector<uint8_t> &roboto) {
-#if defined(_WIN32)
+// The HUD loader: the first usable of seguisb, trebucbd and arialbd under
+// %SystemRoot%\Fonts, then the bundled Liberation Sans Bold. The candidate order
+// is Windows only (see testLoaderSkipsUnusable). On both platforms a forced file
+// is the only candidate, and with nothing under SystemRoot Linux uses the bundled
+// sans.
+void testHudLoader(const std::vector<uint8_t> &roboto,
+                   const std::vector<uint8_t> &sans) {
     const char *name = "hud loader";
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / "dq8_hd_hud_loader_test";
@@ -1591,39 +1704,54 @@ void testHudLoader(const std::vector<uint8_t> &roboto) {
         .write(reinterpret_cast<const char *>(roboto.data()),
                static_cast<std::streamsize>(roboto.size()));
 
-    // Save the environment; an empty value removes a variable on Windows.
+    // Save the environment; an empty value removes a variable.
     const char *oldRoot = std::getenv("SystemRoot");
     const char *oldForced = std::getenv("DQ8_HD_HUD_FONT_FILE");
     const std::string savedRoot = oldRoot ? oldRoot : "";
     const std::string savedForced = oldForced ? oldForced : "";
 
-    _putenv_s("SystemRoot", dir.string().c_str());
-    _putenv_s("DQ8_HD_HUD_FONT_FILE", "");
+#if defined(_WIN32)
+    setEnv("SystemRoot", dir.string());
+    setEnv("DQ8_HD_HUD_FONT_FILE", "");
     const hud::HdHudFontFile found = hud::hdHudLoadFont();
     if (found.bytes.size() != roboto.size() ||
         fs::path(found.path).filename().string() != "trebucbd.ttf")
         fail(name, "candidate order or unusable skip");
+#else
+    std::printf("hud loader: candidate order under SystemRoot is Windows only\n");
+#endif
 
-    _putenv_s("DQ8_HD_HUD_FONT_FILE", (fonts / "seguisb.ttf").string().c_str());
+    // Nothing under SystemRoot. Windows loads nothing; Linux uses the bundled
+    // Liberation Sans Bold, which must be the file given as argument.
+    setEnv("SystemRoot", (dir / "NoFonts").string());
+    setEnv("DQ8_HD_HUD_FONT_FILE", "");
+    const hud::HdHudFontFile bundled = hud::hdHudLoadFont();
+    const std::span<const uint8_t> builtin = dq8::gfx::hdFontBuiltinSansBold();
+    if (!kBuiltinFontsExpected) {
+        expectEq(name, "no fonts, bytes", bundled.bytes.size(), 0u);
+    } else {
+        if (bundled.path != "<built-in>")
+            fail(name, "bundled sans not used when no system font serves");
+        if (!sameBytes(builtin, sans))
+            fail(name, "bundled sans differs from LiberationSans-Bold.ttf");
+    }
+
+    // A forced path is the only candidate, so a junk or missing one loads
+    // nothing, with or without the bundled font.
+    setEnv("DQ8_HD_HUD_FONT_FILE", (fonts / "seguisb.ttf").string());
     expectEq(name, "forced junk bytes", hud::hdHudLoadFont().bytes.size(), 0u);
 
-    _putenv_s("DQ8_HD_HUD_FONT_FILE",
-              (fonts / "trebucbd.ttf").string().c_str());
+    setEnv("DQ8_HD_HUD_FONT_FILE", (fonts / "trebucbd.ttf").string());
     expectEq(name, "forced usable bytes", hud::hdHudLoadFont().bytes.size(),
              roboto.size());
 
-    // A forced path is the only candidate, so a missing one loads nothing.
-    _putenv_s("DQ8_HD_HUD_FONT_FILE", (fonts / "missing.ttf").string().c_str());
+    setEnv("DQ8_HD_HUD_FONT_FILE", (fonts / "missing.ttf").string());
     expectEq(name, "forced missing bytes", hud::hdHudLoadFont().bytes.size(),
              0u);
 
-    _putenv_s("DQ8_HD_HUD_FONT_FILE", savedForced.c_str());
-    _putenv_s("SystemRoot", savedRoot.c_str());
+    setEnv("DQ8_HD_HUD_FONT_FILE", savedForced);
+    setEnv("SystemRoot", savedRoot);
     fs::remove_all(dir, ec);
-#else
-    (void)roboto;
-    std::printf("hud loader skip: Windows only, not run here\n");
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1890,16 +2018,64 @@ void testHudTitlesColour(const std::vector<uint8_t> &roboto) {
         fail(name, "grey cell is not drawn in its own grey");
 }
 
+// The bundled fonts draw the HUD: Menu and Text18 with the sans, Titles with the
+// serif. Every cell of each set must come from the font, not from the game's art.
+void testHudBundledFonts(const std::vector<uint8_t> &serif,
+                         const std::vector<uint8_t> &sans) {
+    const char *name = "hud bundled fonts";
+    {
+        Rgba a = blankHudAtlas();
+        paintMenuHud(a);
+        const hud::HdHudResult r =
+            hud::hdHudUpscale(HudSet::Menu, hudSource(a), sans);
+        if (r.status != hud::HdHudStatus::Ok)
+            fail(name, "menu status not Ok");
+        expectEq(name, "menu font cells", countFontCells(r),
+                 hud::hdHudCells(HudSet::Menu).size());
+    }
+    {
+        Rgba t = blankHudAtlas();
+        paintText18Hud(t);
+        const hud::HdHudResult r =
+            hud::hdHudUpscale(HudSet::Text18, hudSource(t), sans);
+        if (r.status != hud::HdHudStatus::Ok)
+            fail(name, "text18 status not Ok");
+        expectEq(name, "text18 font cells", countFontCells(r),
+                 hud::hdHudCells(HudSet::Text18).size());
+    }
+    {
+        Rgba a = blankHudAtlas(512u);
+        paintTitlesHud(a);
+        const hud::HdHudResult r =
+            hud::hdHudUpscale(HudSet::Titles, hudSource(a, 512u), serif);
+        if (r.status != hud::HdHudStatus::Ok)
+            fail(name, "titles status not Ok");
+        expectEq(name, "titles font cells", countFontCells(r),
+                 hud::hdHudCells(HudSet::Titles).size());
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
-    if (argc < 2) {
-        std::printf("usage: dq8-hd-font-tests <Roboto-Medium.ttf>\n");
+    if (argc < 4) {
+        std::printf("usage: dq8-hd-font-tests <Roboto-Medium.ttf> "
+                    "<LiberationSerif-Bold.ttf> <LiberationSans-Bold.ttf>\n");
         return 1;
     }
     const std::vector<uint8_t> roboto = dq8::gfx::hdFontReadFile(argv[1]);
     if (roboto.empty()) {
         std::printf("FAIL: cannot read %s\n", argv[1]);
+        return 1;
+    }
+    const std::vector<uint8_t> serif = dq8::gfx::hdFontReadFile(argv[2]);
+    if (serif.empty()) {
+        std::printf("FAIL: cannot read %s\n", argv[2]);
+        return 1;
+    }
+    const std::vector<uint8_t> sans = dq8::gfx::hdFontReadFile(argv[3]);
+    if (sans.empty()) {
+        std::printf("FAIL: cannot read %s\n", argv[3]);
         return 1;
     }
 
@@ -1919,7 +2095,8 @@ int main(int argc, char **argv) {
     testSecondaryOnlyMatchesPrimary(roboto);
     testCorruptCmapRefused(roboto);
     testOriginAndLimits(roboto);
-    testLoaderSkipsUnusable(roboto);
+    testLoaderSkipsUnusable(roboto, serif);
+    testBundledFonts(serif, sans);
     testHudCellTables();
     testHudHashAndRecognise();
     testHudMeasureBoxes();
@@ -1929,11 +2106,12 @@ int main(int argc, char **argv) {
     testHudShadeRowKeepsSetColour(roboto);
     testHudWholeLightCellKeepsSetColour(roboto);
     testHudTextMask(roboto);
-    testHudLoader(roboto);
+    testHudLoader(roboto, sans);
     testHudTitlesCells();
     testHudTitlesSize(roboto);
     testHudTitlesUpscale(roboto);
     testHudTitlesColour(roboto);
+    testHudBundledFonts(serif, sans);
 
     if (g_failures != 0) {
         std::printf("hd-font: %d failure(s)\n", g_failures);

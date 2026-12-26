@@ -38,6 +38,9 @@ jobs:
           python3 tools/oracle/logdiff.py --self-test
           python3 -m unittest discover -s thirdparty/PS2Recomp/tools/tests -p 'test_*vu_*.py' -v
 
+      - name: Check the HD art pack script
+        run: python3 -B -m unittest discover -s tools/hdtex -p "test_pacote_zip.py" -v
+
       - name: Build and run launcher stub
         if: github.event.repository.private
         run: |

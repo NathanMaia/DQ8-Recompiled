@@ -143,12 +143,15 @@ add_executable(dq8-gs-2d-tests gs_2d_tests.cpp)
 target_link_libraries(dq8-gs-2d-tests PRIVATE dq8_gfx_gs)
 add_test(NAME gs-2d COMMAND dq8-gs-2d-tests)
 
-# The HD font is pure CPU. It is tested on a synthetic atlas and on the Roboto
-# font that ships with Dear ImGui; the font file is the test's argument.
+# The HD font is pure CPU. It is tested on a synthetic atlas, on the Roboto
+# font that ships with Dear ImGui and on the two Liberation fonts that Linux
+# builds embed. The font files are the test's arguments, in that order.
 add_executable(dq8-hd-font-tests hd_font_tests.cpp)
 target_link_libraries(dq8-hd-font-tests PRIVATE dq8_gfx_gs)
 add_test(NAME hd-font COMMAND dq8-hd-font-tests
-         "${DQ8_ROOT}/thirdparty/imgui/misc/fonts/Roboto-Medium.ttf")
+         "${DQ8_ROOT}/thirdparty/imgui/misc/fonts/Roboto-Medium.ttf"
+         "${DQ8_ROOT}/thirdparty/liberation-fonts/LiberationSerif-Bold.ttf"
+         "${DQ8_ROOT}/thirdparty/liberation-fonts/LiberationSans-Bold.ttf")
 
 # The HD texture pack core is pure CPU: region keys, PNG size and alpha rules,
 # the regioes.txt parser and the lookup. No device and no PNG decoder. The
@@ -176,6 +179,7 @@ if(TARGET dq8_gfx_sdlgpu)
     target_link_libraries(dq8-sdlgpu-raster-tests PRIVATE
         dq8_gfx_sdlgpu dq8_gfx_gs Threads::Threads)
     add_test(NAME sdlgpu-raster COMMAND dq8-sdlgpu-raster-tests)
+    set_tests_properties(sdlgpu-raster PROPERTIES TIMEOUT 300)
     add_executable(dq8-movie-upload-tests movie_upload_tests.cpp)
     target_link_libraries(dq8-movie-upload-tests PRIVATE dq8_gfx_sdlgpu)
     add_test(NAME movie-upload COMMAND dq8-movie-upload-tests)
@@ -197,9 +201,10 @@ if(TARGET dq8_gfx_sdlgpu)
 endif()
 
 if(TARGET dq8_ui)
-    # The HD art client's live tests run a stand-in for the generator. Only Windows runs the generator,
-    # so only Windows builds the stand-in and its live tests.
-    if(WIN32)
+    # The HD art client's live tests run a stand-in for the generator. Windows and Linux run the generator,
+    # so only they build the stand-in and its live tests. The live tests start processes and wait for them,
+    # so the test has a timeout of its own, longer than the 60 s the graphics jobs give each test.
+    if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(dq8-hdart-fake-generator hdart_fake_generator.cpp)
         add_executable(dq8-ui-tests ui_tests.cpp)
         target_link_libraries(dq8-ui-tests PRIVATE dq8_ui)
@@ -210,6 +215,7 @@ if(TARGET dq8_ui)
         target_link_libraries(dq8-ui-tests PRIVATE dq8_ui)
         add_test(NAME ui COMMAND dq8-ui-tests)
     endif()
+    set_tests_properties(ui PROPERTIES TIMEOUT 600)
     # The menu drawn off screen over a painted backdrop: every view in CI,
     # and PNGs of them with --out.
     add_executable(dq8-ui-preview

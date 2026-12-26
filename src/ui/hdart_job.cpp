@@ -1,6 +1,7 @@
 // The HD art generator's client: see hdart_job.h.
 #include "hdart_job.h"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
@@ -19,6 +20,18 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
+
+#if defined(__linux__)
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 namespace dq8::hdart {
@@ -210,17 +223,126 @@ bool lockHeld(const std::filesystem::path &lockFile) {
         UnlockFileEx(handle, 0, 1, 0, &overlapped);
     CloseHandle(handle);
     return locked == FALSE;
+#elif defined(__linux__)
+    // The generator takes the same flock on this file (tools/hdtex/trabalho.py). The probe takes it for an instant.
+    // O_RDWR: on NFS, flock is emulated with byte-range locks, and those need a descriptor open for writing.
+    const int fd = open(lockFile.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return false; // no lock file: no generator has taken it
+    const bool held = flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+    if (!held)
+        flock(fd, LOCK_UN);
+    close(fd);
+    return held;
 #else
     (void)lockFile;
     return false;
 #endif
 }
 
+#if defined(__linux__)
+// A process handle is the child's pid. The pid is not reused while the child is unreaped, so it names the same
+// child for as long as the handle is kept.
+void *processHandle(pid_t pid) {
+    return reinterpret_cast<void *>(static_cast<intptr_t>(pid));
+}
+pid_t processPid(void *process) {
+    return static_cast<pid_t>(reinterpret_cast<intptr_t>(process));
+}
+
+// Children of jobs this process stopped following while they still run. They are reaped once they exit, so none
+// stays a zombie. The list has its own lock; it is changed while the job's lock is held, never the other way round.
+std::mutex &abandonedMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+std::vector<pid_t> &abandonedPids() {
+    static std::vector<pid_t> pids;
+    return pids;
+}
+void abandonProcess(void *process) {
+    if (!process)
+        return;
+    std::lock_guard<std::mutex> lock(abandonedMutex());
+    abandonedPids().push_back(processPid(process));
+}
+void reapAbandoned() {
+    std::lock_guard<std::mutex> lock(abandonedMutex());
+    auto &pids = abandonedPids();
+    for (auto it = pids.begin(); it != pids.end();) {
+        const pid_t done = waitpid(*it, nullptr, WNOHANG);
+        it = done == 0 ? it + 1 : pids.erase(it);
+    }
+}
+
+// True when the process runs this job's generator: its command line names the configured script and, after
+// --id, the job's id. The id is the job's start time in milliseconds, so no other process can pass for it.
+bool isGeneratorCommand(pid_t pid, const std::string &script, uint64_t id) {
+    std::ifstream file("/proc/" + std::to_string(pid) + "/cmdline", std::ios::binary);
+    if (!file)
+        return false;
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    std::vector<std::string> args;
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = text.find('\0', start);
+        if (end == std::string::npos)
+            end = text.size();
+        args.push_back(text.substr(start, end - start));
+        start = end + 1;
+    }
+    const std::string idText = std::to_string(id);
+    const bool named = std::find(args.begin(), args.end(), script) != args.end();
+    bool withId = false;
+    for (size_t i = 0; i + 1 < args.size(); ++i)
+        withId = withId || (args[i] == "--id" && args[i + 1] == idText);
+    return named && withId;
+}
+
+// Ends the process group led by pid. setsid made the generator the leader, so the upscaler it started goes too.
+// Zero when it is ended or was already gone; otherwise the errno.
+int endGenerator(pid_t pid) {
+    const bool group = getpgid(pid) == pid;
+    if (kill(group ? -pid : pid, SIGKILL) == 0 || errno == ESRCH)
+        return 0;
+    return errno;
+}
+
+// close_range (Linux 5.9) and its flag (5.11) may be missing from older headers.
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC (1U << 2)
+#endif
+
+// Sets close-on-exec on every descriptor from 3 up, so the generator inherits only 0 to 2. It runs in the child
+// after fork and before exec, so it makes only system calls. Without close_range each descriptor up to limit is
+// marked on its own.
+void closeOnExecAboveStderr(int limit) {
+    if (syscall(SYS_close_range, 3u, ~0u, CLOSE_RANGE_CLOEXEC) == 0)
+        return;
+    for (int fd = 3; fd < limit; ++fd)
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+}
+
+// Polls the lock for up to ms milliseconds, and returns once it is free or the time has passed.
+void waitUntilUnlocked(const std::filesystem::path &lockFile, uint64_t ms) {
+    for (uint64_t waited = 0; lockHeld(lockFile) && waited < ms; waited += 10)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+}
+#else
+void reapAbandoned() {}
+#endif
+
 // The files a generator inherits: NUL for its input, and the log for its output and its errors.
 struct GeneratorFiles {
 #if defined(_WIN32)
     HANDLE input = INVALID_HANDLE_VALUE;
     HANDLE output = INVALID_HANDLE_VALUE;
+#elif defined(__linux__)
+    int input = -1;
+    int output = -1;
 #endif
 };
 
@@ -235,6 +357,13 @@ void closeGeneratorFiles(GeneratorFiles &files) {
         CloseHandle(files.output);
     files.input = INVALID_HANDLE_VALUE;
     files.output = INVALID_HANDLE_VALUE;
+#elif defined(__linux__)
+    if (files.input >= 0)
+        close(files.input);
+    if (files.output >= 0)
+        close(files.output);
+    files.input = -1;
+    files.output = -1;
 #else
     (void)files;
 #endif
@@ -266,10 +395,41 @@ LogOpen openGeneratorFiles(const std::string &logPath, GeneratorFiles &files, st
         return LogOpen::Failed;
     }
     return LogOpen::Opened;
+#elif defined(__linux__)
+    // The log is opened without truncating it and locked; only then is it emptied. A generator still holding the
+    // lock (one started a moment ago) makes this Busy. The upscaler a generator starts gets pipes, not the log, so
+    // it inherits neither the log nor the lock.
+    files.input = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (files.input < 0) {
+        error = "Could not open /dev/null (error " + std::to_string(errno) + ").";
+        return LogOpen::Failed;
+    }
+    files.output = open(logPath.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (files.output < 0) {
+        const int code = errno;
+        closeGeneratorFiles(files);
+        error = "Could not open " + logPath + " (error " + std::to_string(code) + ").";
+        return LogOpen::Failed;
+    }
+    if (flock(files.output, LOCK_EX | LOCK_NB) != 0) {
+        const int code = errno;
+        closeGeneratorFiles(files);
+        if (code == EWOULDBLOCK)
+            return LogOpen::Busy;
+        error = "Could not lock " + logPath + " (error " + std::to_string(code) + ").";
+        return LogOpen::Failed;
+    }
+    if (ftruncate(files.output, 0) != 0) {
+        const int code = errno;
+        closeGeneratorFiles(files);
+        error = "Could not empty " + logPath + " (error " + std::to_string(code) + ").";
+        return LogOpen::Failed;
+    }
+    return LogOpen::Opened;
 #else
     (void)logPath;
     (void)files;
-    error = "The HD art generator runs on Windows only.";
+    error = "The HD art generator runs on Windows and Linux only.";
     return LogOpen::Failed;
 #endif
 }
@@ -280,14 +440,16 @@ bool writeCancelRequest(const std::filesystem::path &work) {
     return static_cast<bool>(request);
 }
 
-// Starts the generator with `command` in `workDir`: no console, no input, its output in the log, at
-// below normal priority. Only the two files it needs are inherited, and nothing waits for it, so it
-// runs on when this process ends. Returns its process handle, which the caller closes. The files are
-// closed here whatever happens. The program is checked first: a file that is not a Windows program makes
-// Windows show a dialog, instead of CreateProcessW failing.
-void *launchGenerator(const std::string &program, const std::string &command, const std::string &workDir,
-                      GeneratorFiles &files, std::string &error) {
+// Starts the generator with args in `workDir`: no console, no input, its output in the log, at below normal
+// priority. Only the two files it needs are inherited, and nothing waits for it, so it runs on when this process
+// ends. Returns its process handle, which the caller closes. The files are closed here whatever happens. The
+// program is checked first: on Windows a file that is not a Windows program makes Windows show a dialog, instead
+// of CreateProcessW failing.
+void *launchGenerator(const std::vector<std::string> &args, const std::string &workDir, GeneratorFiles &files,
+                      std::string &error) {
 #if defined(_WIN32)
+    const std::string program = args[0];
+    const std::string command = commandLine(args);
     error = executableProblem(program);
     if (!error.empty()) {
         closeGeneratorFiles(files);
@@ -342,12 +504,99 @@ void *launchGenerator(const std::string &program, const std::string &command, co
     }
     CloseHandle(process.hThread);
     return process.hProcess;
+#elif defined(__linux__)
+    error = executableProblem(args[0]);
+    if (!error.empty()) {
+        closeGeneratorFiles(files);
+        return nullptr;
+    }
+    // Everything the child needs is prepared here. After fork only async-signal-safe calls run.
+    std::vector<char *> argv;
+    argv.reserve(args.size() + 1);
+    for (const std::string &arg : args)
+        argv.push_back(const_cast<char *>(arg.c_str()));
+    argv.push_back(nullptr);
+    sigset_t noSignals;
+    sigemptyset(&noSignals);
+    // reports carries the child's errno when it fails before exec. Its write end closes on a successful exec.
+    int reports[2] = {-1, -1};
+    if (pipe2(reports, O_CLOEXEC) != 0) {
+        error = "Could not create a pipe for the generator (error " + std::to_string(errno) + ").";
+        closeGeneratorFiles(files);
+        return nullptr;
+    }
+    // Copies from descriptor 3 up, so the child's dup2 onto 0, 1 and 2 cannot overwrite one of them.
+    const int input = fcntl(files.input, F_DUPFD_CLOEXEC, 3);
+    const int output = fcntl(files.output, F_DUPFD_CLOEXEC, 3);
+    const int copyError = errno;
+    closeGeneratorFiles(files);
+    if (input < 0 || output < 0) {
+        if (input >= 0)
+            close(input);
+        if (output >= 0)
+            close(output);
+        close(reports[0]);
+        close(reports[1]);
+        error = "Could not prepare the generator's files (error " + std::to_string(copyError) + ").";
+        return nullptr;
+    }
+    // The highest descriptor the child marks close-on-exec, up to 65536. 1024 is the usual soft limit when it is unknown.
+    rlimit rl{1024, 1024};
+    getrlimit(RLIMIT_NOFILE, &rl);
+    const int limit = static_cast<int>(std::min<rlim_t>(rl.rlim_cur, 65536));
+    const pid_t pid = fork();
+    if (pid < 0) {
+        const int forkError = errno;
+        close(input);
+        close(output);
+        close(reports[0]);
+        close(reports[1]);
+        error = "Could not start the generator (error " + std::to_string(forkError) + ").";
+        return nullptr;
+    }
+    if (pid == 0) {
+        // The child. Until exec only async-signal-safe calls run, and a failure is reported through reports.
+        // setpriority is not on POSIX's list, but in glibc and musl it is a plain system call with no lock.
+        setpriority(PRIO_PROCESS, 0, 10);
+        int reason = 0;
+        if (setsid() < 0) {
+            reason = errno;
+        } else if (dup2(input, 0) < 0 || dup2(output, 1) < 0 || dup2(output, 2) < 0) {
+            reason = errno;
+        } else if (chdir(workDir.c_str()) != 0) {
+            reason = errno;
+        } else {
+            closeOnExecAboveStderr(limit);
+            sigprocmask(SIG_SETMASK, &noSignals, nullptr);
+            execve(argv[0], argv.data(), environ);
+            reason = errno;
+        }
+        const ssize_t reported = write(reports[1], &reason, sizeof reason);
+        (void)reported;
+        _exit(127);
+    }
+    close(input);
+    close(output);
+    close(reports[1]);
+    int reason = 0;
+    ssize_t got = 0;
+    do {
+        got = read(reports[0], &reason, sizeof reason);
+    } while (got < 0 && errno == EINTR);
+    close(reports[0]);
+    if (got == 0)
+        return processHandle(pid); // the pipe closed at exec: the generator runs
+    if (got != static_cast<ssize_t>(sizeof reason))
+        reason = EIO;
+    while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+    }
+    error = "Could not start the generator (error " + std::to_string(reason) + ": " + std::strerror(reason) + ").";
+    return nullptr;
 #else
-    (void)program;
-    (void)command;
+    (void)args;
     (void)workDir;
     (void)files;
-    error = "The HD art generator runs on Windows only.";
+    error = "The HD art generator runs on Windows and Linux only.";
     return nullptr;
 #endif
 }
@@ -363,6 +612,21 @@ bool processExited(void *process, uint32_t &code) {
     CloseHandle(handle);
     code = static_cast<uint32_t>(exitCode);
     return true;
+#elif defined(__linux__)
+    int status = 0;
+    pid_t done = 0;
+    do {
+        done = waitpid(processPid(process), &status, WNOHANG);
+    } while (done < 0 && errno == EINTR);
+    if (done == 0)
+        return false;
+    if (done < 0)
+        code = 1; // gone without a status: an error, as a generator that exits with 1
+    else if (WIFEXITED(status))
+        code = static_cast<uint32_t>(WEXITSTATUS(status));
+    else
+        code = 128 + static_cast<uint32_t>(WTERMSIG(status)); // ended by a signal, as a shell reports it
+    return true;
 #else
     (void)process;
     (void)code;
@@ -370,11 +634,13 @@ bool processExited(void *process, uint32_t &code) {
 #endif
 }
 
-// Closing the handle does not stop the process.
+// Closing the handle does not stop the process. On Linux the child is kept until it exits, so it is reaped then.
 void closeProcess(void *process) {
 #if defined(_WIN32)
     if (process)
         CloseHandle(static_cast<HANDLE>(process));
+#elif defined(__linux__)
+    abandonProcess(process);
 #else
     (void)process;
 #endif
@@ -448,6 +714,30 @@ std::string pathToUtf8(const std::filesystem::path &path) {
 #endif
 }
 
+uint64_t countPackImages(const std::string &packageDir) {
+    namespace fs = std::filesystem;
+    uint64_t count = 0;
+    if (packageDir.empty())
+        return count;
+    std::error_code error;
+    for (fs::directory_iterator group(pathFromUtf8(packageDir), error); !error && group != fs::directory_iterator();
+         group.increment(error)) {
+        std::error_code inner;
+        const std::string groupName = pathToUtf8(group->path().filename());
+        if (groupName.empty() || groupName.front() == '_' || !group->is_directory(inner))
+            continue;
+        for (fs::directory_iterator file(group->path(), inner); !inner && file != fs::directory_iterator();
+             file.increment(inner)) {
+            const std::string name = pathToUtf8(file->path().filename());
+            std::error_code entry;
+            if (name.size() == 20u && name.find_first_not_of("0123456789abcdef") == 16u &&
+                name.compare(16u, 4u, ".png") == 0 && file->is_regular_file(entry))
+                ++count;
+        }
+    }
+    return count;
+}
+
 Tools locateTools(const std::string &settingsPath, const std::string &envPath) {
     Tools tools;
     std::filesystem::path file;
@@ -481,9 +771,9 @@ Tools locateTools(const std::string &settingsPath, const std::string &envPath) {
 }
 
 std::string toolsProblem(const Tools &tools) {
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__linux__)
     (void)tools;
-    return "The HD art generator runs on Windows only.";
+    return "The HD art generator runs on Windows and Linux only.";
 #else
     if (!tools.found)
         return "hdart-tools.txt was not found beside settings.ini, and DQ8_HDART_TOOLS names none.";
@@ -509,9 +799,16 @@ std::string toolsProblem(const Tools &tools) {
 }
 
 std::string executableProblem(const std::string &path) {
-#if !defined(_WIN32)
+#if defined(__linux__)
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(pathFromUtf8(path), ec))
+        return "The generator's python is missing: " + path;
+    if (access(path.c_str(), X_OK) != 0)
+        return "The generator's python is not executable (no execute permission): " + path;
+    return std::string();
+#elif !defined(_WIN32)
     (void)path;
-    return "The HD art generator runs on Windows only.";
+    return "The HD art generator runs on Windows and Linux only.";
 #else
     DWORD type = 0;
     if (!GetBinaryTypeW(utf8ToWide(path).c_str(), &type)) {
@@ -542,6 +839,15 @@ std::string commandLine(const std::vector<std::string> &args) {
         line += quoteArgument(args[i]);
     }
     return line;
+}
+
+std::string manualStopHint() {
+#if defined(_WIN32)
+    return " To stop it by hand, end python.exe in Task Manager; the images already made are kept.";
+#else
+    return " To stop it by hand, end both its python and its realesrgan-ncnn-vulkan processes "
+           "(for example in your system monitor); the images already made are kept.";
+#endif
 }
 
 bool isWorking(State state) {
@@ -673,6 +979,7 @@ bool HdArtJob::start(const std::string &dataDir, const std::string &packageDir, 
     }
     const std::string workUtf8 = pathToUtf8(work);
     const uint64_t now = clockMs();
+    reapAbandoned();
 
     // A job this process already follows, and that is alive, is not started again.
     {
@@ -709,9 +1016,8 @@ bool HdArtJob::start(const std::string &dataDir, const std::string &packageDir, 
     std::filesystem::remove(work / kStatusFile, ec);
     std::filesystem::remove(work / kCancelFile, ec);
     const uint64_t id = newId();
-    const std::string command =
-        commandLine(generatorArguments(tools_, pathToUtf8(data), pathToUtf8(package), id));
-    void *process = launchGenerator(tools_.python, command, workUtf8, files, error);
+    const std::vector<std::string> args = generatorArguments(tools_, pathToUtf8(data), pathToUtf8(package), id);
+    void *process = launchGenerator(args, workUtf8, files, error);
     if (!process)
         return false;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -779,9 +1085,95 @@ bool HdArtJob::cancel() {
 }
 
 bool HdArtJob::forceStop(std::string &error) {
-#if !defined(_WIN32)
-    error = "The HD art generator runs on Windows only.";
+#if !defined(_WIN32) && !defined(__linux__)
+    error = "The HD art generator runs on Windows and Linux only.";
     return false;
+#elif defined(__linux__)
+    // The job as the client shows it, read under the lock. Nothing is ended unless it is still this job.
+    std::string folder;
+    Status last;
+    uint64_t generation = 0;
+    bool stalled = false;
+    // This client's own generator, while its child is unreaped. With no pid in its status yet, it is ended
+    // without the lock check, as on Windows.
+    pid_t ownPid = 0;
+    bool silentOwn = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        folder = work_;
+        last = last_;
+        generation = generation_;
+        stalled = heartbeat_.stalled(clockMs());
+        if (process_) {
+            ownPid = processPid(process_);
+            silentOwn = last_.pid == 0 && ownId_ != 0 && last_.id == ownId_;
+        }
+    }
+    const std::string byHand = manualStopHint();
+    if (folder.empty() || !isWorking(last.state)) {
+        error = "No job is working, so there is nothing to stop.";
+        return false;
+    }
+    if (!stalled) {
+        error = "The generator is still reporting, so it is left running.";
+        return false;
+    }
+    const std::filesystem::path work = pathFromUtf8(folder);
+    pid_t pid = ownPid;
+    if (!silentOwn) {
+        if (!lockHeld(work / kLockFile)) {
+            error = "The generator is not running: its lock is free.";
+            return false;
+        }
+        if (last.pid == 0 || last.pid > 0x7FFFFFFFu) {
+            error = "The generator does not say which process it is." + byHand;
+            return false;
+        }
+        pid = static_cast<pid_t>(last.pid);
+        // Ended only when it is confirmed: this client's own generator, or one whose command line is this job's.
+        if (pid != ownPid && !isGeneratorCommand(pid, tools_.script, last.id)) {
+            error = "Process " + std::to_string(pid) + " is not the generator's python, so it is left running.";
+            return false;
+        }
+    }
+    // The reading above may be a second old. The status is read again, and it must still be the one that
+    // stalled: the same job, process and beat, in a working state.
+    Status fresh;
+    if (readStatus(work, fresh)) {
+        if (!fresh.hasState || !isWorking(fresh.state) || fresh.id != last.id || fresh.pid != last.pid) {
+            error = "The job changed while it was being stopped, so it is left running.";
+            return false;
+        }
+        if (fresh.beat != last.beat) {
+            error = "The generator is still reporting, so it is left running.";
+            return false;
+        }
+    } else if (!silentOwn) {
+        error = "The generator's status could not be read, so it is left running." + byHand;
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // The reader thread reaps this client's child under this lock. When the target is that child, it must still
+        // be the process held, or its pid may already belong to another process.
+        const bool ownTarget = ownPid != 0 && pid == ownPid;
+        const bool sameProcess = !ownTarget || (process_ && processPid(process_) == ownPid);
+        if (generation != generation_ || last_.id != last.id || last_.pid != last.pid || last_.beat != last.beat ||
+            !sameProcess) {
+            error = "The job changed while it was being stopped, so it is left running.";
+            return false;
+        }
+        const int failure = endGenerator(pid);
+        if (failure != 0) {
+            error = "Could not end process " + std::to_string(pid) + " (error " + std::to_string(failure) + ")." +
+                    byHand;
+            return false;
+        }
+        stopForced_ = true;
+    }
+    // The process ends at once; waiting here means the lock is free when this returns.
+    waitUntilUnlocked(work / kLockFile, 3000);
+    return true;
 #else
     // The job as the client shows it, read under the lock. Nothing is ended unless it is still this job.
     std::string folder;
@@ -810,8 +1202,7 @@ bool HdArtJob::forceStop(std::string &error) {
             }
         }
     }
-    const std::string byHand =
-        " To stop it by hand, end python.exe in Task Manager; the images already made are kept.";
+    const std::string byHand = manualStopHint();
     if (folder.empty() || !isWorking(last.state)) {
         error = "No job is working, so there is nothing to stop.";
         return false;
@@ -910,6 +1301,7 @@ Snapshot HdArtJob::snapshot() const {
 void HdArtJob::watch() {
     std::unique_lock<std::mutex> lock(mutex_);
     while (!stop_) {
+        reapAbandoned();
         const std::string folder = work_;
         if (!folder.empty()) {
             const uint64_t generation = generation_;

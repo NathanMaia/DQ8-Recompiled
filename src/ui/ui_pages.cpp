@@ -9,10 +9,14 @@
 #include <imgui_internal.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iterator>
 #include <optional>
 #include <string>
 
@@ -21,8 +25,8 @@ namespace {
 using gfx::PadInput;
 
 constexpr const char *kTimes = "\xC3\x97"; // U+00D7, spelled out for compilers without /utf-8
-constexpr const char *kPageNames[] = {"Display", "Sound", "Controls", "Interface"};
-constexpr Icon kPageIcons[] = {Icon::Display, Icon::Sound, Icon::Controls, Icon::Interface};
+constexpr Icon kPageIcons[] = {Icon::Display, Icon::Gear, Icon::Folder, Icon::Sound, Icon::Controls, Icon::Interface};
+static_assert(std::size(kPageIcons) == static_cast<size_t>(SettingsPage::Count));
 constexpr const char *kProjectUrl = "https://github.com/NathanMaia/DQ8-Recompiled";
 constexpr const char *kIssuesUrl = "https://github.com/NathanMaia/DQ8-Recompiled/issues";
 
@@ -142,6 +146,71 @@ bool splitCounts(const std::string &text, uint64_t &done, uint64_t &total) {
     return true;
 }
 
+// "1 image", "853 images".
+std::string imageCount(uint64_t count) { return std::to_string(count) + (count == 1 ? " image" : " images"); }
+
+#if !defined(_WIN32)
+// A folder as the file URL SDL_OpenURL takes: spaces and other characters are escaped, and a Windows drive
+// gets the leading slash a file URL needs. The folder is absolute.
+std::string folderUrl(const std::string &folder) {
+    std::string generic = folder;
+    std::replace(generic.begin(), generic.end(), '\\', '/');
+    if (generic.empty() || generic.front() != '/')
+        generic.insert(generic.begin(), '/');
+    std::string url = "file://";
+    for (const unsigned char c : generic) {
+        if (std::isalnum(c) || std::strchr("-._~/:", c) != nullptr) {
+            url += static_cast<char>(c);
+        } else {
+            char escaped[4];
+            std::snprintf(escaped, sizeof(escaped), "%%%02X", c);
+            url += escaped;
+        }
+    }
+    return url;
+}
+#endif
+
+// Shows a folder in the file manager, making it first when it is missing. False when it cannot be shown.
+bool openFolder(const std::string &folder) {
+    std::error_code error;
+    std::filesystem::path path = std::filesystem::absolute(hdart::pathFromUtf8(folder), error);
+    if (error)
+        return false;
+    std::filesystem::create_directories(path, error);
+    if (!std::filesystem::is_directory(path, error))
+        return false;
+#if defined(_WIN32)
+    // The shell decodes a file URL's %XX one byte at a time, not as UTF-8, so Windows gets the path itself.
+    // The trailing separator keeps it from opening a program of the same name beside the folder.
+    path /= "";
+    path.make_preferred();
+    return SDL_OpenURL(hdart::pathToUtf8(path).c_str());
+#else
+    return SDL_OpenURL(folderUrl(hdart::pathToUtf8(path)).c_str());
+#endif
+}
+
+// Why HD art cannot be made here, for the player. The generator's own reason is technical.
+const char *unavailableText(const hdart::Tools &tools) {
+#if !defined(_WIN32) && !defined(__linux__)
+    (void)tools;
+    return "Making HD art is not available on this system.";
+#else
+    if (!tools.found)
+        return "To make HD art here, open the DQ8Recomp launcher once, then restart the game.";
+    if (tools.upscaler.empty()) {
+#if defined(_WIN32)
+        return "A file for making HD art is missing (an antivirus may have removed it). "
+               "Download DQ8Recomp again, open the launcher, then restart the game.";
+#else
+        return "Making HD art is not available on this system.";
+#endif
+    }
+    return "Some files for making HD art are missing. Open the DQ8Recomp launcher, then restart the game.";
+#endif
+}
+
 // A paragraph that wraps at the width it is given: in `colour`, or muted when it is 0.
 void paragraph(const std::string &text, ImU32 colour = 0) {
     ImGui::PushTextWrapPos(0.0f);
@@ -206,7 +275,7 @@ void Overlay::drawSettingsWindow() {
         const float navWidth = em(12.5f);
         ImGui::BeginChild("##nav", ImVec2(navWidth, 0.0f), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
         for (int page = 0; page < static_cast<int>(SettingsPage::Count); ++page)
-            if (navItem(kPageNames[page], kPageIcons[page], m_page == static_cast<SettingsPage>(page)))
+            if (navItem(kSettingsPageNames[page], kPageIcons[page], m_page == static_cast<SettingsPage>(page)))
                 m_page = static_cast<SettingsPage>(page);
         const float footer = ImGui::GetTextLineHeightWithSpacing() * 2.0f;
         if (ImGui::GetContentRegionAvail().y > footer) {
@@ -224,6 +293,11 @@ void Overlay::drawSettingsWindow() {
                                             IM_COL32(255, 255, 255, 34), 1.0f);
         ImGui::SetCursorScreenPos(ImVec2(rule.x + em(0.9f), rule.y));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        // A page drawn after another starts at its top, not where the last one was scrolled to.
+        if (m_page != m_drawnPage) {
+            ImGui::SetNextWindowScroll(ImVec2(0.0f, 0.0f));
+            m_drawnPage = m_page;
+        }
         ImGui::BeginChild("##page", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
         ImGui::PopStyleVar();
         // Leaves room for the scrollbar without the page touching it.
@@ -231,6 +305,8 @@ void Overlay::drawSettingsWindow() {
         ImGui::Indent(em(0.1f));
         switch (m_page) {
         case SettingsPage::Display: drawDisplayPage(); break;
+        case SettingsPage::Enhancements: drawEnhancementsPage(); break;
+        case SettingsPage::HdArt: drawHdArtPage(); break;
         case SettingsPage::Sound: drawSoundPage(); break;
         case SettingsPage::Controls: drawControlsPage(); break;
         case SettingsPage::Interface: drawInterfacePage(); break;
@@ -336,17 +412,26 @@ void Overlay::drawDisplayPage() {
             markDirty();
         }
 
-        settingRow("Anisotropic filtering", "Sharpens textures seen at a steep angle. Higher levels cost more.");
-        static constexpr const char *kAnisotropyModes[] = {"Off", "2x", "4x", "8x", "16x"};
-        int anisotropy = static_cast<int>(m_settings.display.anisotropy);
-        if (segmented("anisotropic", &anisotropy, kAnisotropyModes, 5)) {
-            m_settings.display.anisotropy = static_cast<gfx::SdlGpuAnisotropy>(anisotropy);
+        settingRow("Integer scaling", "Whole multiples of the picture's height: even lines, with borders.");
+        if (toggle("integer", &m_settings.display.integerScale)) {
             m_backend.setDisplayOptions(m_settings.display);
             markDirty();
         }
 
-        settingRow("Integer scaling", "Whole multiples of the picture's height: even lines, with borders.");
-        if (toggle("integer", &m_settings.display.integerScale)) {
+        settingRow("Hide edge border", "Crops the one-pixel black frame the game draws around its picture, and stretches the rest over the same area.");
+        if (toggle("edgeborder", &m_settings.display.hideEdgeBorder)) {
+            m_backend.setDisplayOptions(m_settings.display);
+            markDirty();
+        }
+        endSettings();
+    }
+}
+
+void Overlay::drawEnhancementsPage() {
+    sectionHeader("Image");
+    if (beginSettings("image")) {
+        settingRow("Supersampling", "Averages every rendered pixel when the internal resolution is above the screen's. No effect with the Nearest filter.");
+        if (toggle("supersample", &m_settings.display.areaDownscale)) {
             m_backend.setDisplayOptions(m_settings.display);
             markDirty();
         }
@@ -357,14 +442,11 @@ void Overlay::drawDisplayPage() {
             markDirty();
         }
 
-        settingRow("Supersampling", "Averages every rendered pixel when the internal resolution is above the screen's. No effect with the Nearest filter.");
-        if (toggle("supersample", &m_settings.display.areaDownscale)) {
-            m_backend.setDisplayOptions(m_settings.display);
-            markDirty();
-        }
-
-        settingRow("Hide edge border", "Crops the one-pixel black frame the game draws around its picture, and stretches the rest over the same area.");
-        if (toggle("edgeborder", &m_settings.display.hideEdgeBorder)) {
+        settingRow("Anisotropic filtering", "Sharpens textures seen at a steep angle. Higher levels cost more.");
+        static constexpr const char *kAnisotropyModes[] = {"Off", "2x", "4x", "8x", "16x"};
+        int anisotropy = static_cast<int>(m_settings.display.anisotropy);
+        if (segmented("anisotropic", &anisotropy, kAnisotropyModes, 5)) {
+            m_settings.display.anisotropy = static_cast<gfx::SdlGpuAnisotropy>(anisotropy);
             m_backend.setDisplayOptions(m_settings.display);
             markDirty();
         }
@@ -384,19 +466,11 @@ void Overlay::drawDisplayPage() {
             m_backend.setDisplayOptions(m_settings.display);
             markDirty();
         }
+        endSettings();
+    }
 
-        settingRow("HD text", "Redraws the game's text from a system font. Needs an internal resolution of 2x or more.");
-        if (toggle("hdfont", &m_settings.display.hdFont)) {
-            m_backend.setDisplayOptions(m_settings.display);
-            markDirty();
-        }
-
-        settingRow("HD interface art", "Replaces the declared interface art with the HD textures in mods/textures/ when present. Needs an internal resolution of 2x or more.");
-        if (toggle("hdtextures", &m_settings.display.hdTextures)) {
-            m_backend.setDisplayOptions(m_settings.display);
-            markDirty();
-        }
-
+    sectionHeader("Movies");
+    if (beginSettings("movies")) {
         static constexpr const char *kVideoQualityLabels[] = {
             "0 - Off",
             "1 - Low (FSR1 2x)",
@@ -429,14 +503,72 @@ void Overlay::drawDisplayPage() {
         }
         endSettings();
     }
+}
 
-    sectionHeader("HD art");
-    if (m_scrollToHdArt) {
-        // showHdArt asked for the section to be shown.
-        ImGui::SetScrollHereY(0.0f);
-        m_scrollToHdArt = false;
+// The HD art page, in four sections: what the pack holds, the two settings that show it, making it on this
+// computer, and its files. The reading of the generator is taken once for the page.
+void Overlay::drawHdArtPage() {
+    const HdArtReading reading = readHdArt();
+    sectionHeader("Status");
+    drawHdArtStatus(reading.snapshot, reading.images);
+
+    sectionHeader("In the game");
+    drawHdArtInGame();
+
+    sectionHeader("Make it on this computer");
+    drawHdArtMake(reading);
+
+    sectionHeader("Files");
+    drawHdArtFiles();
+}
+
+// Status: what the pack holds, as the last job left it. Nothing here reads the disk.
+void Overlay::drawHdArtStatus(const hdart::Snapshot &job, uint64_t images) {
+    uint64_t done = 0, total = 0;
+    if (hdart::jobWorking(job)) {
+        paragraph(job.interrupted ? "Being made now, but it has stopped responding." : "Being made now.");
+    } else if (job.state == hdart::State::Done) {
+        if (job.failed > 0)
+            paragraph(imageCount(job.failed) + (job.failed == 1 ? " is missing." : " are missing."));
+        else if (job.outdated)
+            paragraph("Made with an older version. It still works.");
+        else if (splitCounts(job.detail, done, total))
+            paragraph("Installed: " + imageCount(done) + ", current version.");
+        else
+            paragraph("Installed, current version.");
+    } else if (job.state == hdart::State::None) {
+        paragraph(images > 0 ? "Installed: " + imageCount(images) + "." : std::string("Not installed yet."));
+    } else {
+        paragraph(images > 0 ? "Not finished. Installed: " + imageCount(images) + "." : std::string("Not finished."));
     }
-    drawHdArtSection();
+    // A pack that is there but not shown: the setting that shows it is in the next section.
+    if (images > 0 && !m_settings.display.hdTextures && !hdart::jobWorking(job))
+        paragraph("Turn on HD interface art below to see it.", palette::kWarn);
+}
+
+// In the game: the two settings that show the pack. Below them, one note for both when the internal
+// resolution is 1x, with the button that sets 2x; the setting itself lives in Display.
+void Overlay::drawHdArtInGame() {
+    if (beginSettings("ingame")) {
+        settingRow("HD interface art", "Sharper menus, icons, portraits and maps.");
+        if (toggle("hdtextures", &m_settings.display.hdTextures)) {
+            m_backend.setDisplayOptions(m_settings.display);
+            markDirty();
+        }
+
+        settingRow("HD text", "Redraws the game's letters with a clean font.");
+        if (toggle("hdfont", &m_settings.display.hdFont)) {
+            m_backend.setDisplayOptions(m_settings.display);
+            markDirty();
+        }
+        endSettings();
+    }
+    if (m_backend.activeResolutionScale() < 2u) {
+        paragraph("Both need an internal resolution of 2x or more. It is set in Display, under Picture.",
+                  palette::kWarn);
+        if (iconButton("Use 2x", Icon::Display, true))
+            requestScale(2u);
+    }
 }
 
 HdArtReading Overlay::readHdArt() const {
@@ -447,13 +579,11 @@ HdArtReading Overlay::readHdArt() const {
     reading.problem = m_hdArt->problem();
     reading.tools = m_hdArt->tools();
     reading.snapshot = m_hdArt->snapshot();
+    reading.images = m_hdArtImages.value_or(0);
     return reading;
 }
 
-void Overlay::showHdArt() {
-    openSettings(SettingsPage::Display);
-    m_scrollToHdArt = true;
-}
+void Overlay::showHdArt() { openSettings(SettingsPage::HdArt); }
 
 void Overlay::showHdArtConfirm() { m_hdArtConfirming = true; }
 
@@ -521,16 +651,22 @@ void Overlay::updateHdArt() {
         doneNow = done;
     // PackRefresh says which requests the backend gets this time.
     const hdart::PackRefresh::Ask ask = m_hdArtRefresh.step(job, doneNow, now());
-    if (ask.reload)
+    const bool pageShown = m_settingsOpen && m_page == SettingsPage::HdArt;
+    if (ask.reload) {
         m_backend.requestHdTexturePackReload();
+        m_hdArtImages.reset();
+    }
     if (ask.refresh)
         m_backend.requestHdTexturePackRefresh();
+    // Counted before the page is drawn: when it is opened, and after a job ends.
+    if (pageShown && (!m_hdArtPageShown || !m_hdArtImages))
+        m_hdArtImages = hdart::countPackImages(m_host.hdArtPackageDir);
+    m_hdArtPageShown = pageShown;
 }
 
-// The HD art section: what the generator is doing, and the buttons that start, stop and resume it.
-// It is drawn from a reading of the job; nothing here reads the disk.
-void Overlay::drawHdArtSection() {
-    const HdArtReading reading = readHdArt();
+// Make it on this computer: the generator's job, from its start to its end, and the buttons that start, stop
+// and resume it. It is drawn from a reading of the job; nothing here reads the disk.
+void Overlay::drawHdArtMake(const HdArtReading &reading) {
     const hdart::Snapshot &job = reading.snapshot;
     const bool stalled = job.interrupted;
     const bool running = hdart::isWorking(job.state) && !stalled;
@@ -541,18 +677,12 @@ void Overlay::drawHdArtSection() {
         m_hdArtCancelSent = false;
         m_hdArtStopError.clear();
     }
-    if (m_backend.activeResolutionScale() < 2u)
-        paragraph("The result needs an internal resolution of 2x or more. At 1x the game keeps its own interface art.",
-                  palette::kWarn);
-
     if (!reading.available) {
-        const bool noUpscaler = reading.tools.found && reading.tools.upscaler.empty();
-        paragraph(noUpscaler ? "The HD art upscaler is not set up. Open the launcher once to set it up again."
-                             : "Open the launcher once to set up HD art.");
-        if (!reading.problem.empty())
-            paragraph(reading.problem);
+        paragraph(unavailableText(reading.tools));
+        paragraph("You can still use a pack made on another computer: see Files below.");
         return;
     }
+    paragraph("Uses your own copy of the game and your graphics card. Takes a few minutes and about 800 MB.");
 
     if (running) {
         const float line = ImGui::GetTextLineHeight();
@@ -611,7 +741,10 @@ void Overlay::drawHdArtSection() {
             forceStopHdArt();
         if (!m_hdArtStopError.empty()) {
             paragraph(m_hdArtStopError, palette::kBad);
-            paragraph("To stop it by hand, end python.exe in Task Manager.", palette::kWarn);
+            // forceStop puts the by-hand hint in the errors where it applies; any other error gets it here.
+            const std::string hint = hdart::manualStopHint();
+            if (m_hdArtStopError.find(hint) == std::string::npos)
+                paragraph(hint.substr(1), palette::kWarn);
         }
     } else if (m_hdArtConfirming) {
         paragraph("The game is running. Generating now can make it stutter, because both use the graphics card. "
@@ -642,11 +775,12 @@ void Overlay::drawHdArtSection() {
             m_hdArtConfirming = true;
     } else if (job.state == hdart::State::Done) {
         if (job.failed > 0) {
-            // The run ended, but some images were not made.
-            paragraph("HD art is incomplete: " + std::to_string(job.failed) +
-                          " images could not be made. See gerador.log.",
+            // The run ended, but some images were not made, or they were copied in incomplete.
+            paragraph("HD art is incomplete: " + imageCount(job.failed) + (job.failed == 1 ? " is" : " are") +
+                          " missing.",
                       palette::kWarn);
-            if (iconButton("Try again", Icon::Reset, true))
+            paragraph("Make the missing images here, or import a more complete pack with the launcher.");
+            if (iconButton("Make missing images", Icon::Reset, true))
                 m_hdArtConfirming = true;
         } else {
             paragraph("HD interface art is ready.", palette::kGood);
@@ -662,16 +796,36 @@ void Overlay::drawHdArtSection() {
             }
         }
     } else {
-        paragraph("Builds HD versions of the interface art from the game's data. It can take a long time. "
-                  "Starting it also turns on HD interface art.");
+        paragraph("Starting it also turns on HD interface art.");
         if (iconButton("Generate HD art", Icon::Play, true))
             m_hdArtConfirming = true;
     }
     // A failed start is shown under whichever state is drawn, until the job it followed changes.
     if (!running && !m_hdArtError.empty())
         paragraph(m_hdArtError, palette::kBad);
-    if (!m_host.hdArtPackageDir.empty())
+}
+
+// Files: the pack's folder, a reload of the pack that the game reads again without a restart, and where a
+// pack is moved between computers, which only the launcher does.
+void Overlay::drawHdArtFiles() {
+    const bool hasFolder = !m_host.hdArtPackageDir.empty();
+    if (hasFolder)
         paragraph("Saved in " + m_host.hdArtPackageDir);
+    ImGui::BeginDisabled(!hasFolder);
+    if (iconButton("Open folder", Icon::Folder) && !openFolder(m_host.hdArtPackageDir))
+        notify("The folder could not be opened", Icon::Warning);
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (iconButton("Reload HD art", Icon::Reset)) {
+        m_backend.requestHdTexturePackReload();
+        m_hdArtImages = hdart::countPackImages(m_host.hdArtPackageDir);
+        if (*m_hdArtImages > 0)
+            notify("HD art reloaded", Icon::Check);
+        else
+            notify("No HD art found in this folder", Icon::Warning);
+    }
+    paragraph("To use a pack, import it with the launcher, or unzip it into this folder and press Reload HD art.");
+    paragraph("To export a pack, use the launcher.");
 }
 
 void Overlay::drawSoundPage() {

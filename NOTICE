@@ -34,8 +34,10 @@ The optional HD art is produced on the user's machine, from the user's own copy
 of the game, with these tools. The upscaler and its Real-ESRGAN models
 (tools/upscaler), the scripts that drive them (tools/hdtex) and the models in
 thirdparty/ are part of this repository; the game and the resulting images are
-not. The Windows release download carries the upscaler and Pillow listed below,
-unchanged, so the HD art needs nothing else installed.
+not. The Windows and Linux x86-64 release downloads carry the upscaler and Pillow
+listed below, unchanged, so the HD art needs nothing else installed. On Linux ARM64
+the upscaler is built from source, and the download carries it, with Pillow, only
+when that build passed.
 
 Real-ESRGAN, including the realesrgan-x4plus and realesrgan-x4plus-anime
   models: by Xintao Wang and contributors (BSD 3-Clause)
@@ -43,6 +45,9 @@ Real-ESRGAN, including the realesrgan-x4plus and realesrgan-x4plus-anime
 Real-ESRGAN-ncnn-vulkan, the command line upscaler: by Xintao Wang and
   contributors (MIT)
   https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan
+  Release 0.2.5.0: the Windows build, and the Ubuntu build in the Linux x86-64
+  download. Linux ARM64: built from the upstream commit pinned in
+  tools/upscaler/build-linux.sh.
 ncnn, the inference framework it uses: by Tencent (BSD 3-Clause)
   https://github.com/Tencent/ncnn
 glslang, built into the upscaler (BSD, MIT, Apache 2.0 and others)
@@ -51,8 +56,10 @@ libwebp, built into the upscaler: by Google (BSD 3-Clause)
   https://github.com/webmproject/libwebp
   The license texts of the upscaler and these libraries are in
   tools/launcher/upscaler-licenses.
-Pillow, used to read and write the images (MIT-CMU)
+Pillow 13.0.0, used to read and write the images (MIT-CMU)
   https://github.com/python-pillow/Pillow
+  In the Windows and Linux x86-64 downloads, and in the Linux ARM64 download when
+  that carries the upscaler.
 vcomp140.dll, the OpenMP runtime the upscaler uses, in the Windows download: by
   Microsoft, redistributed under the Visual C++ redistributable terms
 4x-FSMangaV2, the model the item icon and portrait recipe upscales with, in
@@ -115,6 +122,12 @@ ScaleFX pixel-art scaler, ported to GLSL in src/gfx/backends/sdlgpu/shaders/gs_s
   Sp00kyFox - ScaleFX@web.de (MIT). The MIT notice is kept in the shader header.
 Roboto Medium, from Dear ImGui's misc/fonts, embedded in the in-game menu
   (Apache License 2.0; see thirdparty/imgui/docs/FONTS.md)
+Liberation Sans and Liberation Serif, Bold, version 2.1.5: the fonts of the HD text
+  and HUD on Linux, where the Windows fonts are not available. By Red Hat, Inc. and
+  contributors, with digitized data by Google Corporation (SIL Open Font License 1.1)
+  https://github.com/liberationfonts/liberation-fonts
+  The unmodified files, with their LICENSE and its copyright notices, are in
+  thirdparty/liberation-fonts.
 
 PCSX2 (https://github.com/PCSX2/pcsx2) is a reference for GS dump compatibility
 and renderer validation. Its source is licensed under GPL-3.0-or-later; retain

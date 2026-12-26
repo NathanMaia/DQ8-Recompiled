@@ -37,13 +37,16 @@ changes; `gs_draw.frag` applies the last pass. Partial texture updates compare
 ## HD text
 
 `hd_font` (F1 menu, "HD text", or `hdfont on|off` in a `DQ8_UI_SCRIPT`) re-renders
-the game's 4-bit text atlas at 4x texel density. The glyphs come from a Windows font
-rasterised at run time, so no game font or art is embedded. The first usable one of
+the game's 4-bit text atlas at 4x texel density. The glyphs come from a font rasterised at
+run time, so no game font or art is embedded. On Windows, the first usable one of
 `cambriab.ttf`, `timesbd.ttf`, `palab.ttf`, `cambria.ttc` or `times.ttf` in
-`%SystemRoot%\Fonts` is used, with `seguisym.ttf` for symbols. `DQ8_HD_FONT_FILE`
-names a font to use instead of that search. Only known atlases are replaced, and only
-for sprites drawn at 2x or more; the 2D filter and ScaleFX never apply to them. Off by
-default.
+`%SystemRoot%\Fonts` is used, with `seguisym.ttf` for symbols. `DQ8_HD_FONT_FILE` names a
+font to use instead of that search. Linux has no such fonts, so when the search finds
+nothing and `DQ8_HD_FONT_FILE` is unset, the text and Titles use Liberation Serif Bold
+(SIL OFL 1.1), compiled in from `thirdparty/liberation-fonts`. The built-in font has no glyph
+for ⇒ ☆ ★ ※ △ ▽, and Linux has no symbol font, so those six keep the original art; the other
+symbols are redrawn. Only known atlases are replaced, and only for sprites drawn at 2x or more;
+the 2D filter and ScaleFX never apply to them. Off by default.
 
 For trace replays, `DQ8_GFX_REPLAY_HD_FONT=1` turns it on, and
 `DQ8_GFX_REPLAY_SMOOTH2D` (`off`, `sharp` or `scalefx`) sets the 2D filter.
@@ -51,9 +54,10 @@ For trace replays, `DQ8_GFX_REPLAY_HD_FONT=1` turns it on, and
 The same option also re-renders the menu HUD atlas (256 x 256, 8-bit, at its own
 address, recognised by a hash of its declared cells in `gs_hd_hud.cpp`). The digits and
 labels of those cells are drawn at 4x in the same system font search, with
-`DQ8_HD_HUD_FONT_FILE` as the override. Only sprites whose texels lie inside a declared
-cell, with REPEAT or CLAMP wrap, take the HUD texture. It is filtered bilinearly over
-its HD texels, the taps clamped to the sprite's own texel rectangle. The reserved
+`DQ8_HD_HUD_FONT_FILE` as the override. Without a system font (Linux), it uses Liberation
+Sans Bold, compiled in from `thirdparty/liberation-fonts`. Only sprites whose texels lie
+inside a declared cell, with REPEAT or CLAMP wrap, take the HUD texture. It is filtered
+bilinearly over its HD texels, the taps clamped to the sprite's own texel rectangle. The reserved
 regions, the button icons and the windows keep the PS2 art because only the declared
 cells receive the HD texture, not because of the filter. The HUD texture is built at
 most once per frame and kept for each content; without a usable font the PS2 art is kept.

@@ -12,8 +12,10 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -38,6 +40,7 @@ struct HdArtReading {
     std::string problem; // empty when it can run
     hdart::Tools tools;
     hdart::Snapshot snapshot;
+    uint64_t images = 0; // images in the pack folder that the game can read
 };
 
 // What the menu can ask of the game around it. A control whose function is
@@ -70,7 +73,12 @@ struct HostServices {
 #endif
 };
 
-enum class SettingsPage : uint8_t { Display, Sound, Controls, Interface, Count };
+// The settings window's pages, in the order they are listed.
+enum class SettingsPage : uint8_t { Display, Enhancements, HdArt, Sound, Controls, Interface, Count };
+// Each page's name, in SettingsPage order: the Settings menu, the window's list and DQ8_UI_SCRIPT use it.
+inline constexpr const char *kSettingsPageNames[] = {"Display", "Enhancements", "HD art", "Sound", "Controls",
+                                                     "Interface"};
+static_assert(std::size(kSettingsPageNames) == static_cast<size_t>(SettingsPage::Count));
 
 class Overlay final : public gfx::SdlGpuOverlay {
 public:
@@ -97,8 +105,8 @@ public:
     void showMenu(const char *label);
     void openAbout();
     void openShortcuts();
-    // The HD art section of the Display page. showHdArt opens it; the others do what its buttons
-    // do, and the script commands and previews use them too.
+    // The HD art page. showHdArt opens it; the others do what its buttons do, and the script
+    // commands and previews use them too.
     void showHdArt();
     void showHdArtConfirm();
     void startHdArt();
@@ -158,6 +166,8 @@ private:
     void drawStatus();
     void drawSettingsWindow();
     void drawDisplayPage();
+    void drawEnhancementsPage();
+    void drawHdArtPage();
     void drawSoundPage();
     void drawControlsPage();
     void drawBindingTable(bool keyboard);
@@ -174,10 +184,13 @@ private:
     void updateCursor();
     void sampleFrameRate();
     void collectSavedScreenshots();
-    // HD art (ui_pages.cpp): the section, the reading it draws, and the refresh of the interface art
-    // while the generator makes images.
+    // HD art (ui_pages.cpp): the page's four sections, the reading they draw, and the refresh of the
+    // interface art while the generator makes images.
     HdArtReading readHdArt() const;
-    void drawHdArtSection();
+    void drawHdArtStatus(const hdart::Snapshot &job, uint64_t images);
+    void drawHdArtInGame();
+    void drawHdArtMake(const HdArtReading &reading);
+    void drawHdArtFiles();
     void updateHdArt();
 
     // Settings side.
@@ -214,6 +227,8 @@ private:
     bool m_settingsOpen = false;
     bool m_focusSettings = false;
     SettingsPage m_page = SettingsPage::Display;
+    // The page the settings window drew last: a page drawn after another starts at its top.
+    SettingsPage m_drawnPage = SettingsPage::Count;
     bool m_aboutOpen = false;
     bool m_shortcutsOpen = false;
     bool m_statsOpen = false;
@@ -281,10 +296,11 @@ private:
     std::string m_hdArtError;       // a start that failed, shown until the job it followed changes
     uint64_t m_hdArtJobId = 0;      // the job the reading last showed: a new one clears m_hdArtError
     hdart::PackRefresh m_hdArtRefresh; // when the pack is read again while a job works, and after it (updateHdArt)
-    bool m_scrollToHdArt = false;
     bool m_hdArtCancelSent = false; // Cancel was asked of a hung job; shown while the job stays hung
     std::string m_hdArtStopError;   // a Force stop that was refused, shown while the job stays hung
     uint64_t m_hdArtFeedbackJob = 0; // the job Cancel or Force stop was asked of; another job drops that feedback
+    std::optional<uint64_t> m_hdArtImages; // the pack folder's image count; empty when it must be counted again
+    bool m_hdArtPageShown = false;         // the HD art page was drawn in the last frame
 };
 
 } // namespace dq8::ui

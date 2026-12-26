@@ -28,8 +28,16 @@ using ui::Icon;
 namespace palette = ui::palette;
 
 namespace {
-constexpr const char *kPageNames[] = {"Your disc", "Tools", "Options", "Build", "HD art", "Play"};
-constexpr Icon kPageIcons[] = {Icon::Disc, Icon::Wrench, Icon::Interface, Icon::Gear, Icon::Display, Icon::Play};
+constexpr const char *kPageNames[] = {"Your disc", "Tools", "Game folder", "Build", "Picture", "HD art", "Play"};
+constexpr Icon kPageIcons[] = {Icon::Disc, Icon::Wrench, Icon::Folder, Icon::Gear, Icon::Display, Icon::Camera,
+                               Icon::Play};
+// Each group's title sits above its first page in the sidebar.
+struct SidebarGroup {
+    Page first;
+    const char *title;
+};
+constexpr SidebarGroup kSidebarGroups[] = {
+    {Page::Disc, "GET READY"}, {Page::Picture, "MAKE IT YOURS (Optional)"}, {Page::Play, "PLAY"}};
 constexpr const char *kVersion = "SLUS_212.07";
 
 std::string humanSize(uint64_t bytes) {
@@ -81,6 +89,17 @@ void title(const char *text, const char *intro) {
         ImGui::PopTextWrapPos();
     }
     ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
+}
+
+// A sidebar group's title: small and gold, like the section headings.
+void groupTitle(const char *text) {
+    ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
+    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.82f);
+    ImGui::PushStyleColor(ImGuiCol_Text, color(palette::kGold));
+    ImGui::TextUnformatted(text);
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+    ImGui::Dummy(ImVec2(0.0f, em(0.1f)));
 }
 
 void wrapped(ImU32 tint, const std::string &text) {
@@ -169,8 +188,9 @@ void commandWell(const std::string &command, double &copiedAt, double now) {
     }
 }
 
+#if !defined(_WIN32)
 // SDL_OpenURL takes a URL: a path's spaces and other characters are escaped,
-// and Windows drives get the leading slash file URLs need.
+// and the leading slash makes it a file URL.
 std::string fileUrl(const std::filesystem::path &path) {
     std::string generic = pathUtf8(path);
     std::replace(generic.begin(), generic.end(), '\\', '/');
@@ -187,6 +207,21 @@ std::string fileUrl(const std::filesystem::path &path) {
         }
     }
     return url;
+}
+#endif
+
+// Opens a folder in the system's file browser. On Windows the native path is passed, with a trailing
+// backslash: a file:// URL with accented letters does not open there.
+void openFolder(const std::filesystem::path &folder) {
+#if defined(_WIN32)
+    std::string native = pathUtf8(folder);
+    std::replace(native.begin(), native.end(), '/', '\\');
+    if (native.empty() || native.back() != '\\')
+        native += '\\';
+    SDL_OpenURL(native.c_str());
+#else
+    SDL_OpenURL(fileUrl(folder).c_str());
+#endif
 }
 
 void dashedRect(ImDrawList *list, ImVec2 min, ImVec2 max, ImU32 tint, float dash, float phase, float thickness) {
@@ -207,6 +242,7 @@ void dashedRect(ImDrawList *list, ImVec2 min, ImVec2 max, ImU32 tint, float dash
 }
 
 constexpr SDL_DialogFileFilter kDiscFilters[] = {{"Disc images", "iso"}, {"All files", "*"}};
+constexpr SDL_DialogFileFilter kPackFilters[] = {{"HD art packs", "zip"}, {"All files", "*"}};
 
 // SDL's picker callbacks; userdata is a share of the app's DialogPicks, made
 // for this one answer.
@@ -224,6 +260,24 @@ void SDLCALL onWorkspacePicked(void *userdata, const char *const *folders, int) 
         return;
     std::lock_guard lock((*picks)->mutex);
     (*picks)->workspace = folders[0];
+}
+
+// SDL's picker callback for a file the player chose: userdata is a share of the app's DialogPicks, made for
+// this one answer, and slot is where the answer goes.
+void answerPicked(void *userdata, const char *const *files, std::optional<std::string> DialogPicks::*slot) {
+    const std::unique_ptr<std::shared_ptr<DialogPicks>> picks(static_cast<std::shared_ptr<DialogPicks> *>(userdata));
+    if (!files || !files[0])
+        return;
+    std::lock_guard lock((*picks)->mutex);
+    (**picks).*slot = files[0];
+}
+
+void SDLCALL onPackPicked(void *userdata, const char *const *files, int) {
+    answerPicked(userdata, files, &DialogPicks::pack);
+}
+
+void SDLCALL onPackSaved(void *userdata, const char *const *files, int) {
+    answerPicked(userdata, files, &DialogPicks::packSave);
 }
 
 std::string iniEscape(const std::string &text) {
@@ -250,11 +304,19 @@ void takeLauncherChoices(const ui::Settings &page, const ui::Settings &synced, u
         file.display.hdMovies = page.display.hdMovies;
     if (page.display.hdTextures != synced.display.hdTextures)
         file.display.hdTextures = page.display.hdTextures;
+    if (page.display.hdFont != synced.display.hdFont)
+        file.display.hdFont = page.display.hdFont;
 }
 
 // The HD art job's work folder and generator log, as src/ui/hdart_job.cpp names them.
 constexpr const char *kHdArtWork = "_trabalho";
 constexpr const char *kHdArtLog = "gerador.log";
+// The folder's images are counted at most this often, in seconds, while the HD art page is open; elsewhere when the
+// folder or the job changes.
+constexpr double kHdArtCountInterval = 2.0;
+// Frames the pack panel is scrolled to the end: Dear ImGui truncates positions, so fractional heights (em(0.3f))
+// round differently once above the screen, and the page grows a few pixels after the first scroll.
+constexpr int kPackScrollFrames = 3;
 
 // The generator's count, "3/40": the images done and in all. False when the text holds no count.
 bool countOf(const std::string &detail, uint64_t &done, uint64_t &total) {
@@ -264,6 +326,43 @@ bool countOf(const std::string &detail, uint64_t &done, uint64_t &total) {
     done = std::strtoull(detail.c_str(), nullptr, 10);
     total = std::strtoull(detail.c_str() + slash + 1, nullptr, 10);
     return total > 0;
+}
+
+// "1 image", "853 images".
+std::string imagesWord(uint64_t count) { return std::to_string(count) + (count == 1 ? " image" : " images"); }
+
+// "1 image is missing", "3 images are missing".
+std::string imagesMissing(uint64_t count) {
+    return std::to_string(count) + (count == 1 ? " image is missing" : " images are missing");
+}
+
+// The sentence the page keeps when a pack run ends. The script's own error line is added when it gave one.
+std::string packRunMessage(PackPhase phase, const PackJob::Snapshot &run) {
+    const std::string reason = run.report.error.empty() ? run.error : run.report.error;
+    const std::string because = reason.empty() ? std::string() : " " + reason;
+    const bool exporting = phase == PackPhase::Exporting;
+    switch (run.outcome) {
+    case PackOutcome::Done:
+        if (exporting)
+            return "Saved the pack with " + imagesWord(run.report.images) + ".";
+        return "The pack was imported.";
+    case PackOutcome::Cancelled:
+        if (exporting)
+            return "Export cancelled.";
+        // Only before stage=publish: until then the script has written nothing into the folder.
+        if (phase == PackPhase::Importing)
+            return "Import cancelled. Nothing was changed.";
+        return "Checking the pack was cancelled.";
+    case PackOutcome::Busy:
+        return "The HD art folder is in use. Wait for the HD art job to finish, then try again.";
+    case PackOutcome::Refused:
+        return "The pack was refused, so nothing was changed." + because;
+    case PackOutcome::Failed:
+        break;
+    }
+    if (exporting)
+        return "The export failed." + because;
+    return (phase == PackPhase::Importing ? "The import failed." : "The pack could not be read.") + because;
 }
 
 // RecompLauncher's data folder, from its environment variable; empty when the
@@ -277,7 +376,8 @@ const char *previewName(Preview preview) {
     case Preview::DiscReady: return "disc-ready";
     case Preview::ToolsReady: return "tools-ready";
     case Preview::ToolsMissing: return "tools-missing";
-    case Preview::Options: return "options";
+    case Preview::Setup: return "setup";
+    case Preview::Picture: return "picture";
     case Preview::Building: return "building";
     case Preview::BuildFailed: return "build-failed";
     case Preview::HdArtIdle: return "hd-art-idle";
@@ -288,6 +388,11 @@ const char *previewName(Preview preview) {
     case Preview::HdArtReady: return "hd-art-ready";
     case Preview::HdArtIncomplete: return "hd-art-incomplete";
     case Preview::HdArtOutdated: return "hd-art-outdated";
+    case Preview::HdArtImport: return "hd-art-import";
+    case Preview::HdArtImportReplace: return "hd-art-import-replace";
+    case Preview::HdArtExport: return "hd-art-export";
+    case Preview::HdArtPublishing: return "hd-art-publishing";
+    case Preview::HdArtNoUpscaler: return "hd-art-no-upscaler";
     case Preview::Play: return "play";
     case Preview::Count: break;
     }
@@ -370,28 +475,22 @@ LauncherApp::LauncherApp(std::filesystem::path repo, std::optional<Payload> payl
     if (m_config.jobs <= 0)
         m_config.jobs = defaultJobs();
     m_gameSettingsPath = ui::defaultSettingsPath();
-    if (m_persist) {
-        readGameSettings();
-        // The HD art generator's locator, beside settings.ini: the game and the overlay read it from there.
-        std::string error;
-        if (writeHdArtTools(utf8Path(m_gameSettingsPath), m_payload ? &*m_payload : nullptr, m_repo, error) ==
-            HdArtTools::Failed)
-            m_hdArtSetupError = error;
-    }
-    m_hdArt = std::make_unique<hdart::HdArtJob>(m_gameSettingsPath);
-    // Watches the texture folder's job, if it has one; nothing is started.
     if (m_persist)
-        m_hdArt->watchPackage(pathUtf8(hdArtPackage()));
+        readGameSettings();
+    refreshHdArtTools();
     std::error_code ec;
     if (!m_config.disc.empty() && std::filesystem::is_regular_file(utf8Path(m_config.disc), ec))
         setDisc(m_config.disc);
     checkToolsAsync();
     if (m_disc && m_disc->supported)
-        m_page = launcherBuilt(buildRepo(), builtFrom()) ? Page::Play : Page::Tools;
+        m_page = buildFinished() ? Page::Play : Page::Tools;
 }
 
 LauncherApp::~LauncherApp() {
     m_pipeline.cancel();
+    m_toolsCopy.cancel = true;
+    if (m_toolsCopy.thread.joinable())
+        m_toolsCopy.thread.join();
     if (m_toolsThread.joinable())
         m_toolsThread.join();
     // The installer's watcher calls SDL, which main quits next: it polls every
@@ -404,6 +503,8 @@ LauncherApp::~LauncherApp() {
 std::filesystem::path LauncherApp::buildRepo() const {
     return m_payload ? unpackedSource(utf8Path(m_config.workspace)) : m_repo;
 }
+
+bool LauncherApp::buildFinished() const { return launcherBuilt(buildRepo(), builtFrom()); }
 
 std::filesystem::path LauncherApp::sourceRoot() const { return m_payload ? m_payload->source : m_repo; }
 
@@ -513,7 +614,8 @@ bool LauncherApp::pageDone(Page page) const {
         std::lock_guard lock(m_toolsMutex);
         return m_tools && m_tools->ready();
     }
-    case Page::Options: return true;
+    case Page::Setup:
+    case Page::Picture: return true;
     case Page::Build: {
         if (!m_live)
             return m_page == Page::Play || m_page == Page::HdArt;
@@ -521,14 +623,16 @@ bool LauncherApp::pageDone(Page page) const {
             return false;
         // Asked several times a frame; the files behind it change rarely.
         if (m_time - m_builtCheckedAt > 0.5 || m_time < m_builtCheckedAt) {
-            m_built = launcherBuilt(buildRepo(), builtFrom());
+            m_built = buildFinished();
             m_builtCheckedAt = m_time;
         }
         return m_built;
     }
     case Page::HdArt: {
-        const hdart::Snapshot shown = hdArtShown();
-        return shown.state == hdart::State::Done && shown.failed == 0;
+        // Installed: the folder holds the pack, made here or copied by hand, and no unfinished run stands in for it.
+        const PackStatus status = packStatus(m_hdArtImages, hdArtShown());
+        return status == PackStatus::InstalledCurrent || status == PackStatus::InstalledUnknown ||
+               status == PackStatus::Outdated;
     }
     case Page::Play:
     case Page::Count: break;
@@ -540,7 +644,8 @@ bool LauncherApp::pageReachable(Page page) const {
     switch (page) {
     case Page::Disc: return true;
     case Page::Tools: return pageDone(Page::Disc);
-    case Page::Options:
+    case Page::Setup:
+    case Page::Picture:
     case Page::Build: return pageDone(Page::Disc) && pageDone(Page::Tools);
     case Page::Play:
     case Page::HdArt: return pageDone(Page::Build); // optional: Play does not wait for it
@@ -579,7 +684,7 @@ void LauncherApp::writeGameSettings() {
 }
 
 void LauncherApp::startHdArt() {
-    if (!m_live || !m_persist || !m_hdArt->available())
+    if (!m_live || !m_persist || !m_hdArt->available() || m_packPhase != PackPhase::Idle)
         return;
     // The folder and the switch as the file has them now.
     readGameSettings();
@@ -626,8 +731,142 @@ std::filesystem::path LauncherApp::hdArtPackage() const {
     return hdArtData() / "mods" / "textures";
 }
 
+bool LauncherApp::generatorAvailable() const { return m_live ? m_hdArt->available() : !m_previewNoGenerator; }
+
+bool LauncherApp::packBusy() const {
+    return m_packPhase == PackPhase::Examining || m_packPhase == PackPhase::Importing ||
+           m_packPhase == PackPhase::Exporting;
+}
+
+bool LauncherApp::hdArtBusy() const { return jobWorking(hdArtShown()); }
+
+PackJob::Snapshot LauncherApp::packRun() const { return m_live ? m_pack.snapshot() : m_previewPack; }
+
+void LauncherApp::refreshHdArtTools() {
+    const Payload *payload = m_payload ? &*m_payload : nullptr;
+    m_hdArtSetupError.clear();
+    m_hdArtError.clear();
+    if (m_persist) {
+        // The HD art generator's locator, beside settings.ini: the game and the overlay read it from there.
+        std::string error;
+        if (writeHdArtTools(utf8Path(m_gameSettingsPath), payload, m_repo, error, buildRepo()) == HdArtTools::Failed)
+            m_hdArtSetupError = error;
+    }
+    m_hdArtCopiesMissing = !hdArtToolsReady(payload, buildRepo());
+    m_hdArt = std::make_unique<hdart::HdArtJob>(m_gameSettingsPath);
+    // Watches the texture folder's job, if it has one; nothing is started.
+    if (m_persist)
+        m_hdArt->watchPackage(pathUtf8(hdArtPackage()));
+}
+
+void LauncherApp::setWorkspace(const std::string &folder) {
+    m_config.workspace = folder;
+    if (m_live && m_persist)
+        saveConfig(m_config);
+    m_builtCheckedAt = -1.0e9;
+    refreshHdArtTools();
+}
+
+void LauncherApp::startToolsCopy() {
+    if (!m_live || !m_persist || !m_payload || m_pipeline.running() || m_toolsCopy.running.exchange(true))
+        return;
+    if (m_toolsCopy.thread.joinable())
+        m_toolsCopy.thread.join();
+    m_toolsCopy.cancel = false;
+    m_toolsCopy.fraction = 0.0;
+    m_toolsCopy.error.clear();
+    m_toolsCopy.thread = std::thread([this, payload = *m_payload, repo = buildRepo()] {
+        std::string error;
+        const bool ok = installHdArtTools(payload, repo, [this](uint64_t done, uint64_t total) {
+            m_toolsCopy.fraction = total ? double(done) / double(total) : 0.0;
+            return !m_toolsCopy.cancel.load();
+        }, error);
+        {
+            std::lock_guard lock(m_toolsCopy.mutex);
+            m_toolsCopy.error = ok || m_toolsCopy.cancel ? std::string() : error;
+        }
+        m_toolsCopy.running = false;
+        m_toolsCopy.finished = true;
+    });
+}
+
+void LauncherApp::refreshHdArtCount() {
+    if (!m_live)
+        return;
+    const std::string folder = pathUtf8(hdArtPackage());
+    const hdart::Snapshot job = hdArtShown();
+    const bool newFolder = folder != m_hdArtCountedFor;
+    const bool newJob = job.state != m_hdArtCountedState || job.id != m_hdArtCountedId;
+    // Every two seconds while the page is open; elsewhere only when the folder or the job changed.
+    if (!newFolder && (m_time - m_hdArtCountedAt < kHdArtCountInterval || (m_page != Page::HdArt && !newJob)))
+        return;
+    m_hdArtCountedFor = folder;
+    m_hdArtCountedState = job.state;
+    m_hdArtCountedId = job.id;
+    m_hdArtCountedAt = m_time;
+    std::error_code ec;
+    m_hdArtFolderExists = std::filesystem::is_directory(utf8Path(folder), ec);
+    m_hdArtImages = hdart::countPackImages(folder);
+}
+
+bool LauncherApp::startPack(PackAction action, const std::filesystem::path &zip, PackImportMode mode,
+                            PackPhase phase) {
+    m_packNote.clear();
+    m_packNoteWarn = true;
+    PackRequest request;
+    request.action = action;
+    request.folder = hdArtPackage();
+    request.zip = zip;
+    request.mode = mode;
+    // The generator and a pack both write into the HD art folder: one at a time.
+    std::string error;
+    PackTools tools;
+    if (hdArtBusy()) {
+        error = "Wait until the HD art is made, then try again.";
+    } else if (packBusy()) {
+        error = "Wait until the current pack job finishes.";
+    } else if (findPackTools(m_payload ? &*m_payload : nullptr, sourceRoot(), tools, error) &&
+               m_pack.start(packCommand(tools, request), childEnvironment(), request.folder, error)) {
+        m_packZip = zip;
+        m_packMode = mode;
+        m_packCancelAsked = false;
+        m_packNoteWarn = false;
+        m_packPhase = phase;
+        return true;
+    }
+    m_packNote = error;
+    m_packPhase = PackPhase::Idle;
+    return false;
+}
+
+void LauncherApp::pollPack() {
+    if (!m_live || !packBusy())
+        return;
+    const PackJob::Snapshot run = m_pack.snapshot();
+    if (!run.ended)
+        return;
+    const PackPhase phase = m_packPhase;
+    m_packPhase = PackPhase::Idle;
+    m_packCancelAsked = false;
+    m_hdArtCountedFor.clear(); // the folder may have changed: count it at once
+    if (phase == PackPhase::Examining && run.outcome == PackOutcome::Done) {
+        m_packExamined = run.report;
+        m_packPhase = PackPhase::Confirming;
+        return;
+    }
+    m_packNote = packRunMessage(phase, run);
+    m_packNoteWarn = run.outcome != PackOutcome::Done;
+    if (phase == PackPhase::Importing && run.outcome == PackOutcome::Done) {
+        // As with Generate HD art: the game shows the pack only while HD interface art is on.
+        // The file as it is now: the game's menu may have turned the art off since the page read it.
+        readGameSettings();
+        m_gameSettings.display.hdTextures = true;
+        writeGameSettings();
+    }
+}
+
 void LauncherApp::startBuild() {
-    if (!m_live || !m_persist || m_pipeline.running() || !m_disc)
+    if (!m_live || !m_persist || m_pipeline.running() || m_toolsCopy.running || !m_disc)
         return;
     saveConfig(m_config);
     writeGameSettings();
@@ -637,7 +876,9 @@ void LauncherApp::startBuild() {
     options.workspace = utf8Path(m_config.workspace);
     options.jobs = m_config.jobs;
     options.payload = m_payload;
+    options.hdArtSettings = utf8Path(m_gameSettingsPath);
     m_pipeline.start(options, childEnvironment());
+    m_buildWasRunning = true;
 }
 
 void LauncherApp::launchGame() {
@@ -681,6 +922,41 @@ void LauncherApp::launchGame() {
 
 void LauncherApp::showPreview(Preview preview) {
     m_live = false;
+    // Each preview starts with no pack run, a generator that is there, and no folder count; it then sets its own.
+    m_packPhase = PackPhase::Idle;
+    m_packNote.clear();
+    m_packNoteWarn = false;
+    m_packExamined = {};
+    m_packCancelAsked = false;
+    m_previewPack = {};
+    m_previewNoGenerator = false;
+    m_hdArtImages = 0;
+    m_hdArtFolderExists = false;
+    // Every preview is shown from the top; a pack panel is scrolled to as it is on a live page.
+    m_scrollPageTop = true;
+    m_packPhaseShown = PackPhase::Idle;
+    m_packNoteShown.clear();
+    m_packScrollFrames = 0;
+    // The pack panel sets its distance from the page's end when it is drawn. A panel preview that draws none keeps
+    // this large value, which fails the smoke test.
+    const bool packPanel = preview == Preview::HdArtImport || preview == Preview::HdArtImportReplace ||
+                           preview == Preview::HdArtExport || preview == Preview::HdArtPublishing;
+    m_packScrollLeft = packPanel ? 1.0e9f : 0.0f;
+    // The images the HD art folder holds in each state: a part made, a finished pack, or one with images missing.
+    switch (preview) {
+    case Preview::HdArtBuilding:
+    case Preview::HdArtInterrupted:
+    case Preview::HdArtNotResponding: m_hdArtImages = 17; break;
+    case Preview::HdArtFailed: m_hdArtImages = 12; break;
+    case Preview::HdArtIncomplete: m_hdArtImages = 850; break;
+    case Preview::HdArtReady:
+    case Preview::HdArtOutdated:
+    case Preview::HdArtImport:
+    case Preview::HdArtImportReplace:
+    case Preview::HdArtExport:
+    case Preview::HdArtPublishing: m_hdArtImages = 853; break;
+    default: break;
+    }
     // The real check started with the window; it must not land over the fixed report.
     if (m_toolsThread.joinable())
         m_toolsThread.join();
@@ -757,7 +1033,8 @@ void LauncherApp::showPreview(Preview preview) {
     case Preview::DiscReady: m_page = Page::Disc; break;
     case Preview::ToolsReady:
     case Preview::ToolsMissing: m_page = Page::Tools; break;
-    case Preview::Options: m_page = Page::Options; break;
+    case Preview::Setup: m_page = Page::Setup; break;
+    case Preview::Picture: m_page = Page::Picture; break;
     case Preview::Building:
     case Preview::BuildFailed: {
         m_page = Page::Build;
@@ -785,7 +1062,7 @@ void LauncherApp::showPreview(Preview preview) {
             m_previewLog.push_back("clang++: error: unable to execute command: Killed");
             m_previewLog.push_back("ninja: build stopped: subcommand failed.");
             m_previewError = "Compile the game failed; the log shows why. Running out of memory is the usual cause: "
-                             "lower the compile jobs in Options and try again.";
+                             "lower the compile jobs on the Game folder page and try again.";
         }
         break;
     }
@@ -834,6 +1111,49 @@ void LauncherApp::showPreview(Preview preview) {
         m_previewHdArt.elapsedMs = 412000;
         m_previewHdArt.failed = 3;
         break;
+    case Preview::HdArtImport:
+    case Preview::HdArtImportReplace:
+        m_page = Page::HdArt;
+        m_previewHdArt = {};
+        m_previewHdArt.state = hdart::State::Done;
+        m_previewHdArt.percent = 100;
+        m_previewHdArt.elapsedMs = 412000;
+        // An import waiting for the player: the pack's older recipe is said, or the replace choice shown.
+        m_packPhase = PackPhase::Confirming;
+        m_packMode = preview == Preview::HdArtImportReplace ? PackImportMode::ReplaceAll : PackImportMode::AddMissing;
+        m_packExamined.images = 832;
+        m_packExamined.recipe = 1;
+        m_packExamined.recipeState = preview == Preview::HdArtImport ? "older" : "current";
+        m_packExamined.added = 120;
+        m_packExamined.same = 700;
+        m_packExamined.different = 12;
+        break;
+    case Preview::HdArtExport:
+        m_page = Page::HdArt;
+        m_previewHdArt = {};
+        m_previewHdArt.state = hdart::State::Done;
+        m_previewHdArt.percent = 100;
+        m_previewHdArt.elapsedMs = 412000;
+        m_packPhase = PackPhase::ConfirmingExport;
+        break;
+    case Preview::HdArtPublishing:
+        m_page = Page::HdArt;
+        m_previewHdArt = {};
+        m_previewHdArt.state = hdart::State::Done;
+        m_previewHdArt.percent = 100;
+        m_previewHdArt.elapsedMs = 412000;
+        // Past stage=publish: the page says it is publishing and offers no Cancel.
+        m_packPhase = PackPhase::Importing;
+        m_previewPack.running = true;
+        m_previewPack.report.publishing = true;
+        m_previewPack.report.done = 832;
+        m_previewPack.report.total = 832;
+        break;
+    case Preview::HdArtNoUpscaler:
+        m_page = Page::HdArt;
+        m_previewHdArt = {};
+        m_previewNoGenerator = true;
+        break;
     case Preview::Play:
         m_page = Page::Play;
         for (size_t i = 0; i < kStageCount; ++i)
@@ -860,8 +1180,8 @@ void LauncherApp::drawBackground() {
                                   IM_COL32(244, 203, 82, 26), IM_COL32(244, 203, 82, 26));
 }
 
-void LauncherApp::draw() {
-    m_time = ImGui::GetTime();
+void LauncherApp::update(double time) {
+    m_time = time;
     // An installer finished, wherever the player is meanwhile.
     if (m_install->finished.exchange(false)) {
         m_waitingForInstaller = m_install->openedInstaller.load();
@@ -879,38 +1199,84 @@ void LauncherApp::draw() {
         if (m_waitingForInstaller)
             checkToolsAsync();
     }
-    std::optional<std::string> pickedDisc, pickedWorkspace;
+    std::optional<std::string> pickedDisc, pickedWorkspace, pickedPack, pickedPackSave;
     {
         std::lock_guard lock(m_picks->mutex);
         pickedDisc = std::exchange(m_picks->disc, std::nullopt);
         pickedWorkspace = std::exchange(m_picks->workspace, std::nullopt);
+        pickedPack = std::exchange(m_picks->pack, std::nullopt);
+        pickedPackSave = std::exchange(m_picks->packSave, std::nullopt);
     }
     if (pickedDisc)
         setDisc(*pickedDisc);
-    if (pickedWorkspace) {
-        m_config.workspace = *pickedWorkspace;
-        if (m_live && m_persist)
-            saveConfig(m_config);
+    if (pickedWorkspace)
+        setWorkspace(*pickedWorkspace);
+    // A pack the player picked is examined first; its import waits for the player's choice.
+    if (pickedPack && m_live && m_persist && m_packPhase == PackPhase::Idle) {
+        m_packExamined = {};
+        startPack(PackAction::Examine, utf8Path(*pickedPack), m_packMode, PackPhase::Examining);
     }
+    if (pickedPackSave && m_live && m_persist &&
+        (m_packPhase == PackPhase::Idle || m_packPhase == PackPhase::ConfirmingExport)) {
+        std::filesystem::path zip = utf8Path(*pickedPackSave);
+        std::string extension = pathUtf8(zip.extension());
+        std::transform(extension.begin(), extension.end(), extension.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const bool added = extension != ".zip";
+        if (added)
+            zip += ".zip";
+        std::error_code ec;
+        if (added && std::filesystem::exists(zip, ec)) {
+            // The dialog asked about the name typed, not about this one: nothing is replaced without asking.
+            m_packZip = zip;
+            m_packPhase = PackPhase::ConfirmingExport;
+            m_packNote = pathUtf8(zip.filename()) +
+                         " already exists. Choose it again to replace it, or type another name.";
+            m_packNoteWarn = true;
+        } else {
+            startPack(PackAction::Export, zip, m_packMode, PackPhase::Exporting);
+        }
+    }
+    pollPack();
+    if (m_toolsCopy.finished.exchange(false))
+        refreshHdArtTools();
     // A finished build moves on to Play by itself; a failed one shows its log,
-    // with what it takes to report it.
-    if (m_live && m_page == Page::Build && m_pipeline.succeeded() && !m_pipeline.running())
-        m_page = Page::Play;
+    // with what it takes to report it. That happens once, when the build ends.
     if (m_live) {
         const bool running = m_pipeline.running();
-        if (m_buildWasRunning && !running && !m_pipeline.succeeded())
-            m_showLog = m_revealLog = true;
+        if (m_buildWasRunning && !running) {
+            // The build writes the HD art locator, which the job reads only when it is made: it is made again.
+            refreshHdArtTools();
+            if (!m_pipeline.succeeded()) {
+                m_showLog = m_revealLog = true;
+            } else if (m_page == Page::Build) {
+                m_page = Page::Play;
+            }
+        }
         m_buildWasRunning = running;
     }
-    // The Options and HD art pages read the game's settings again when they open: the game's menu (F1)
+    // The Picture and HD art pages read the game's settings again when they open: the game's menu (F1)
     // may have changed them.
-    if (m_live && m_page != m_lastPage && (m_page == Page::Options || m_page == Page::HdArt))
+    if (m_live && m_page != m_lastPage && (m_page == Page::Picture || m_page == Page::HdArt))
         readGameSettings();
+    // A page opened starts at its top: the page body would keep the scroll of the page before.
+    if (m_page != m_lastPage) {
+        m_scrollPageTop = true;
+        // A pack question or run left waiting is scrolled to again.
+        m_packPhaseShown = PackPhase::Idle;
+        m_packScrollFrames = 0;
+    }
     m_lastPage = m_page;
     // The texture folder's HD art job is watched on every frame, whatever page is open: the sidebar's
     // check mark and Play depend on it. Nothing is read from disk unless the folder changed.
     if (m_live && m_persist)
         m_hdArt->watchPackage(pathUtf8(hdArtPackage()));
+    // The HD art folder's counts are read here, outside the drawing, whatever page is open.
+    refreshHdArtCount();
+}
+
+void LauncherApp::draw() {
+    update(ImGui::GetTime());
 
     drawBackground();
     const ImVec2 display = ImGui::GetIO().DisplaySize;
@@ -954,13 +1320,18 @@ void LauncherApp::draw() {
                                             palette::kBorderInner, 1.0f);
     }
     ImGui::BeginChild("##page", ImVec2(0.0f, bodyHeight), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+    if (m_scrollPageTop) {
+        ImGui::SetNextWindowScroll(ImVec2(-1.0f, 0.0f));
+        m_scrollPageTop = false;
+    }
     ImGui::BeginChild("##page-body", ImVec2(0.0f, ImGui::GetContentRegionAvail().y - em(3.2f)), ImGuiChildFlags_None,
                       ImGuiWindowFlags_NoBackground);
     switch (m_page) {
     case Page::Disc: drawDiscPage(); break;
     case Page::Tools: drawToolsPage(); break;
-    case Page::Options: drawOptionsPage(); break;
+    case Page::Setup: drawSetupPage(); break;
     case Page::Build: drawBuildPage(); break;
+    case Page::Picture: drawPicturePage(); break;
     case Page::HdArt: drawHdArtPage(); break;
     case Page::Play: drawPlayPage(); break;
     case Page::Count: break;
@@ -975,6 +1346,10 @@ void LauncherApp::drawSidebar(float width) {
     (void)width;
     for (int index = 0; index < static_cast<int>(Page::Count); ++index) {
         const auto page = static_cast<Page>(index);
+        for (const SidebarGroup &group : kSidebarGroups) {
+            if (group.first == page)
+                groupTitle(group.title);
+        }
         const bool reachable = pageReachable(page);
         ImGui::BeginDisabled(!reachable);
         const ImVec2 top = ImGui::GetCursorScreenPos();
@@ -982,7 +1357,8 @@ void LauncherApp::drawSidebar(float width) {
         if (ui::navItem(kPageNames[index], kPageIcons[index], m_page == page))
             goTo(page);
         ImGui::EndDisabled();
-        if (reachable && pageDone(page) && page != Page::Play && page != Page::Options) {
+        // Game folder and Picture have nothing to finish, so they never show a check mark.
+        if (reachable && pageDone(page) && page != Page::Play && page != Page::Setup && page != Page::Picture) {
             const float h = em(2.3f);
             ui::drawIcon(ImGui::GetWindowDrawList(), Icon::Check, ImVec2(top.x + rowWidth - em(1.1f), top.y + h * 0.5f),
                          em(1.0f), palette::kGood);
@@ -1027,11 +1403,10 @@ void LauncherApp::drawFooter() {
         if (running)
             actions.push_back({"Cancel", Icon::Close, false, true, 1});
         else
-            actions.push_back({started ? "Build again" : "Start building", Icon::Gear, true, true, 2});
+            actions.push_back({started ? "Build again" : "Start building", Icon::Gear, true, !m_toolsCopy.running, 2});
     } else if (m_page == Page::HdArt) {
         // Optional: Play is open whether or not the art is made.
-        const hdart::Snapshot shown = hdArtShown();
-        const bool made = shown.state == hdart::State::Done && shown.failed == 0;
+        const bool made = pageDone(Page::HdArt);
         actions.push_back({made ? "Continue" : "Skip", Icon::Play, made, pageReachable(Page::Play), 3});
     } else if (m_page != Page::Play) {
         const auto next = static_cast<Page>(index + 1);
@@ -1262,20 +1637,19 @@ void LauncherApp::drawToolsPage() {
     }
 }
 
-void LauncherApp::drawOptionsPage() {
-    title("Options", "Nothing here is final: you can change any of these at any time, here or in the game's "
-                     "menu (press F1 while playing).");
+void LauncherApp::drawSetupPage() {
+    title("Game folder", "Where the game files are kept, and how many compile jobs the build may use. "
+                         "The folder stays put while a build, HD art job or pack import or export runs.");
     ui::sectionHeader("Files");
     if (ui::beginSettings("files")) {
         ui::settingRow("Game files", "The disc's files are copied here; your saves live with them.");
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextUnformatted(pathUtf8(extractedDisc(utf8Path(m_config.workspace))).c_str());
         ImGui::PopTextWrapPos();
-        // The HD art job runs on the game files, so the folder does not change while the job works.
-        // A job that stalled with no generator behind it is gone, and does not hold the folder.
-        const hdart::Snapshot hdArt = hdArtShown();
-        const bool hdArtWorking = hdart::isWorking(hdArt.state) && !(hdArt.interrupted && !hdArt.alive);
-        ImGui::BeginDisabled(m_pipeline.running() || !m_live || hdArtWorking || m_dataManaged);
+        // The HD art job and a pack import or export work in this folder, so it does not change meanwhile.
+        const bool packOpen = m_packPhase != PackPhase::Idle;
+        ImGui::BeginDisabled(m_pipeline.running() || m_toolsCopy.running || !m_live || hdArtBusy() || packOpen ||
+                             m_dataManaged);
         if (ui::iconButton("Change...", Icon::Folder))
             SDL_ShowOpenFolderDialog(onWorkspacePicked, new std::shared_ptr<DialogPicks>(m_picks), m_window,
                                      m_config.workspace.c_str(), false);
@@ -1283,6 +1657,8 @@ void LauncherApp::drawOptionsPage() {
         if (m_dataManaged) {
             ImGui::SameLine(0.0f, em(0.6f));
             ImGui::TextColored(color(palette::kTextMuted), "Managed by RecompLauncher");
+        } else if (packOpen) {
+            wrapped(palette::kTextMuted, "Finish the pack on the HD art page first.");
         }
         ui::endSettings();
     }
@@ -1299,9 +1675,14 @@ void LauncherApp::drawOptionsPage() {
         }
         ui::endSettings();
     }
-    ui::sectionHeader("Picture");
-    if (ui::beginSettings("picture")) {
-        bool changed = false;
+}
+
+void LauncherApp::drawPicturePage() {
+    title("Picture", "Nothing here is final: you can change any of these at any time, here or in the game's "
+                     "menu (press F1 while playing).");
+    bool changed = false;
+    ui::sectionHeader("Screen");
+    if (ui::beginSettings("screen")) {
         // Above 1x and at 16:9 the game is not at its best yet: worth trying,
         // and easy to take back.
         const auto experimentalNote = [] {
@@ -1310,6 +1691,23 @@ void LauncherApp::drawOptionsPage() {
                                      "You can switch back at any time.");
             ImGui::PopFont();
         };
+        ui::settingRow("Window");
+        static const char *const modes[] = {"Windowed", "Fullscreen"};
+        int mode = m_gameSettings.fullscreen ? 1 : 0;
+        if (ui::segmented("mode", &mode, modes, 2)) {
+            m_gameSettings.fullscreen = mode == 1;
+            changed = true;
+        }
+        ui::settingRow("Aspect ratio", "Auto follows the game's own Screen Size option. 16:9 is experimental.",
+                       "Experimental");
+        static const char *const aspects[] = {"Auto", "4:3", "16:9"};
+        int aspect = std::min(static_cast<int>(m_gameSettings.display.aspect), 2);
+        if (ui::segmented("aspect", &aspect, aspects, 3)) {
+            m_gameSettings.display.aspect = static_cast<gfx::SdlGpuAspect>(aspect);
+            changed = true;
+        }
+        if (m_gameSettings.display.aspect == gfx::SdlGpuAspect::Wide)
+            experimentalNote();
         ui::settingRow("Internal resolution", "A multiple of the PS2's own resolution. Above 1x is experimental.",
                        "Experimental");
         // The same labels as the in-game picker (src/ui/ui_pages.cpp).
@@ -1332,23 +1730,10 @@ void LauncherApp::drawOptionsPage() {
         }
         if (current > 1u)
             experimentalNote();
-        ui::settingRow("Window");
-        static const char *const modes[] = {"Windowed", "Fullscreen"};
-        int mode = m_gameSettings.fullscreen ? 1 : 0;
-        if (ui::segmented("mode", &mode, modes, 2)) {
-            m_gameSettings.fullscreen = mode == 1;
-            changed = true;
-        }
-        ui::settingRow("Aspect ratio", "Auto follows the game's own Screen Size option. 16:9 is experimental.",
-                       "Experimental");
-        static const char *const aspects[] = {"Auto", "4:3", "16:9"};
-        int aspect = std::min(static_cast<int>(m_gameSettings.display.aspect), 2);
-        if (ui::segmented("aspect", &aspect, aspects, 3)) {
-            m_gameSettings.display.aspect = static_cast<gfx::SdlGpuAspect>(aspect);
-            changed = true;
-        }
-        if (m_gameSettings.display.aspect == gfx::SdlGpuAspect::Wide)
-            experimentalNote();
+        ui::endSettings();
+    }
+    ui::sectionHeader("Movies");
+    if (ui::beginSettings("movies")) {
         static constexpr const char *kVideoQualityLabels[] = {
             "0 - Off",
             "1 - Low (FSR1 2x)",
@@ -1373,10 +1758,10 @@ void LauncherApp::drawOptionsPage() {
                        "Plays 1080p/4K videos placed in mods/movies/ when present; falls back to the real-time filter otherwise.");
         if (ui::toggle("hdmovies", &m_gameSettings.display.hdMovies))
             changed = true;
-        if (changed)
-            writeGameSettings();
         ui::endSettings();
     }
+    if (changed)
+        writeGameSettings();
 }
 
 void LauncherApp::drawBuildPage() {
@@ -1525,7 +1910,7 @@ void LauncherApp::drawLogTools() {
     ImGui::SameLine(0.0f, em(0.6f));
     // The whole log, for attaching to an issue.
     if (ui::iconButton("Open log folder", Icon::Folder) && m_live)
-        SDL_OpenURL(fileUrl(utf8Path(m_config.workspace)).c_str());
+        openFolder(utf8Path(m_config.workspace));
     ImGui::SameLine(0.0f, em(0.6f));
     if (ui::iconButton("Report a problem", Icon::Link) && m_live)
         SDL_OpenURL("https://github.com/NathanMaia/DQ8-Recompiled/issues/new");
@@ -1575,31 +1960,120 @@ std::string LauncherApp::bugReport() const {
 }
 
 void LauncherApp::drawHdArtPage() {
-    title("HD art", "Sharper menus, icons and text, made on this computer.");
-    wrapped(palette::kText, "It is generated from your own copy of the game, on this computer: nothing is downloaded. "
-                            "It takes a few minutes and about 800 MB of disk space.");
+    title("HD art", "Sharper menus, icons and text, made on this computer or imported.");
+    // Every section is drawn in every state. Making comes right after Status, so its button, progress and
+    // Cancel show without scrolling. Each section that has a Cancel has its own IDs: both can show at once.
+    drawHdArtStatus();
+    ImGui::PushID("make");
+    drawHdArtMake();
+    ImGui::PopID();
     ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
-    wrapped(palette::kTextMuted, "It is optional: the game plays the same without it. Closing the launcher does not "
-                                 "stop it; open this page again to see how far it got.");
-    ImGui::Dummy(ImVec2(0.0f, em(0.9f)));
+    drawHdArtInGame();
+    ImGui::PushID("pack");
+    drawHdArtPack();
+    ImGui::PopID();
+}
 
-    if (m_live && !m_hdArt->available()) {
+void LauncherApp::drawHdArtStatus() {
+    ui::sectionHeader("Status");
+    const hdart::Snapshot shown = hdArtShown();
+    // Off while the folder is missing: it is created by the first art or the first import.
+    ImGui::BeginDisabled(!m_hdArtFolderExists);
+    if (ui::iconButton("Open folder", Icon::Folder) && m_live)
+        openFolder(hdArtPackage());
+    ImGui::EndDisabled();
+    ImGui::SameLine(0.0f, em(0.8f));
+    ImGui::AlignTextToFramePadding();
+    switch (packStatus(m_hdArtImages, shown)) {
+    case PackStatus::NotInstalled: wrapped(palette::kTextMuted, "Not installed yet."); break;
+    case PackStatus::Making: wrapped(palette::kText, "Being made: " + imagesWord(m_hdArtImages) + " so far."); break;
+    case PackStatus::InstalledCurrent:
+        wrapped(palette::kGood, "Installed: " + imagesWord(m_hdArtImages) + ", current version.");
+        break;
+    case PackStatus::InstalledUnknown:
+        wrapped(palette::kGood, "Installed: " + imagesWord(m_hdArtImages) + ".");
+        break;
+    case PackStatus::Outdated: wrapped(palette::kWarn, "Made with an older version. It still works."); break;
+    case PackStatus::Missing: wrapped(palette::kWarn, imagesMissing(shown.failed) + "."); break;
+    case PackStatus::Unfinished:
+        wrapped(palette::kWarn, "Unfinished: " + imagesWord(m_hdArtImages) + " so far.");
+        break;
+    }
+    ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
+}
+
+void LauncherApp::drawHdArtInGame() {
+    ui::sectionHeader("In the game");
+    // Both need an internal resolution of 2x or more. The scale is the player's choice, so the page offers 2x.
+    if (m_gameSettings.resolutionScale < 2u) {
         ui::icon(Icon::Warning, em(1.2f), palette::kWarn);
         ImGui::SameLine(0.0f, em(0.5f));
-        wrapped(palette::kWarn, "HD art is not available here. " + m_hdArt->problem());
+        wrapped(palette::kWarn, "Both need an internal resolution of 2x or more.");
+        ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
+        if (ui::iconButton("Use 2x", Icon::Display) && m_live) {
+            m_gameSettings.resolutionScale = 2u;
+            writeGameSettings();
+        }
+        ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
+    }
+    bool changed = false;
+    if (ui::beginSettings("ingame")) {
+        ui::settingRow("HD interface art", "Sharper menus, icons, portraits and maps.");
+        if (ui::toggle("hdtextures", &m_gameSettings.display.hdTextures))
+            changed = true;
+        ui::settingRow("HD text", "Redraws the game's letters with a clean font.");
+        if (ui::toggle("hdfont", &m_gameSettings.display.hdFont))
+            changed = true;
+        ui::endSettings();
+    }
+    if (changed)
+        writeGameSettings();
+}
+
+void LauncherApp::drawHdArtMake() {
+    ui::sectionHeader("Make it on this computer");
+    if (m_live && m_toolsCopy.running) {
+        wrapped(palette::kText, "Copying the HD art tools...");
+        progressBar(m_toolsCopy.fraction, em(0.7f), m_time);
+        ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
+        if (ui::iconButton("Cancel", Icon::Close))
+            m_toolsCopy.cancel = true;
+        return;
+    }
+    if (m_live && m_hdArtCopiesMissing) {
+        wrapped(palette::kWarn, "Making HD art needs its tools copied into the game folder. The game plays without them.");
+        {
+            std::lock_guard lock(m_toolsCopy.mutex);
+            if (!m_toolsCopy.error.empty())
+                wrapped(palette::kBad, m_toolsCopy.error);
+        }
+        ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
+        if (ui::iconButton("Copy the tools", Icon::Folder, true))
+            startToolsCopy();
+        return;
+    }
+    if (!generatorAvailable()) {
+        ui::icon(Icon::Warning, em(1.2f), palette::kWarn);
+        ImGui::SameLine(0.0f, em(0.5f));
+        wrapped(palette::kWarn, "Making HD art is not available on this system. You can still import a pack.");
+        if (m_live && !m_hdArt->problem().empty())
+            wrapped(palette::kTextMuted, m_hdArt->problem());
         if (!m_hdArtSetupError.empty())
             wrapped(palette::kTextMuted, m_hdArtSetupError);
         return;
     }
 
-    // The art is only made at 2x or more; the scale is the player's choice, so this only says so.
-    if (m_gameSettings.resolutionScale < 2u) {
-        ui::icon(Icon::Warning, em(1.2f), palette::kWarn);
-        ImGui::SameLine(0.0f, em(0.5f));
-        wrapped(palette::kWarn,
-                "The result needs an internal resolution of 2x or more. Change it on the Options page.");
-        ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
-    }
+    // Not while a pack is asked about, imported or exported: both would write into the same folder at once.
+    const bool packOpen = m_packPhase != PackPhase::Idle;
+    if (packOpen)
+        wrapped(palette::kTextMuted, "First finish or cancel the pack import or export, further down.");
+    // A button that starts the generator. The click counts only on a live page.
+    const auto startButton = [&](const char *label, Icon icon, bool primary) {
+        ImGui::BeginDisabled(packOpen);
+        const bool pressed = ui::iconButton(label, icon, primary);
+        ImGui::EndDisabled();
+        return pressed && m_live;
+    };
 
     const hdart::Snapshot shown = hdArtShown();
     // A start error belongs to the job shown when it happened: once another job is shown, it is dropped.
@@ -1624,9 +2098,9 @@ void LauncherApp::drawHdArtPage() {
         ImGui::SameLine(0.0f, em(0.5f));
         wrapped(palette::kBad, reason);
         if (shown.state == hdart::State::Error && shown.failed > 0)
-            wrapped(palette::kBad, std::to_string(shown.failed) + " images failed.");
-        ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
-        if (ui::iconButton("Try again", Icon::Reset, true))
+            wrapped(palette::kBad, imagesMissing(shown.failed) + ".");
+        ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
+        if (startButton("Try again", Icon::Reset, true))
             startHdArt();
         return;
     }
@@ -1639,7 +2113,7 @@ void LauncherApp::drawHdArtPage() {
         wrapped(palette::kTextMuted, "Force stop ends it. The images already made are kept.");
         if (m_hdArtCancelSent)
             wrapped(palette::kWarn, "Cancel sent. It has not stopped yet, because the generator is not answering.");
-        ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
+        ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
         const char *cancelLabel = "Cancel";
         if (shown.state == hdart::State::Cancelling)
             cancelLabel = "Cancelling...";
@@ -1659,7 +2133,10 @@ void LauncherApp::drawHdArtPage() {
             forceStopHdArt();
         if (!m_hdArtStopError.empty()) {
             wrapped(palette::kBad, m_hdArtStopError);
-            wrapped(palette::kTextMuted, "To stop it by hand, end python.exe in Task Manager.");
+            // Some errors already end with this hint: it is said once.
+            const std::string hint = hdart::manualStopHint().substr(1);
+            if (m_hdArtStopError.find(hint) == std::string::npos)
+                wrapped(palette::kTextMuted, hint);
         }
         return;
     }
@@ -1669,8 +2146,8 @@ void LauncherApp::drawHdArtPage() {
         ui::icon(Icon::Info, em(1.2f), palette::kWarn);
         ImGui::SameLine(0.0f, em(0.5f));
         wrapped(palette::kWarn, "It stopped before it finished. Continue resumes it from what is already made.");
-        ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
-        if (ui::iconButton("Continue", Icon::Play, true))
+        ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
+        if (startButton("Continue", Icon::Play, true))
             startHdArt();
         return;
     }
@@ -1699,7 +2176,7 @@ void LauncherApp::drawHdArtPage() {
                                duration(static_cast<double>(shown.etaMs) / 1000.0).c_str());
         }
         progressBar(shown.percent >= 0 ? shown.percent / 100.0 : -1.0, em(0.7f), m_time);
-        ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
+        ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
 
         // The step, then the images done and the time so far.
         if (shown.stageCount > 0 && shown.stageIndex >= 1 && shown.stageIndex <= shown.stageCount) {
@@ -1721,12 +2198,13 @@ void LauncherApp::drawHdArtPage() {
         }
         if (!counts.empty())
             wrapped(palette::kTextMuted, counts);
-        ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
+        ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
         const bool cancelling = shown.state == hdart::State::Cancelling;
         ImGui::BeginDisabled(cancelling);
         if (ui::iconButton(cancelling ? "Cancelling..." : "Cancel", Icon::Close) && m_live)
             m_hdArt->cancel();
         ImGui::EndDisabled();
+        wrapped(palette::kTextMuted, "You can close the launcher: this keeps going.");
         return;
     }
 
@@ -1734,13 +2212,12 @@ void LauncherApp::drawHdArtPage() {
         // Finished, but some images were not made: the pack is partial, so it is not called ready.
         ui::icon(Icon::Warning, em(1.2f), palette::kWarn);
         ImGui::SameLine(0.0f, em(0.5f));
-        wrapped(palette::kWarn, "HD art is incomplete: " + std::to_string(shown.failed) + " images failed.");
+        wrapped(palette::kWarn, "HD art is incomplete: " + imagesMissing(shown.failed) + ".");
         ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
+        if (startButton("Try again", Icon::Reset, true))
+            startHdArt();
         wrapped(palette::kTextMuted, "The generator's log, with the details: " +
                                          pathUtf8(hdArtPackage() / kHdArtWork / kHdArtLog) + ".");
-        ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
-        if (ui::iconButton("Try again", Icon::Reset, true))
-            startHdArt();
         return;
     }
 
@@ -1748,25 +2225,168 @@ void LauncherApp::drawHdArtPage() {
         ui::icon(Icon::Check, em(1.1f), palette::kGood);
         ImGui::SameLine(0.0f, em(0.4f));
         ImGui::TextColored(color(palette::kGood), "HD art is ready.");
-        ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
-        wrapped(palette::kTextMuted, "It is in " + pathUtf8(hdArtPackage()) + ".");
-        ImGui::Dummy(ImVec2(0.0f, em(0.2f)));
-        wrapped(palette::kTextMuted, "The game uses it while HD interface art is on in its menu (press F1 in the game).");
+        // "In the game" sits below: the one thing still needed there is said here.
+        if (m_gameSettings.resolutionScale < 2u)
+            wrapped(palette::kWarn, "To see it, press Use 2x under In the game, below.");
+        else
+            wrapped(palette::kTextMuted, "The game uses it while HD interface art is on, below.");
+        // Still usable, and Continue stays open: the update is optional, like the art itself.
         if (hdart::offersUpdate(shown)) {
-            // Still usable, and Continue stays open: the update is optional, like the art itself.
-            ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
-            wrapped(palette::kWarn, "It was made by an older version of the generator. It still works; update it to get "
-                                    "the current art.");
-            ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
-            if (ui::iconButton("Update HD art", Icon::Reset, true))
+            if (startButton("Update HD art", Icon::Reset, true))
                 startHdArt();
+            wrapped(palette::kTextMuted, "An older version made it. Updating gets the current art.");
         }
         return;
     }
 
-    // Not made yet.
-    if (ui::iconButton("Generate HD art", Icon::Gear, true))
+    // Not made yet: the button comes before the small print.
+    wrapped(palette::kText, "Uses your game and your graphics card: a few minutes and about 800 MB.");
+    if (startButton("Generate HD art", Icon::Gear, true))
         startHdArt();
+    wrapped(palette::kTextMuted, "Optional: the game plays the same without it.");
+}
+
+void LauncherApp::drawHdArtPack() {
+    ui::sectionHeader("Import and export");
+    wrapped(palette::kTextMuted, "Move finished HD art between computers as a .zip file.");
+    ImGui::Dummy(ImVec2(0.0f, em(0.2f)));
+    wrapped(palette::kWarn, "The images are Square Enix's art, enlarged. DQ8Recomp does not host or provide packs.");
+    ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
+    wrapped(palette::kTextMuted, "Folder: " + pathUtf8(hdArtPackage()));
+    ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
+
+    const PackJob::Snapshot run = packRun();
+    // Read before the buttons below can change them: a new panel is drawn, and scrolled to, on the next frame.
+    const PackPhase phase = m_packPhase;
+    const std::string note = m_packNote;
+    const bool changed = phase != m_packPhaseShown || note != m_packNoteShown;
+    switch (phase) {
+    case PackPhase::Idle: {
+        // Not while the generator makes art: a pack would be read or written beside the images being made.
+        const bool generating = hdArtBusy();
+        ImGui::BeginDisabled(generating);
+        if (ui::iconButton("Import pack...", Icon::Folder) && m_live && m_persist) {
+            SDL_ShowOpenFileDialog(onPackPicked, new std::shared_ptr<DialogPicks>(m_picks), m_window, kPackFilters, 2,
+                                   nullptr, false);
+        }
+        ImGui::SameLine(0.0f, em(0.6f));
+        if (ui::iconButton("Export pack...", Icon::Folder) && m_live && m_persist) {
+            m_packNote.clear();
+            m_packPhase = PackPhase::ConfirmingExport;
+        }
+        ImGui::EndDisabled();
+        if (generating) {
+            ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
+            wrapped(palette::kTextMuted, "Import and export wait until the HD art is made.");
+        }
+        if (!m_packNote.empty()) {
+            ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
+            wrapped(m_packNoteWarn ? palette::kWarn : palette::kGood, m_packNote);
+        }
+        break;
+    }
+    case PackPhase::ConfirmingExport:
+        // The save dialog comes after this line, so the player reads the notice above before choosing a file.
+        wrapped(palette::kText, "Exporting writes a .zip with these images. Choose where to save it.");
+        if (!m_packNote.empty())
+            wrapped(palette::kWarn, m_packNote);
+        ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
+        if (ui::iconButton("Choose where to save...", Icon::Folder, true) && m_live && m_persist) {
+            // After a name that was taken, the dialog opens on that file and asks before replacing it.
+            const std::string suggested = pathUtf8(
+                m_packNote.empty() ? utf8Path(m_config.workspace) / "dq8-hd-pack.zip" : m_packZip);
+            SDL_ShowSaveFileDialog(onPackSaved, new std::shared_ptr<DialogPicks>(m_picks), m_window, kPackFilters, 2,
+                                   suggested.c_str());
+        }
+        ImGui::SameLine(0.0f, em(0.6f));
+        if (ui::iconButton("Cancel", Icon::Close)) {
+            m_packNote.clear();
+            m_packPhase = PackPhase::Idle;
+        }
+        break;
+    case PackPhase::Examining:
+    case PackPhase::Importing:
+    case PackPhase::Exporting: {
+        if (m_packPhase == PackPhase::Importing && run.report.publishing) {
+            // From stage=publish the script writes the pack and no longer heeds a cancel: no Cancel is offered.
+            wrapped(palette::kText, "Publishing the pack...");
+            ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
+            progressBar(-1.0, em(0.7f), m_time);
+            ImGui::Dummy(ImVec2(0.0f, em(0.4f)));
+            wrapped(palette::kTextMuted, "The images are being written into the HD art folder. This step cannot be "
+                                         "cancelled.");
+            break;
+        }
+        const char *what = m_packPhase == PackPhase::Examining ? "Checking the pack"
+                           : m_packPhase == PackPhase::Importing ? "Importing"
+                                                                 : "Exporting";
+        if (run.report.total > 0) {
+            wrapped(palette::kText, std::string(what) + ": " + std::to_string(run.report.done) + " of " +
+                                        std::to_string(run.report.total) + " images.");
+            ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
+            progressBar(static_cast<double>(run.report.done) / static_cast<double>(run.report.total), em(0.7f), m_time);
+        } else {
+            wrapped(palette::kText, std::string(what) + "...");
+            ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
+            progressBar(-1.0, em(0.7f), m_time);
+        }
+        ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
+        ImGui::BeginDisabled(m_packCancelAsked);
+        if (ui::iconButton(m_packCancelAsked ? "Cancelling..." : "Cancel", Icon::Close) && m_live) {
+            m_packCancelAsked = true;
+            m_pack.cancel();
+        }
+        ImGui::EndDisabled();
+        break;
+    }
+    case PackPhase::Confirming: {
+        const PackReport &found = m_packExamined;
+        wrapped(palette::kText, "The pack has " + imagesWord(found.images) + ".");
+        if (found.recipeState == "older")
+            wrapped(palette::kWarn, "Made with an older version. It works, and you can update it here later.");
+        else if (found.recipeState == "newer")
+            wrapped(palette::kWarn, "Made by a newer version of DQ8Recomp. Some images may be skipped.");
+        ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
+        wrapped(palette::kTextMuted, "New to your folder: " + std::to_string(found.added) + ".");
+        wrapped(palette::kTextMuted, "Already there and the same: " + std::to_string(found.same) + ".");
+        wrapped(palette::kTextMuted, "Already there but different: " + std::to_string(found.different) + ".");
+        wrapped(palette::kTextMuted, "Not part of the pack list, so skipped: " + std::to_string(found.skipped) + ".");
+        wrapped(palette::kTextMuted, "Listed but missing from the pack: " + std::to_string(found.missing) + ".");
+        ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
+
+        // Replacing is a choice of its own: the default keeps the images already there.
+        static const char *const kModes[] = {"Add only missing images", "Replace my images"};
+        int mode = m_packMode == PackImportMode::ReplaceAll ? 1 : 0;
+        if (ui::segmented("packmode", &mode, kModes, 2))
+            m_packMode = mode == 1 ? PackImportMode::ReplaceAll : PackImportMode::AddMissing;
+        const bool replacing = m_packMode == PackImportMode::ReplaceAll;
+        wrapped(replacing ? palette::kWarn : palette::kTextMuted,
+                replacing ? "Replaces the images you have with the pack's copies. This cannot be undone: export "
+                            "first to keep yours."
+                          : "Keeps the images you have and adds the ones that are missing.");
+        ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
+        ImGui::BeginDisabled(hdArtBusy());
+        if (ui::iconButton(replacing ? "Replace my images" : "Import", Icon::Check, true) && m_live && m_persist)
+            startPack(PackAction::Import, m_packZip, m_packMode, PackPhase::Importing);
+        ImGui::EndDisabled();
+        ImGui::SameLine(0.0f, em(0.6f));
+        if (ui::iconButton("Cancel", Icon::Close)) {
+            m_packPhase = PackPhase::Idle;
+            m_packExamined = {};
+        }
+        break;
+    }
+    }
+    // This section is the page's last: its bottom is the page's bottom.
+    if (changed)
+        m_packScrollFrames = kPackScrollFrames;
+    if (m_packScrollFrames > 0) {
+        --m_packScrollFrames;
+        ImGui::SetScrollHereY(1.0f);
+    }
+    m_packScrollLeft = ImGui::GetScrollMaxY() - ImGui::GetScrollY();
+    m_packPhaseShown = phase;
+    m_packNoteShown = note;
 }
 
 void LauncherApp::drawPlayPage() {
@@ -1823,15 +2443,20 @@ void LauncherApp::drawPlayPage() {
     }
 
     ImGui::Dummy(ImVec2(0.0f, em(1.6f)));
-    const float row = em(31.0f);
+    // One centred row, each button as wide as its label. The helper is qualified because the Play
+    // button's own buttonWidth above shadows it.
+    const float row = dq8::launcher::buttonWidth("Game files") + dq8::launcher::buttonWidth("Picture") +
+                      dq8::launcher::buttonWidth("HD art") + dq8::launcher::buttonWidth("Rebuild") +
+                      em(0.6f) * 3.0f;
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (width - row) * 0.5f));
-    if (ui::iconButton("Game files", Icon::Folder) && m_live) {
-        const std::string url = "file://" + pathUtf8(extractedDisc(utf8Path(m_config.workspace)));
-        SDL_OpenURL(url.c_str());
-    }
+    if (ui::iconButton("Game files", Icon::Folder) && m_live)
+        openFolder(extractedDisc(utf8Path(m_config.workspace)));
     ImGui::SameLine(0.0f, em(0.6f));
-    if (ui::iconButton("Options", Icon::Interface))
-        goTo(Page::Options);
+    if (ui::iconButton("Picture", Icon::Display))
+        goTo(Page::Picture);
+    ImGui::SameLine(0.0f, em(0.6f));
+    if (ui::iconButton("HD art", Icon::Camera))
+        goTo(Page::HdArt);
     ImGui::SameLine(0.0f, em(0.6f));
     if (ui::iconButton("Rebuild", Icon::Gear))
         m_page = Page::Build;

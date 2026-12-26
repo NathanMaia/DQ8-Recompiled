@@ -36,11 +36,12 @@ std::string pathToUtf8(const std::filesystem::path &path);
 // envPath is set but finds nothing, the settings folder is not searched instead.
 Tools locateTools(const std::string &settingsPath, const std::string &envPath);
 
-// Why the generator cannot run with these tools; empty when it can. Only Windows runs it.
+// Why the generator cannot run with these tools; empty when its parts are all there. Windows and Linux run it.
 std::string toolsProblem(const Tools &tools);
 // Why the file at path cannot be started as a program: it is missing, damaged, or a 16-bit or DOS program
 // (Windows shows a dialog for those instead of running them). Empty when it is a 32-bit or 64-bit program.
-// The generator's python is checked with this before it is launched.
+// On Linux a file without execute permission is refused too. The generator's python is checked with this
+// before it is launched.
 std::string executableProblem(const std::string &path);
 
 // python -I -X utf8 <script> --dados <dataDir> --saida <packageDir> --upscaler <exe> --modelos <dir> --id <id>
@@ -48,6 +49,8 @@ std::vector<std::string> generatorArguments(const Tools &tools, const std::strin
                                             const std::string &packageDir, uint64_t id);
 // The arguments as one command line, quoted the way the C runtime reads them back.
 std::string commandLine(const std::vector<std::string> &args);
+// How to end a hung generator by hand, as a sentence to add after an error. It starts with a space.
+std::string manualStopHint();
 
 // The state status.txt gives. None: there is no status yet.
 enum class State : uint8_t { None, Starting, Running, Cancelling, Cancelled, Error, Done };
@@ -173,6 +176,10 @@ struct PackRefresh {
     }
 };
 
+// The images of a pack folder that the game can read: <group>/<16 lowercase hex digits>.png. Folders whose
+// name starts with '_' (work, capture) are not groups. Reads the disk: not for every frame.
+uint64_t countPackImages(const std::string &packageDir);
+
 class HdArtJob {
 public:
     // settingsPath is the game's settings.ini. Its folder is searched for hdart-tools.txt, unless
@@ -200,10 +207,12 @@ public:
     bool cancel();
     // Ends the generator's process of a job that has stopped reporting, while its lock is held. The status is
     // read again and must still be the one that stalled: same job, pid and beat, in a working state. Only a
-    // process confirmed to be the generator's is ended: this client's own process, the configured python, or a
-    // python.exe or pythonw.exe whose id the status names. Except for this client's own process while its
-    // status names no pid, which is ended through its own handle without the lock and start-time checks, the
-    // process must have started no later than that status was last written. The images already made are kept.
+    // process confirmed to be the generator's is ended: this client's own process, the configured python, or
+    // (Windows) a python.exe or pythonw.exe whose id the status names, or (Linux) a process whose command line
+    // runs the configured script with the job's id. Except for this client's own process while its status names
+    // no pid, which is ended without the lock check, the process must have started no later than that status was
+    // last written (Windows; on Linux the job id in the command line does this). On Linux the generator's whole
+    // process group ends, so the upscaler it started ends too. The images already made are kept.
     // False, with error, when nothing is ended; then the process is left as it is.
     bool forceStop(std::string &error);
     // The latest reading, copied under a lock. No disk access.
@@ -229,7 +238,7 @@ private:
     Heartbeat heartbeat_;
     Snapshot snapshot_;
     std::string exitError_;   // set when the generator this process started exited with an error
-    void *process_ = nullptr; // that generator's process handle (Windows)
+    void *process_ = nullptr; // that generator's process: a handle on Windows, its pid on Linux
     std::thread reader_;
 };
 

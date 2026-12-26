@@ -1187,7 +1187,7 @@ struct SdlGpuBackend::Impl {
             // No usable font: the HUD keeps the PS2 art, which is named once.
             if (result.status == HdHudStatus::NoFont && !hdHudFontReported) {
                 hdHudFontReported = true;
-                std::fprintf(stderr, "[gfx] HD HUD unavailable: no usable font in %%SystemRoot%%\\Fonts\n");
+                std::fprintf(stderr, "[gfx] HD HUD unavailable: no usable font (%%SystemRoot%%\\Fonts, DQ8_HD_FONT_FILE, DQ8_HD_HUD_FONT_FILE, built-in (Linux))\n");
             }
             hdHud->remember(serial, SdlGpuHdHud::Entry{});
             return true;

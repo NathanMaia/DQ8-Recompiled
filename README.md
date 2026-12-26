@@ -68,7 +68,7 @@ computer, from your disc.
    computer, longer on an older one. Then press **Play**.
 
 Your game files and saves are kept in a `DQ8Recomp` folder in your home folder;
-the launcher's Options page can choose another before you build. To update,
+the launcher's **Game folder** page can choose another before you build. To update,
 download the latest release again and open it: your saves stay, and the build
 only redoes what changed. In the game, **F1** opens the menu for controls,
 display and sound. [Running and controls](https://github.com/Sinan-Karakaya/DQ8-Recompiled/wiki/Running)
@@ -83,13 +83,25 @@ HD art replaces the game's images with versions upscaled by
 [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN). Item icons and portraits
 are upscaled by a 50/50 mix of [4x-FSMangaV2](https://openmodeldb.info/models/4x-FSMangaV2)
 and [Anime4K](https://github.com/bloc97/Anime4K), with light sharpening. It is made
-on your own computer, from your own disc. **Making HD art works on Windows only**
-for now. The Windows download includes the upscaler, so
-nothing else needs installing; the upscaler runs on your graphics card through
-Vulkan.
+on your own computer, from your own disc. **Making HD art works on Windows and on
+Linux on x86-64.** On Linux on ARM it is experimental: its download includes the
+upscaler only when that build passed. The Windows and Linux x86-64 downloads include
+the upscaler, so nothing else needs installing; the upscaler runs on your graphics
+card through Vulkan, so the card needs working Vulkan drivers.
 
-Start it from the launcher, or press **F1** in the game and open the same option.
-Both show its progress. Making the art takes a long time, so let it finish.
+Start it from the launcher's **HD art** page, or press **F1** in the game and open
+the **HD art** page. Both show its progress. Making the art takes a long time, so let
+it finish.
+
+HD text, the sharper letters of menus and the HUD, works on Windows and on Linux. On
+Linux it uses fonts that come with the project (Liberation Sans and Liberation Serif),
+so no system fonts are needed.
+
+You can also move finished HD art between computers as a `.zip` pack: export it and
+import it on the launcher's **HD art** page, on any system. Or unzip a pack into the
+`mods/textures` folder and press **Reload HD art** in the F1 menu; **Open folder** on
+that page shows the folder. The project does not host or distribute packs. The images
+are Square Enix's art, enlarged.
 
 Making it from the in-game menu while the game is running can cause stutters.
 For smooth play, make it from the launcher with the game closed.
@@ -154,7 +166,7 @@ contributions are welcome.
 | `src/ui` | In-game menu (F1): display, sound, controls and quality-of-life settings |
 | `config` | Version-specific function maps and recompiler settings |
 | `tools` | The launcher, extraction, analysis, code generation, and tests |
-| `thirdparty` | Pinned PS2Recomp, SIMDe and Dear ImGui submodules; FidelityFX FSR 1, Anime4K and 4x-FSMangaV2 files kept in the repository; source archives of the fetched dependencies in `thirdparty/archives` |
+| `thirdparty` | Pinned PS2Recomp, SIMDe and Dear ImGui submodules; FidelityFX FSR 1, Anime4K, 4x-FSMangaV2 and Liberation Fonts files kept in the repository; source archives of the fetched dependencies in `thirdparty/archives` |
 
 Documentation is maintained in the
 [wiki](https://github.com/Sinan-Karakaya/DQ8-Recompiled/wiki).
@@ -174,6 +186,7 @@ Documentation is maintained in the
   [OpenModelDB](https://openmodeldb.info/models/4x-FSMangaV2)), and with
   [Anime4K](https://github.com/bloc97/Anime4K), by bloc97. Both models are kept in
   `thirdparty/` so the project does not depend on their sites staying online.
+- The HD text on Linux uses [Liberation Sans and Liberation Serif](https://github.com/liberationfonts/liberation-fonts), by Red Hat, Inc. and contributors, under the SIL Open Font License 1.1.
 - Scalers, filters and other libraries are credited in [NOTICE](NOTICE).
 
 This is a non-commercial fan project.

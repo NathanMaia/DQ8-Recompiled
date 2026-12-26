@@ -17,8 +17,12 @@ constexpr const char *kPythonProgram = "python.exe";
 constexpr char kSearchSeparator = ':';
 constexpr const char *kPythonProgram = "python3";
 #endif
-// A checkout's upscaler, where the developer puts it: the release's own path.
+// A checkout's upscaler, where the developer puts it: the release's own path. Only Windows' program is an .exe.
+#if defined(_WIN32)
 constexpr const char *kCheckoutUpscaler = "tools/upscaler/realesrgan-ncnn-vulkan.exe";
+#else
+constexpr const char *kCheckoutUpscaler = "tools/upscaler/realesrgan-ncnn-vulkan";
+#endif
 // The HD art locator, beside the game's settings.ini; src/ui/hdart_job.cpp reads it.
 constexpr const char *kLocatorFile = "hdart-tools.txt";
 
@@ -585,10 +589,22 @@ std::filesystem::path findProgram(const std::string &name, const std::string &se
 }
 
 HdArtTools writeHdArtTools(const std::filesystem::path &settingsFile, const Payload *payload,
-                           const std::filesystem::path &checkout, std::string &error) {
+                           const std::filesystem::path &checkout, std::string &error,
+                           const std::filesystem::path &unpacked) {
     std::filesystem::path python, source, upscaler, models;
     std::string version;
-    if (payload) {
+    if (payload && !unpacked.empty() && runsFromAppImage()) {
+        // The AppImage's mount goes away with the launcher, and a generator may outlive it: the locator names
+        // the copies that unpackPayload made beside the unpacked source.
+        const HdArtCopies copies = hdArtCopies(*payload, unpacked);
+        if (!copies.ready)
+            return HdArtTools::NotConfigured;
+        python = copies.python;
+        source = unpacked;
+        upscaler = copies.upscaler;
+        models = copies.models;
+        version = payload->version;
+    } else if (payload) {
         python = payload->python;
         source = payload->source;
         upscaler = payload->upscaler;

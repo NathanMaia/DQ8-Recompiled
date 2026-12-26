@@ -4,6 +4,7 @@ thirdparty/fsmangav2/models/*.param -text
 thirdparty/anime4k/models/*.bin binary
 thirdparty/fsmangav2/models/*.bin binary
 thirdparty/archives/*.tar.gz binary
+*.ttf binary
 tools/upscaler/*.exe binary
 tools/upscaler/*.dll binary
 tools/upscaler/models/*.bin binary

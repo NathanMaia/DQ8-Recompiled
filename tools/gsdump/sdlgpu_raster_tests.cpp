@@ -9196,9 +9196,10 @@ bool runAnisoCases(Harness &harness) {
 
 } // namespace
 
-// The HD text font and HUD cells are drawn with Windows system fonts, so their
-// cases only run there. On Windows a missing font still fails them.
-#ifdef _WIN32
+// The HD text font and HUD cells are drawn with a font: the Windows system fonts,
+// or on Linux the Liberation fonts built into the binary. Elsewhere there is none,
+// so their cases are skipped. On Windows and Linux a missing font still fails them.
+#if defined(_WIN32) || defined(__linux__)
 constexpr bool kHasSystemFonts = true;
 #else
 constexpr bool kHasSystemFonts = false;
