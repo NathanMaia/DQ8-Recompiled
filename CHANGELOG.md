@@ -4,61 +4,68 @@ Changes to this fork, in plain language. [Português abaixo](#português).
 
 This project is a modified fork of [Sinan-Karakaya/DQ8-Recompiled](https://github.com/Sinan-Karakaya/DQ8-Recompiled), which did the original work of running the game natively on a computer. It is free and non-commercial, contains nothing from the game, and is not affiliated with Square Enix or Level-5.
 
+## 2026-12-30
+
+After updating, press **Build again** in the launcher. It takes about as long as the first build.
+
+### Faster on Windows
+- The launcher checks whether your processor has AVX2 and, if so, builds the game to use it.
+- Faster SSE4.1 code, which was switched off by mistake, now runs on every 64-bit PC.
+- In a heavy indoor scene on one test PC, the game went from 21–25 to about 30 frames per second.
+
+### Fixed
+- Characters no longer vanish in the middle of some cutscenes. The game's math now stops at the largest number, as the console's does, instead of turning into "infinity".
+- Whole numbers are turned into decimals the way the console does it, which closes a rare gap in the patterned background of the game's windows (fix from [Sinan-Karakaya/PS2Recomp](https://github.com/Sinan-Karakaya/PS2Recomp)).
+
+### New
+- **Better bug reports.** `dq8.log`, in your game folder, now records your hardware, settings, drive and performance. Your user name is removed, and nothing is sent anywhere. Set `DQ8_DIAG=0` to turn it off.
+
 ## 2026-12-26
 
 ### New
-- **High definition art (optional, on Windows and on Linux on a PC).** Text, menus, icons, portraits and maps can be redrawn in higher resolution. Your computer does it from your own copy of the game, from the launcher or from the F1 menu in the game, with a progress bar. No game images are downloaded or shared.
-- **Sharper text on Linux.** The HD text now works on Linux too, with a font that comes with the project.
-- **HD art packs as .zip files.** You can export your finished HD art and import it on another computer, from the launcher's HD art page, on any system. You can also unzip a pack into the `mods/textures` folder and press **Reload HD art** in the F1 menu. The project does not host or distribute packs, and the images are Square Enix's art, enlarged.
-- **Linux on ARM (experimental).** The HD art maker is included in the Linux ARM download only if its build worked. Importing packs works either way.
-- **Update HD art button.** When a later version improves the art, one click redoes only what changed.
-- **Xbox or Nintendo button icons** in the game's prompts, to match your controller.
-- **Anisotropic filtering up to 16x**, which keeps floors and walls sharp when seen at an angle.
-
-### Better
-- Item icons and character portraits are upscaled with a recipe chosen to keep the original drawing.
-- The project keeps its own copies of the libraries and models it needs, so it does not depend on those websites. FFmpeg and the build tools are still downloaded from their own sites.
-- Missing or damaged files are detected and reported in plain words.
+- **High definition art** (optional; Windows and Linux on x86-64, experimental on Linux on ARM): text, menus, icons, portraits and maps redrawn in higher resolution on your own computer, from your own disc.
+- **HD art packs:** export and import your HD art as a .zip file. The project does not host or distribute packs.
+- **HD text on Linux**, with a font that comes with the project.
+- **Xbox or Nintendo button icons** in the game's prompts.
+- **Anisotropic filtering** up to 16x.
 
 ### Fixed
 - Walking diagonally with the left stick.
+- Missing or damaged files are reported in plain words.
 
-### Not in this release
-- No Mac download: GitHub had no macOS machine to build it on. Macs can still build from source, or use an older release.
+## Credits
 
-### Thanks
-- **Sinan-Karakaya**: the original DQ8-Recompiled.
-- **ran-j** and contributors: PS2Recomp, which translates the game.
-- **Xintao Wang** and contributors: Real-ESRGAN, the image upscaler. **Tencent**: ncnn, which runs it.
-- **Jacob**: the 4x-FSMangaV2 model (CC BY-NC-SA 4.0, non-commercial use only).
-- **bloc97**: Anime4K (MIT).
-- **Level-5** and **Square Enix** made Dragon Quest VIII. Please support them.
-- Every other library and its author are listed in [NOTICE](NOTICE); license details are in [thirdparty/archives](thirdparty/archives/README.md).
+**Sinan-Karakaya** made the original DQ8-Recompiled, and **ran-j** and contributors made PS2Recomp. All other authors and licenses are listed in [NOTICE](NOTICE). **Level-5** and **Square Enix** made Dragon Quest VIII; please support them.
 
 ## Português
 
 Este projeto é um fork modificado de [Sinan-Karakaya/DQ8-Recompiled](https://github.com/Sinan-Karakaya/DQ8-Recompiled), autor do trabalho original de rodar o jogo nativamente no computador. É gratuito, sem fins lucrativos, não contém nada do jogo e não tem vínculo com a Square Enix ou a Level-5.
 
+### 2026-12-30
+
+Depois de atualizar, aperte **Build again** no launcher. Leva mais ou menos o mesmo tempo da primeira compilação.
+
+**Mais rápido no Windows**
+- O launcher verifica se o processador tem AVX2 e, se tiver, compila o jogo para usá-lo.
+- Um código SSE4.1 mais rápido, que estava desligado por engano, agora roda em qualquer PC de 64 bits.
+- Em uma cena interna pesada, em um PC de teste, o jogo passou de 21–25 para cerca de 30 quadros por segundo.
+
+**Correções**
+- Personagens não somem mais no meio de algumas cutscenes. As contas do jogo agora param no maior número possível, como no console, em vez de virar "infinito".
+- A conversão de números inteiros para decimais agora segue o console, o que fecha uma falha rara no fundo estampado das janelas do jogo (correção de [Sinan-Karakaya/PS2Recomp](https://github.com/Sinan-Karakaya/PS2Recomp)).
+
+**Novidades**
+- **Relatos de problemas melhores.** O `dq8.log`, na pasta do jogo, agora registra hardware, configurações, disco e desempenho. O seu nome de usuário é removido e nada é enviado. `DQ8_DIAG=0` desliga.
+
 ### 2026-12-26
 
 **Novidades**
-- **Arte em alta definição (opcional, no Windows e no Linux de PC).** Textos, menus, ícones, retratos e mapas podem ser refeitos em resolução maior. O seu computador faz isso a partir da sua cópia do jogo, pelo launcher ou pelo menu F1, com barra de progresso.
-- **Texto nítido também no Linux.** O texto em alta definição agora funciona no Linux, com uma fonte que vem junto com o projeto.
-- **Pacotes de arte em .zip.** Você pode exportar a arte pronta e importá-la em outro computador, pela página HD art do launcher, em qualquer sistema. Também dá para descompactar um pacote na pasta `mods/textures` e apertar **Reload HD art** no menu F1. O projeto não hospeda nem distribui pacotes, e as imagens são arte da Square Enix, ampliada.
-- **Linux em ARM (experimental).** A geração de arte HD só vem no download para ARM se a compilação dela deu certo. A importação de pacotes funciona de qualquer forma.
-- **Botão "Update HD art".** Quando uma versão futura melhorar a arte, um clique refaz só o que mudou.
-- **Ícones de botões de Xbox ou Nintendo**, de acordo com o seu controle.
-- **Filtro anisotrópico até 16x**, que mantém chão e paredes nítidos vistos de lado.
-
-**Melhorias**
-- Ícones de itens e retratos usam uma receita escolhida para preservar o desenho original.
-- O projeto guarda cópias das bibliotecas e modelos de que precisa (o FFmpeg e as ferramentas de compilação ainda são baixados).
-- Arquivos ausentes ou corrompidos são avisados com clareza.
+- **Arte em alta definição** (opcional; Windows e Linux x86-64, experimental no Linux em ARM): textos, menus, ícones, retratos e mapas refeitos em resolução maior no seu computador, a partir do seu disco.
+- **Pacotes de arte:** exporte e importe a arte HD em um arquivo .zip. O projeto não hospeda nem distribui pacotes.
+- **Texto em alta definição no Linux**, com uma fonte que vem no projeto.
+- **Ícones de botões de Xbox ou Nintendo** nos avisos do jogo.
+- **Filtro anisotrópico** até 16x.
 
 **Correções**
 - Andar na diagonal com o analógico esquerdo.
-
-**Fora deste release**
-- Sem download para Mac: o GitHub não tinha máquina macOS para gerá-lo. No Mac é possível compilar pelo código-fonte ou usar um release anterior.
-
-**Créditos:** os mesmos da seção em inglês; os autores estão em [NOTICE](NOTICE) e as licenças em [thirdparty/archives](thirdparty/archives/README.md).
+- Arquivos ausentes ou corrompidos são avisados com clareza.

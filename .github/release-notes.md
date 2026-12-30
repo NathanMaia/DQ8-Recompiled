@@ -2,13 +2,12 @@ Built from @COMMIT@ on `main`.
 
 ## What's New
 
-- **HD art (optional):** make sharper text, menus, icons, portraits and maps from your own disc, in the launcher or the F1 menu. Windows and Linux x86-64; experimental on Linux ARM64.
-- **HD art packs:** export and import them as .zip files between computers. The project does not host or distribute packs.
-- **HD text on Linux**, with no need for Windows fonts.
-- **Xbox or Nintendo button icons** in the game's prompts.
-- **Anisotropic filtering**, up to 16x.
-- **Fixed** diagonal walking with the left stick.
-- **No Mac download this time:** use release `aa84ff2` or `4c101fc` (Intel only), or build from source.
+- **Faster on Windows:** the game now uses AVX2 when your processor has it. A heavy scene went from 21–25 to about 30 fps on a test PC.
+- **Fixed** characters vanishing in some cutscenes.
+- **Fixed** a rare gap in the background of the game's windows.
+- **Better bug reports:** `dq8.log` now records hardware and performance. It stays on your computer.
+- **Updating:** open the new launcher and press **Build again**. It takes about as long as the first build.
+- **No Mac download:** use release `aa84ff2` or `4c101fc` (Intel only), or build from source.
 
 Full list in [CHANGELOG.md](https://github.com/NathanMaia/DQ8-Recompiled/blob/main/CHANGELOG.md).
 
