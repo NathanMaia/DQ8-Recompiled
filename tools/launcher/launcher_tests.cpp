@@ -2618,6 +2618,24 @@ void freshConfigure() {
     std::filesystem::remove_all(root, ec);
 }
 
+// The game's configure command carries exactly one runtime AVX2 switch: ON on a
+// processor that runs AVX2, OFF on one that does not.
+void gameConfigureAvx2() {
+    const auto avx2Switches = [](const std::vector<std::string> &command) {
+        std::vector<std::string> found;
+        for (const std::string &arg : command)
+            if (arg.rfind("-DPS2X_ENABLE_AVX2=", 0) == 0)
+                found.push_back(arg);
+        return found;
+    };
+    const std::vector<std::string> with = avx2Switches(gameConfigureCommand("cmake", "repo", "build", true));
+    require(with == std::vector<std::string>{"-DPS2X_ENABLE_AVX2=ON"},
+            "a processor with AVX2 gets exactly one AVX2 switch, ON");
+    const std::vector<std::string> without = avx2Switches(gameConfigureCommand("cmake", "repo", "build", false));
+    require(without == std::vector<std::string>{"-DPS2X_ENABLE_AVX2=OFF"},
+            "a processor without AVX2 gets exactly one AVX2 switch, OFF");
+}
+
 #if defined(_WIN32)
 // The CMake and Ninja a Windows build runs come from Visual Studio, and Tools
 // reports the same copies.
@@ -2917,6 +2935,7 @@ int main(int argc, char **argv) try {
     nativePrograms();
     cacheTools();
     freshConfigure();
+    gameConfigureAvx2();
 #if defined(_WIN32)
     buildTools();
     steeringVariables();

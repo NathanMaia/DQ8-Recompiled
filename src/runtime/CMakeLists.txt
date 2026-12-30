@@ -97,6 +97,13 @@ if(DQ8_LINK_GENERATED)
     # Linked last, after everything that calls into the runtime.
     set(DQ8_GAME_ARCHIVES ${DQ8_GENERATED_TARGETS} ps2_runtime)
     target_compile_definitions(dq8 PRIVATE DQ8_LINK_GENERATED=1)
+    # The runtime gets /arch:AVX2 only from ps2_runtime, PRIVATE to it, so dq8
+    # itself would never see __AVX2__. main.cpp checks the CPU for AVX2 when
+    # this is set: MSVC Release builds with PS2X_ENABLE_AVX2 on, as ReleaseMode.cmake sets them.
+    if(MSVC)
+        target_compile_definitions(dq8 PRIVATE
+            $<$<AND:$<BOOL:${PS2X_ENABLE_AVX2}>,$<CONFIG:Release>>:DQ8_REQUIRES_AVX2=1>)
+    endif()
     # The session log and its probes (src/diag). Only main.cpp calls into them:
     # the frame meter and the redaction the other targets use are header-only.
     target_link_libraries(dq8 PRIVATE dq8_diag)

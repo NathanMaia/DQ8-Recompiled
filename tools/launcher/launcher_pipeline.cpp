@@ -15,6 +15,16 @@
 #include <string_view>
 #include <system_error>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace dq8::launcher {
 namespace {
 constexpr const char *kVersion = "SLUS_212.07";
@@ -528,6 +538,32 @@ std::vector<std::string> checkoutLibraryArguments(const std::filesystem::path &r
     std::string slashed = pathUtf8(deps);
     std::replace(slashed.begin(), slashed.end(), '\\', '/');
     return {"-DCMAKE_PREFIX_PATH=" + slashed};
+}
+
+namespace {
+// Whether this processor runs AVX2 and the operating system lets it run. An
+// Arm processor has no AVX2, and other systems read the same from the compiler.
+bool hostHasAvx2() {
+#if defined(_WIN32)
+#if defined(_M_X64) || defined(_M_IX86)
+    return IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE) != 0;
+#else
+    return false;
+#endif
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") != 0;
+#else
+    return false;
+#endif
+}
+} // namespace
+
+std::vector<std::string> gameConfigureCommand(const std::string &cmake, const std::filesystem::path &repo,
+                                              const std::filesystem::path &build, bool processorHasAvx2) {
+    return {cmake, "-S", pathUtf8(repo), "-B", pathUtf8(build), "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+            "-DDQ8_LINK_GENERATED=ON", "-DDQ8_LINK_OVERLAYS=ON", "-DDQ8_GFX_ENABLE_SDLGPU=ON",
+            processorHasAvx2 ? "-DPS2X_ENABLE_AVX2=ON" : "-DPS2X_ENABLE_AVX2=OFF"};
 }
 
 double compileCost(const std::string &file, uint64_t bytes) {
@@ -1142,9 +1178,7 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
         runStage(Stage::ConfigureGame, [&] {
             const std::filesystem::path build = repo / "build" / "game";
             std::vector<std::string> args =
-                withConfigureArgs(build, {m_cmake, "-S", pathUtf8(repo), "-B", pathUtf8(build), "-G", "Ninja",
-                                          "-DCMAKE_BUILD_TYPE=Release", "-DDQ8_LINK_GENERATED=ON",
-                                          "-DDQ8_LINK_OVERLAYS=ON", "-DDQ8_GFX_ENABLE_SDLGPU=ON"});
+                withConfigureArgs(build, gameConfigureCommand(m_cmake, repo, build, hostHasAvx2()));
             // A release builds with its own tools: a ccache another project
             // had left on PATH went between cl and its precompiled header.
             if (payload)

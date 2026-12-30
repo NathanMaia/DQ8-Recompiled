@@ -215,6 +215,10 @@ if(DQ8_BUILD_PS2RECOMP)
         set(PS2X_ENABLE_AVX2 ON)
         set(PS2X_ENABLE_IOP_RPC_TRACE OFF)
     endif()
+    # Before VS 2022 (cl 19.30), /fp:precise still fuses multiply-add, which /arch:AVX2 would then do in the VU sources.
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 19.30)
+        set(PS2X_ENABLE_AVX2 OFF)
+    endif()
     add_subdirectory(thirdparty/PS2Recomp)
 
     if(DQ8_LINK_GENERATED AND TARGET ps2_runtime)

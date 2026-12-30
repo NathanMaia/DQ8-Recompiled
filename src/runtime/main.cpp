@@ -685,8 +685,37 @@ namespace
     }
 }
 
+#if defined(DQ8_REQUIRES_AVX2)
+// Whether this processor runs AVX2 and Windows has enabled it.
+static bool processorHasAvx2()
+{
+    return IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE) != 0;
+}
+
+// The build's AVX2 code would stop with an illegal instruction on a processor
+// without AVX2, so the game says why, on stderr and in a message box (the
+// executable has no console), and the caller exits.
+static void reportMissingAvx2()
+{
+    static const char kMessage[] =
+        "This build of DQ8Recomp needs a processor with AVX2 (Intel Haswell or AMD Excavator or newer), "
+        "and this one does not have it. Build the game on this computer with the launcher, "
+        "which builds for its processor.";
+    std::fprintf(stderr, "%s\n", kMessage);
+    MessageBoxA(nullptr, kMessage, "DQ8Recomp", MB_OK | MB_ICONERROR);
+}
+#endif
+
 int main(int argc, char **argv)
 {
+#if defined(DQ8_REQUIRES_AVX2)
+    // Before anything else starts: the first AVX2 instruction would end the process.
+    if (!processorHasAvx2())
+    {
+        reportMissingAvx2();
+        return 1;
+    }
+#endif
 #ifdef _WIN32
     struct ScopedTimerPeriod {
         bool active = (timeBeginPeriod(1u) == TIMERR_NOERROR);

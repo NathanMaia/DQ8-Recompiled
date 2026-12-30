@@ -205,6 +205,13 @@ std::vector<std::string> configureArguments(const std::filesystem::path &build, 
 // folder when it exists, nothing otherwise (CMake then looks in the system).
 std::vector<std::string> checkoutLibraryArguments(const std::filesystem::path &repo);
 
+// The game's CMake configure command: cmake with the game's folders and the
+// arguments the game builds with, then PS2X_ENABLE_AVX2 ON when the processor
+// runs AVX2 and OFF when it does not. It takes effect on MSVC only, and the
+// other compilers ignore it.
+std::vector<std::string> gameConfigureCommand(const std::string &cmake, const std::filesystem::path &repo,
+                                              const std::filesystem::path &build, bool processorHasAvx2);
+
 #if defined(_WIN32)
 // What runs args after Visual Studio's vcvars64.bat, from a batch file it
 // writes in `workspace`; args themselves when there is no Visual Studio. The
