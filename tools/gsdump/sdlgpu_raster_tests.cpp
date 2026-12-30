@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -39,6 +40,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -8148,6 +8150,54 @@ bool edgeBorderWindowCase() {
     backend->setResolutionScale(1u);
     if (failures != 0u) {
         std::fprintf(stderr, "FAIL: edge border window: %u checks failed\n", failures);
+        return false;
+    }
+    // Every presented game frame is counted, and the time spent showing them and waiting on the
+    // GPU and the swapchain is measured.
+    const dq8::gfx::SdlGpuPresentTimings timings = backend->presentTimings();
+    if (timings.frames == 0u || timings.displayNanos == 0u || timings.swapchainWaitNanos == 0u) {
+        std::fprintf(stderr,
+                     "FAIL: edge border window: presentation timings frames=%llu displayNanos=%llu "
+                     "swapchainWaitNanos=%llu\n",
+                     static_cast<unsigned long long>(timings.frames),
+                     static_cast<unsigned long long>(timings.displayNanos),
+                     static_cast<unsigned long long>(timings.swapchainWaitNanos));
+        return false;
+    }
+
+    // A window refresh shows the overlay over a stopped game. It draws, but it is not a game
+    // frame, and its waits must not reach the timings.
+    struct RefreshOverlay : dq8::gfx::SdlGpuOverlay {
+        uint32_t renders = 0u;
+        bool handleEvent(const SDL_Event &) override { return false; }
+        void render(SDL_GPUCommandBuffer *, SDL_GPUTexture *, uint32_t, uint32_t) override {
+            ++renders;
+        }
+        bool wantsFrames() override { return true; }
+        bool capturesInput() const override { return false; }
+    } refreshOverlay;
+    backend->setOverlay(&refreshOverlay);
+    const dq8::gfx::SdlGpuPresentTimings before = backend->presentTimings();
+    bool pumped = true;
+    for (int pump = 0; pump < 5; ++pump) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(pump == 0 ? 60 : 20));
+        pumped = backend->pumpEvents() && pumped;
+    }
+    backend->setOverlay(nullptr);
+    const dq8::gfx::SdlGpuPresentTimings after = backend->presentTimings();
+    if (!pumped || refreshOverlay.renders == 0u || after.frames != before.frames ||
+        after.gpuWaitNanos != before.gpuWaitNanos ||
+        after.swapchainWaitNanos != before.swapchainWaitNanos) {
+        std::fprintf(stderr,
+                     "FAIL: edge border window: window refresh pumped=%d renders=%u "
+                     "frames %llu -> %llu gpuWaitNanos %llu -> %llu swapchainWaitNanos %llu -> %llu\n",
+                     pumped ? 1 : 0, refreshOverlay.renders,
+                     static_cast<unsigned long long>(before.frames),
+                     static_cast<unsigned long long>(after.frames),
+                     static_cast<unsigned long long>(before.gpuWaitNanos),
+                     static_cast<unsigned long long>(after.gpuWaitNanos),
+                     static_cast<unsigned long long>(before.swapchainWaitNanos),
+                     static_cast<unsigned long long>(after.swapchainWaitNanos));
         return false;
     }
     std::printf("edge border window: ok\n");

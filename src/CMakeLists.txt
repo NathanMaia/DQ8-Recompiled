@@ -2,4 +2,5 @@
 # available, so the targets have to exist first.
 add_subdirectory(gfx)
 add_subdirectory(ui)
+add_subdirectory(diag)
 add_subdirectory(runtime)

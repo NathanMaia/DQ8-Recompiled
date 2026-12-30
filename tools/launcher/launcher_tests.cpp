@@ -1531,6 +1531,48 @@ void loggedProcess() {
             "and does not wait out the child");
     std::filesystem::remove_all(folder, ec);
 }
+// The last run's log is kept beside the next one: a log moves to X.previous.log,
+// replacing the copy there. An empty or missing log moves nothing, and a move that
+// fails is ignored.
+void previousLog() {
+    const std::filesystem::path folder = std::filesystem::temp_directory_path() / "dq8-launcher-previous-log";
+    const std::filesystem::path log = folder / "dq8.log", previous = folder / "dq8.previous.log";
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    std::filesystem::create_directories(folder, ec);
+    const auto writeText = [](const std::filesystem::path &file, const std::string &text) {
+        std::ofstream(file, std::ios::binary) << text;
+    };
+    const auto readText = [](const std::filesystem::path &file) {
+        std::ifstream stream(file, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    };
+    const auto present = [](const std::filesystem::path &file) {
+        std::error_code failure;
+        return std::filesystem::exists(file, failure);
+    };
+
+    writeText(log, "first");
+    keepPreviousLog(log);
+    require(!present(log) && readText(previous) == "first", "a log is kept as the previous one");
+    writeText(log, "second");
+    keepPreviousLog(log);
+    require(!present(log) && readText(previous) == "second", "and replaces the one before");
+    writeText(log, "");
+    keepPreviousLog(log);
+    require(present(log) && readText(previous) == "second", "an empty log is left alone");
+    std::filesystem::remove(log, ec);
+    keepPreviousLog(log);
+    require(!present(log) && readText(previous) == "second", "a missing log is left alone");
+    // A folder where the previous log should go: the move fails, and the log stays.
+    std::filesystem::remove(previous, ec);
+    std::filesystem::create_directories(previous, ec);
+    writeText(log, "third");
+    keepPreviousLog(log);
+    require(present(log), "a failed move is ignored, and the log stays");
+    std::filesystem::remove_all(folder, ec);
+}
+
 // The front end's calls: --play needs a finished build for its disc, and --prepare
 // reports a build that is already there as done, whatever the disc's path.
 void frontEndRuns(const std::string &launcherExe) {
@@ -2842,6 +2884,7 @@ int main(int argc, char **argv) try {
     childProcess();
     childProcessToFile();
     loggedProcess();
+    previousLog();
     childEnvironment();
     gitLongPaths();
     checkoutLibraries();

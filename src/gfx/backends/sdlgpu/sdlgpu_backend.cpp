@@ -1,5 +1,6 @@
 #include "gfx/backends/sdlgpu/sdlgpu_backend.h"
 
+#include "diag/redact.h"
 #include "gfx/backends/sdlgpu/sdlgpu_device.h"
 #include "gfx/backends/sdlgpu/sdlgpu_input.h"
 #include "gfx/backends/sdlgpu/sdlgpu_hdfont.h"
@@ -1250,10 +1251,10 @@ struct SdlGpuBackend::Impl {
         if (!hdTexFolder.empty())
             loaded = hdTexPack->setFolder(hdTexFolder, error) && loaded;
         for (const std::string &warning : hdTexPack->warnings())
-            std::fprintf(stderr, "[hdtex] %s\n", warning.c_str());
+            std::fprintf(stderr, "[hdtex] %s\n", dq8::diag::redact(warning).c_str());
         if (!loaded && !error.empty())
             std::fprintf(stderr, "[hdtex] texture pack not loaded, the PS2 textures are drawn: %s\n",
-                         error.c_str());
+                         dq8::diag::redact(error).c_str());
         return hdTexPack.get();
     }
 
@@ -1484,7 +1485,7 @@ struct SdlGpuBackend::Impl {
                 }
                 std::string captureError;
                 if (!pack->capture(*cell, key, rgba, captureError))
-                    std::fprintf(stderr, "[hdtex] %s\n", captureError.c_str());
+                    std::fprintf(stderr, "[hdtex] %s\n", dq8::diag::redact(captureError).c_str());
             }
             if (!replace || iconsOver)
                 continue;
@@ -1912,6 +1913,10 @@ struct SdlGpuBackend::Impl {
     // frontend, the movie decoder -- without a profiler.
     uint64_t backendNanos = 0u;
     std::atomic<uint64_t> displayNanos{0u};
+    // Presentation counters read by presentTimings from any thread, so atomic.
+    std::atomic<uint64_t> displayedFrames{0u};
+    std::atomic<uint64_t> gpuWaitNanos{0u};
+    std::atomic<uint64_t> swapchainWaitNanos{0u};
     uint64_t flushNanos = 0u;
     uint64_t flushCalls = 0u;
     uint64_t gpuSubmits = 0u;
@@ -5414,7 +5419,12 @@ struct SdlGpuBackend::Impl {
     void retirePresentationFences(PresentationSlot &slot) {
         for (auto **fence : {&slot.prepared, &slot.displayed}) {
             if (!*fence) continue;
-            if (!SDL_WaitForGPUFences(device.handle(), true, fence, 1))
+            bool waited = false;
+            {
+                DisplayTimer wait(gpuWaitNanos);
+                waited = SDL_WaitForGPUFences(device.handle(), true, fence, 1);
+            }
+            if (!waited)
                 throw std::runtime_error(std::string("SDL_WaitForGPUFences(presentation): ") + SDL_GetError());
             SDL_ReleaseGPUFence(device.handle(), *fence);
             *fence = nullptr;
@@ -5629,7 +5639,10 @@ struct SdlGpuBackend::Impl {
     // Called with the backend lock released: acquiring a swapchain texture
     // waits for the display, and holding the lock across that wait blocks
     // every Submit and transfer the EE thread makes for the whole frame.
-    bool showInWindow(PresentationSlot *slot, std::string &error) {
+    // countWaits is true when a game frame is shown, so the waits count in presentTimings.
+    // A window refresh shows no game frame and passes false.
+    bool showInWindow(PresentationSlot *slot, std::string &error, bool countWaits) {
+        std::atomic<uint64_t> ignoredWaitNanos{0u};
         if (!window || (slot && !slot->texture))
             return true;
         const auto fail = [&](const char *context) {
@@ -5637,7 +5650,12 @@ struct SdlGpuBackend::Impl {
             return false;
         };
         if (slot && slot->displayed) {
-            if (!SDL_WaitForGPUFences(device.handle(), true, &slot->displayed, 1))
+            bool waited = false;
+            {
+                DisplayTimer wait(countWaits ? gpuWaitNanos : ignoredWaitNanos);
+                waited = SDL_WaitForGPUFences(device.handle(), true, &slot->displayed, 1);
+            }
+            if (!waited)
                 return fail("SDL_WaitForGPUFences(previous display): ");
             SDL_ReleaseGPUFence(device.handle(), slot->displayed);
             slot->displayed = nullptr;
@@ -5651,8 +5669,13 @@ struct SdlGpuBackend::Impl {
         SDL_GPUTexture *swapchain = nullptr;
         uint32_t swapchainWidth = 0u;
         uint32_t swapchainHeight = 0u;
-        if (!SDL_WaitAndAcquireGPUSwapchainTexture(commands, window, &swapchain,
-                                                   &swapchainWidth, &swapchainHeight)) {
+        bool acquired = false;
+        {
+            DisplayTimer wait(countWaits ? swapchainWaitNanos : ignoredWaitNanos);
+            acquired = SDL_WaitAndAcquireGPUSwapchainTexture(commands, window, &swapchain,
+                                                             &swapchainWidth, &swapchainHeight);
+        }
+        if (!acquired) {
             SDL_CancelGPUCommandBuffer(commands);
             return fail("SDL_WaitAndAcquireGPUSwapchainTexture: ");
         }
@@ -5754,7 +5777,7 @@ struct SdlGpuBackend::Impl {
             }
         }
         std::string error;
-        const bool shown = showInWindow(slot, error);
+        const bool shown = showInWindow(slot, error, false);
         if (slot) {
             std::lock_guard lock(presentationPool->mutex);
             slot->leased = false;
@@ -6716,8 +6739,9 @@ PresentationFrame SdlGpuBackend::DisplayPreparedPresentation(const GSPresentatio
     auto &slot = prepared->pool->slots[prepared->slot];
     if (prepared->haveFrame && m_impl->window != nullptr) {
         std::string error;
-        if (!m_impl->showInWindow(&slot, error))
+        if (!m_impl->showInWindow(&slot, error, true))
             throw std::runtime_error(error);
+        m_impl->displayedFrames.fetch_add(1u, std::memory_order_relaxed);
         m_impl->lastDisplayedSlot = prepared->slot;
         m_impl->lastGameFrame = m_impl->lastShown;
         m_impl->updatePerformanceTitle(prepared->gsActive);
@@ -7089,6 +7113,49 @@ bool SdlGpuBackend::deviceReady() const {
 std::string SdlGpuBackend::driverName() const {
     std::lock_guard lock(m_impl->mutex);
     return m_impl->device.driverName();
+}
+
+SdlGpuDeviceInfo SdlGpuBackend::deviceInfo() const {
+    std::lock_guard lock(m_impl->mutex);
+    SdlGpuDeviceInfo info;
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+    if (!m_impl->device.valid())
+        return info;
+    const SDL_PropertiesID properties = SDL_GetGPUDeviceProperties(m_impl->device.handle());
+    if (properties == 0u)
+        return info;
+    // The session log writes one line per entry, so no value may span lines.
+    const auto singleLine = [](const char *text) {
+        std::string line = text;
+        for (char &c : line) {
+            if (c == '\r' || c == '\n')
+                c = ' ';
+        }
+        return line;
+    };
+    info.name = singleLine(SDL_GetStringProperty(properties, SDL_PROP_GPU_DEVICE_NAME_STRING, ""));
+    info.driver =
+        singleLine(SDL_GetStringProperty(properties, SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING, ""));
+    std::string detail =
+        singleLine(SDL_GetStringProperty(properties, SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING, ""));
+    if (detail.empty())
+        detail = singleLine(
+            SDL_GetStringProperty(properties, SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING, ""));
+    if (!detail.empty())
+        info.driver = info.driver.empty() ? detail : info.driver + " " + detail;
+#endif
+    return info;
+}
+
+SdlGpuPresentTimings SdlGpuBackend::presentTimings() const {
+    // Atomics only: the session log reads these from its own thread, which must not
+    // queue behind the lock the game thread holds while it submits.
+    SdlGpuPresentTimings timings;
+    timings.frames = m_impl->displayedFrames.load(std::memory_order_relaxed);
+    timings.displayNanos = m_impl->displayNanos.load(std::memory_order_relaxed);
+    timings.gpuWaitNanos = m_impl->gpuWaitNanos.load(std::memory_order_relaxed);
+    timings.swapchainWaitNanos = m_impl->swapchainWaitNanos.load(std::memory_order_relaxed);
+    return timings;
 }
 
 std::string SdlGpuBackend::videoDriverName() const {

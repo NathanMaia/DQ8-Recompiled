@@ -2,6 +2,7 @@
 
 #include "launcher_cli.h"
 #include "launcher_iso.h"
+#include "launcher_process.h"
 #include "ui/ui_glyphs.h"
 #include "ui/ui_style.h"
 #include "ui/ui_widgets.h"
@@ -897,6 +898,7 @@ void LauncherApp::launchGame() {
     for (const std::string &arg : args)
         argv.push_back(arg.c_str());
     argv.push_back(nullptr);
+    keepPreviousLog(workspace / "dq8.log");
     // The game's own log, for reports.
     SDL_IOStream *log = SDL_IOFromFile(pathUtf8(workspace / "dq8.log").c_str(), "w");
     const SDL_PropertiesID props = SDL_CreateProperties();

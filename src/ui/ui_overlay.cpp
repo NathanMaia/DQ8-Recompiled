@@ -1,5 +1,6 @@
 #include "ui/ui_overlay.h"
 
+#include "diag/redact.h"
 #include "gfx/backends/sdlgpu/sdlgpu_input.h"
 #include "ui/ui_style.h"
 #include "ui/ui_widgets.h"
@@ -1081,8 +1082,11 @@ void Overlay::saveIfDirty(bool force) {
     if (!m_dirty || (!force && now() - m_dirtyAt < 0.75))
         return;
     m_dirty = false;
+    if (m_host.settingsChanged)
+        m_host.settingsChanged(m_settings);
     if (!saveSettings(m_settingsPath, m_settings))
-        std::fprintf(stderr, "[ui] could not save settings to %s\n", m_settingsPath.c_str());
+        std::fprintf(stderr, "[ui] could not save settings to %s\n",
+                     dq8::diag::redact(m_settingsPath).c_str());
 }
 
 void Overlay::applyVolume() {

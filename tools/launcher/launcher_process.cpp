@@ -509,6 +509,19 @@ int runProcessLogged(const std::vector<std::string> &args, const ChildEnvironmen
     return code;
 }
 
+void keepPreviousLog(const std::filesystem::path &log) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(log, ec))
+        return;
+    const auto size = std::filesystem::file_size(log, ec);
+    if (ec || size == 0u)
+        return;
+    std::filesystem::path name = log.stem();
+    name += ".previous";
+    name += log.extension();
+    std::filesystem::rename(log, log.parent_path() / name, ec);
+}
+
 std::string probeOutput(const std::vector<std::string> &args, const ChildEnvironment &environment) {
     std::string first, error;
     const std::atomic<bool> never{false};

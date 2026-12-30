@@ -44,6 +44,11 @@ int runProcessToFile(const std::vector<std::string> &args, const ChildEnvironmen
 int runProcessLogged(const std::vector<std::string> &args, const ChildEnvironment &environment,
                      const std::filesystem::path &log, const std::atomic<bool> &cancel, std::string &error);
 
+// Moves `log` aside as the previous run's log: X.log becomes X.previous.log in the
+// same folder, replacing the one there. A missing or empty log is left alone, and a
+// failed move is ignored, since the log only serves reports.
+void keepPreviousLog(const std::filesystem::path &log);
+
 // The first line of `args`'s output, for version probes; empty on failure.
 std::string probeOutput(const std::vector<std::string> &args, const ChildEnvironment &environment);
 

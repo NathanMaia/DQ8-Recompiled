@@ -71,5 +71,8 @@ std::string defaultSettingsPath();
 // A missing file leaves the defaults; returns false only when it cannot be read.
 bool loadSettings(const std::string &path, Settings &settings);
 bool saveSettings(const std::string &path, const Settings &settings);
+// One line for the session log: the settings that shape the picture and the window, and the HD
+// art switches, as key=value pairs in a fixed order. Folders and controller identifiers are left out.
+std::string describeSettings(const Settings &settings);
 
 } // namespace dq8::ui

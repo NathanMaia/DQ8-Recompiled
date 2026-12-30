@@ -146,6 +146,7 @@ int main()
             setEnvironment("DQ8_GFX_SHOW_FPS", "1");
             t.IsTrue(probe.configure(*runtime), "FPS alone enables the completion hook");
             const auto before = probe.publishedCompletedRoutines();
+            dq8::diag::frameMeter().take();
             mode = Mode::Complete;
             for (unsigned frame = 0; frame < 60u; ++frame) {
                 R5900Context ctx{};
@@ -157,6 +158,8 @@ int main()
             }
             t.Equals(probe.publishedCompletedRoutines(), probe.completedRoutines(),
                      "published count matches the executor without guest memory reads");
+            t.IsTrue(dq8::diag::frameMeter().take().frames != 0u,
+                     "frame meter counts the completed frames");
             setEnvironment("DQ8_GFX_SHOW_FPS", nullptr);
             setEnvironment("DQ8_RENDER_CADENCE", "1");
         });

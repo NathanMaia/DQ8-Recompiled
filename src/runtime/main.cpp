@@ -31,9 +31,31 @@
 #include "screen_size.h"
 #include "fast_softfloat.h"
 #include "../../tools/runtime/render_cadence.h"
+#include "Stubs/CD.h"
+#include "diag/process_sampler.h"
+#include "diag/redact.h"
+#include "diag/session_log.h"
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
 #include "debug_savestate.h"
 #endif
+
+namespace
+{
+    // The game data as a path: cd_root or, when that is empty, the ELF's own folder, as the runtime resolves
+    // it after loadELF(). The HD art generator reads it, as UTF-8. Both are made absolute first: the generator
+    // runs in its own work folder, where a relative path would mean something else.
+    std::filesystem::path gameDataPath(const std::string &cdRoot, const std::string &elfPath)
+    {
+        std::error_code ec;
+        if (!cdRoot.empty())
+        {
+            const std::filesystem::path root = std::filesystem::absolute(cdRoot, ec);
+            return ec ? std::filesystem::path(cdRoot) : root;
+        }
+        const std::filesystem::path elf = std::filesystem::absolute(elfPath, ec);
+        return (ec ? std::filesystem::path(elfPath) : elf).parent_path();
+    }
+}
 
 #if defined(DQ8_HAS_SDLGPU)
 #include "gfx/backends/sdlgpu/sdlgpu_backend.h"
@@ -42,7 +64,11 @@
 #include "../../tools/runtime/gs_fan_probe.h"
 #include "runtime/ps2_pad_host.h"
 #include "Stubs/MPEG.h"
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+#include "Stubs/Pad.h"
+#endif
 #include <SDL3/SDL_filesystem.h>
+#include <SDL3/SDL_video.h>
 
 #include <utility>
 
@@ -77,21 +103,6 @@ namespace
         return {height * 4u / 3u, height};
     }
 
-    // The game data as a path: cd_root or, when that is empty, the ELF's own folder, as the runtime resolves
-    // it after loadELF(). The HD art generator reads it, as UTF-8. Both are made absolute first: the generator
-    // runs in its own work folder, where a relative path would mean something else.
-    std::filesystem::path gameDataPath(const std::string &cdRoot, const std::string &elfPath)
-    {
-        std::error_code ec;
-        if (!cdRoot.empty())
-        {
-            const std::filesystem::path root = std::filesystem::absolute(cdRoot, ec);
-            return ec ? std::filesystem::path(cdRoot) : root;
-        }
-        const std::filesystem::path elf = std::filesystem::absolute(elfPath, ec);
-        return (ec ? std::filesystem::path(elfPath) : elf).parent_path();
-    }
-
     // The same folder as text, as the texture pack's path (hdTexturesFolder) has always been built from it.
     std::string gameDataFolder(const std::string &cdRoot, const std::string &elfPath)
     {
@@ -108,6 +119,40 @@ namespace
             return settings.hdTexturesDir;
         }
         return (std::filesystem::path(gameDataFolder(cdRoot, elfPath)) / "mods" / "textures").string();
+    }
+
+    // What the session log reports about the GPU, the window and the display the window is on.
+    dq8::diag::RendererInfo rendererInfo(dq8::gfx::SdlGpuBackend &backend)
+    {
+        dq8::diag::RendererInfo info;
+        const auto device = backend.deviceInfo();
+        info.gpu = device.name;
+        info.driver = device.driver;
+        info.api = backend.driverName();
+        info.video = backend.videoDriverName();
+        SDL_Window *window = backend.window();
+        if (window == nullptr)
+        {
+            return info;
+        }
+        const SDL_DisplayID display = SDL_GetDisplayForWindow(window);
+        if (const char *name = SDL_GetDisplayName(display))
+        {
+            info.monitor = name;
+        }
+        if (const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(display))
+        {
+            info.displayWidth = mode->w;
+            info.displayHeight = mode->h;
+            info.refreshHz = mode->refresh_rate;
+        }
+        int width = 0;
+        int height = 0;
+        SDL_GetWindowSize(window, &width, &height);
+        info.windowWidth = width;
+        info.windowHeight = height;
+        info.scale = SDL_GetWindowDisplayScale(window);
+        return info;
     }
 
     std::unique_ptr<dq8::ui::Overlay> createMenu(PS2Runtime &runtime, dq8::gfx::SdlGpuBackend &backend,
@@ -131,8 +176,15 @@ namespace
         host.setPaused = [&runtime](bool paused) {
             runtime.eeScheduler().setHostPaused(paused);
             ps2_native_iop::setPaused(paused);
+            dq8::diag::SessionLog::instance().setPaused(paused);
         };
-        host.setSpeed = [&runtime](double speed) { runtime.eeScheduler().setHostSpeed(speed); };
+        host.setSpeed = [&runtime](double speed) {
+            runtime.eeScheduler().setHostSpeed(speed);
+            dq8::diag::SessionLog::instance().setSpeed(speed);
+        };
+        host.settingsChanged = [](const dq8::ui::Settings &changed) {
+            dq8::diag::SessionLog::instance().setSettings(dq8::ui::describeSettings(changed));
+        };
         host.completedRenders = [] {
             return dq8::diagnostics::RenderCadenceProbe::instance().publishedCompletedRoutines();
         };
@@ -644,6 +696,11 @@ int main(int argc, char **argv)
         }
     } timerPeriod;
 #endif
+
+    // Line-ordered output, and the CPU time of this thread for the session log.
+    dq8::diag::prepareOutput();
+    dq8::diag::rememberMainThread();
+
     LaunchConfig cli;
     cli.rasterBackend = "sw";
     std::string configFileArg;
@@ -793,10 +850,11 @@ int main(int argc, char **argv)
         {
             if (!loadLaunchConfig(configPath, exeDir, iniConfig))
             {
-                std::fprintf(stderr, "[dq8] could not read launch config %s\n", pathUtf8(configPath).c_str());
+                std::fprintf(stderr, "[dq8] could not read launch config %s\n",
+                             dq8::diag::redact(pathUtf8(configPath)).c_str());
                 return 1;
             }
-            std::printf("[dq8] launch config = %s\n", pathUtf8(configPath).c_str());
+            std::printf("[dq8] launch config = %s\n", dq8::diag::redact(pathUtf8(configPath)).c_str());
             if (iniConfig.elfPath.empty() && !cli.hasElf)
             {
                 const LauncherIniData launcher = loadLauncherIni();
@@ -812,7 +870,8 @@ int main(int argc, char **argv)
         }
         else if (explicitConfig)
         {
-            std::fprintf(stderr, "[dq8] launch config not found: %s\n", pathUtf8(configPath).c_str());
+            std::fprintf(stderr, "[dq8] launch config not found: %s\n",
+                         dq8::diag::redact(pathUtf8(configPath)).c_str());
             return 1;
         }
         else
@@ -822,7 +881,8 @@ int main(int argc, char **argv)
             iniConfig.isoPath = discoverDefaultIso(exeDir, launcher);
             if (!iniConfig.elfPath.empty() && saveLaunchConfig(configPath, iniConfig))
             {
-                std::printf("[dq8] created default launch config = %s\n", pathUtf8(configPath).c_str());
+                std::printf("[dq8] created default launch config = %s\n",
+                            dq8::diag::redact(pathUtf8(configPath)).c_str());
             }
         }
 
@@ -857,7 +917,15 @@ int main(int argc, char **argv)
     }
 
     std::printf("DQ8Recomp %s -- loading %s, entry 0x%08X\n",
-               DQ8_VERSION, elfPath.c_str(), entryPoint);
+               DQ8_VERSION, dq8::diag::redact(elfPath).c_str(), entryPoint);
+
+    // The session log starts here: its header now, then a perf line every ten seconds. The guard after
+    // the window setup stops it on every return from main().
+    dq8::diag::Options diagOptions;
+    diagOptions.version = DQ8_VERSION;
+    diagOptions.gameData = gameDataPath(cdRoot, elfPath);
+    diagOptions.discImage = utf8Path(isoPath);
+    dq8::diag::SessionLog::instance().start(std::move(diagOptions));
 
     PS2Runtime runtime;
 
@@ -878,14 +946,9 @@ int main(int argc, char **argv)
             const std::string settingsPath = dq8::ui::defaultSettingsPath();
             if (!dq8::ui::loadSettings(settingsPath, settings))
             {
-                std::fprintf(stderr, "[dq8] could not read %s; using default settings\n", settingsPath.c_str());
+                std::fprintf(stderr, "[dq8] could not read %s; using default settings\n",
+                             dq8::diag::redact(settingsPath).c_str());
             }
-#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
-            if (!savestatesCliOverride.has_value())
-            {
-                savestatesEnabled = settings.debugHotkeys;
-            }
-#endif
             ps2_stubs::setMpegHdMoviesEnabled(settings.display.hdMovies);
             ps2_stubs::setMpegHdMoviesDir(settings.hdMoviesDir);
             // The pack folder is set whatever the option says, so the menu's toggle works without a
@@ -923,6 +986,12 @@ int main(int argc, char **argv)
             else
             {
                 runtime.setExternalPresenter(&pumpSdlGpuPresenter, sdlBackend.get());
+                // The session log's GPU and window lines, and the settings in effect: --scale wins over the saved scale.
+                dq8::diag::SessionLog::instance().setRenderer(rendererInfo(*sdlBackend));
+                dq8::ui::Settings loggedSettings = settings;
+                loggedSettings.resolutionScale =
+                    resolutionScale != 0u ? resolutionScale : settings.resolutionScale;
+                dq8::diag::SessionLog::instance().setSettings(dq8::ui::describeSettings(loggedSettings));
                 menu = createMenu(runtime, *sdlBackend, std::move(settings), settingsPath, hdArtDataDir,
                                   hdArtPackageDir, sound
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
@@ -934,6 +1003,13 @@ int main(int argc, char **argv)
     }
     auto *sdlWindowBackend = sdlBackend.get();
 #endif
+
+    // Stops the session log when main() returns. Declared after the window and the runtime, so it
+    // stops before they are destroyed.
+    struct SessionLogStop
+    {
+        ~SessionLogStop() { dq8::diag::SessionLog::instance().stop(); }
+    } sessionLogStop;
 
     if (!runtime.initialize("DQ8Recomp"))
     {
@@ -1027,7 +1103,7 @@ int main(int argc, char **argv)
 
     if (!runtime.loadELF(elfPath))
     {
-        std::fprintf(stderr, "[dq8] PS2Runtime::loadELF(%s) failed\n", elfPath.c_str());
+        std::fprintf(stderr, "[dq8] PS2Runtime::loadELF(%s) failed\n", dq8::diag::redact(elfPath).c_str());
         return 1;
     }
 
@@ -1047,10 +1123,10 @@ int main(int argc, char **argv)
             paths.cdRoot = cdRoot;
         }
         PS2Runtime::setIoPaths(paths);
-        std::printf("[dq8] cd root = %s\n", paths.cdRoot.string().c_str());
+        std::printf("[dq8] cd root = %s\n", dq8::diag::redact(paths.cdRoot.string()).c_str());
         if (!paths.cdImage.empty())
         {
-            std::printf("[dq8] cd image = %s\n", paths.cdImage.string().c_str());
+            std::printf("[dq8] cd image = %s\n", dq8::diag::redact(paths.cdImage.string()).c_str());
         }
     }
 
@@ -1115,17 +1191,22 @@ int main(int argc, char **argv)
     if (savestatesEnabled)
     {
         runtime.eeScheduler().setSavestateSafeMode(true);
-        std::printf("[dq8] debug savestates enabled (F5 save, F9 load): %s\n", savestatePath.string().c_str());
+        std::printf("[dq8] debug savestates enabled (F5 save, F9 load): %s\n",
+                    dq8::diag::redact(savestatePath.string()).c_str());
         if (loadStateOnStart)
         {
             runtime.eeScheduler().queueSavestateCheckpoint([&runtime, entryPoint, savestatePath]() {
                 std::string error;
                 if (!dq8::debug::loadDebugSavestate(runtime, entryPoint, savestatePath, error))
                 {
-                    std::fprintf(stderr, "[dq8] --load-state failed: %s\n", error.c_str());
+                    std::fprintf(stderr, "[dq8] --load-state failed: %s\n", dq8::diag::redact(error).c_str());
                     return false;
                 }
-                std::printf("[dq8] loaded debug savestate: %s\n", savestatePath.string().c_str());
+                std::printf("[dq8] loaded debug savestate: %s\n", dq8::diag::redact(savestatePath.string()).c_str());
+                // The open pad port is host state, not part of the savestate, and a game
+                // resumed on boot never opens it again: open port 0, slot 0.
+                R5900Context pad{};
+                ps2_stubs::scePadPortOpen(runtime.memory().getRDRAM(), &pad, &runtime);
                 return true;
             });
         }
@@ -1161,7 +1242,27 @@ int main(int argc, char **argv)
             sdlWindowBackend);
     }
 #endif
+
+    // The session log's frame counter, present timings and disk reads, from the moment the game runs.
+    dq8::diag::SessionLog::instance().setFrameCounterReady(renderCounterReady);
+#if defined(DQ8_HAS_SDLGPU)
+    if (sdlWindowBackend)
+    {
+        dq8::diag::SessionLog::instance().setPresentTimings([backend = sdlWindowBackend]() {
+            const auto timings = backend->presentTimings();
+            return dq8::diag::PresentTimings{timings.frames, timings.displayNanos, timings.gpuWaitNanos,
+                                             timings.swapchainWaitNanos};
+        });
+    }
+#endif
+    ps2_stubs::setCdHostReadObserver([](std::size_t bytes, double milliseconds, bool blocking) {
+        dq8::diag::SessionLog::instance().noteDiskRead(bytes, milliseconds, blocking);
+    });
     runtime.run();
+
+    // The disk observer and the session log end with the run, before the menu and the window are destroyed.
+    ps2_stubs::setCdHostReadObserver(nullptr);
+    dq8::diag::SessionLog::instance().stop();
 
 #if defined(DQ8_HAS_SDLGPU)
     ps2_stubs::setMpegHdFrameCallback(nullptr, nullptr);

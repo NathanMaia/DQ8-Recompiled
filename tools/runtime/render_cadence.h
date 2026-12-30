@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps2_runtime.h"
+#include "../../src/diag/frame_meter.h"
 
 #include <algorithm>
 #include <atomic>
@@ -118,6 +119,7 @@ private:
             return;
         ++m_total;
         m_publishedTotal.store(m_total, std::memory_order_relaxed);
+        dq8::diag::frameMeter().frame(Clock::now());
         if (!m_logEnabled || m_samples >= m_limit)
             return;
         const uint32_t gp = getRegU32(ctx, 28);

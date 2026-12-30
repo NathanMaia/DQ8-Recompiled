@@ -19,20 +19,13 @@ if(NOT DEFINED CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
     endif()
 endif()
 
-# Version: `git describe` when available, otherwise a dev placeholder.
-set(DQ8_VERSION "0.0.0-dev")
-find_package(Git QUIET)
-if(Git_FOUND)
-    execute_process(
-        COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}"
-                describe --tags --always --dirty
-        OUTPUT_VARIABLE DQ8_GIT_DESCRIBE
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_QUIET
-        RESULT_VARIABLE DQ8_GIT_DESCRIBE_RESULT)
-    if(DQ8_GIT_DESCRIBE_RESULT EQUAL 0 AND NOT DQ8_GIT_DESCRIBE STREQUAL "")
-        set(DQ8_VERSION "${DQ8_GIT_DESCRIBE}")
-    endif()
+# Version: the VERSION file, else `git describe`, else a dev placeholder.
+include(cmake/Dq8Version.cmake)
+dq8_read_version(DQ8_VERSION "${CMAKE_CURRENT_SOURCE_DIR}")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+    # Editing VERSION reconfigures the build, so the new version is picked up.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
 endif()
 
 project(DQ8Recomp
@@ -147,6 +140,20 @@ add_library(dq8_simde INTERFACE)
 include(cmake/Dq8HostSimd.cmake)
 target_include_directories(dq8_simde SYSTEM INTERFACE
     "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/simde")
+
+# Development builds only: F5/F9 savestates, F8 GS trace and the overlay's Debug
+# menu. Defined for every target, since the menu's class layout depends on it.
+option(DQ8_DEBUG_SAVESTATES "Build the developer savestate and GS trace tools" OFF)
+if(DQ8_DEBUG_SAVESTATES)
+    add_compile_definitions(DQ8_ENABLE_DEBUG_SAVESTATES)
+endif()
+
+# VU/FPU Inf/NaN saturation log to stderr (capped). The PS2Recomp runtime declares
+# the same option for standalone builds; this one only sets it for the game tree.
+option(DQ8_VU_SATURATION_DIAG "Log VU/FPU Inf/NaN saturation events to stderr (capped at 64 lines)" OFF)
+if(DQ8_VU_SATURATION_DIAG)
+    add_compile_definitions(DQ8_VU_SATURATION_DIAG=1)
+endif()
 
 if(DQ8_BUILD_PS2RECOMP)
     message(STATUS

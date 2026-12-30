@@ -133,6 +133,26 @@ struct SdlGpuStats {
     }
 };
 
+// Where presentation time went, summed since the backend was created, in nanoseconds
+// except for the frame count.
+struct SdlGpuPresentTimings {
+    // Game frames shown in the window. Overlay-only refreshes are not counted.
+    uint64_t frames = 0u;
+    // Time spent showing frames (DisplayPreparedPresentation).
+    uint64_t displayNanos = 0u;
+    // Time waiting for the GPU to finish earlier work: a presentation being
+    // recycled, or the previous picture still on screen.
+    uint64_t gpuWaitNanos = 0u;
+    // Time waiting for a swapchain image.
+    uint64_t swapchainWaitNanos = 0u;
+};
+
+// The GPU device's name and driver, as the driver reports them. Single line each.
+struct SdlGpuDeviceInfo {
+    std::string name;
+    std::string driver;
+};
+
 class SdlGpuBackend final : public GSRasterBackend {
 public:
     SdlGpuBackend();
@@ -262,6 +282,11 @@ public:
 
     bool deviceReady() const;
     std::string driverName() const;
+    // The device's name and driver, for the session log. Takes the backend lock, as
+    // driverName does. Empty strings when there is no device or SDL is older than 3.4.
+    SdlGpuDeviceInfo deviceInfo() const;
+    // Counters of the presentation path. Any thread, without the backend lock.
+    SdlGpuPresentTimings presentTimings() const;
     // SDL's video backend -- "wayland", "x11", "offscreen".
     std::string videoDriverName() const;
     std::string lastError() const;

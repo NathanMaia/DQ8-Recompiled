@@ -938,7 +938,7 @@ void Overlay::drawInterfacePage() {
     if (m_host.saveState || m_host.loadState || m_host.captureTrace) {
         sectionHeader("Debug");
         if (beginSettings("debug")) {
-            settingRow("Debug hotkeys", "Enable F5/F9 savestates and F8 GS trace capture.");
+            settingRow("Debug hotkeys", "Enable F8 GS trace capture. F5/F9 also need --enable-savestates (slower).");
             if (toggle("debughotkeys", &m_settings.debugHotkeys)) {
                 markDirty();
                 m_restartPromptOpen = (m_settings.debugHotkeys != m_initialDebugHotkeys);

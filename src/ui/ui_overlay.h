@@ -58,6 +58,8 @@ struct HostServices {
     // DQ8_PAD_SCRIPT is; presents are counted instead when it is empty.
     std::function<uint64_t()> guestFrame;
     std::function<void(bool)> setHdMoviesEnabled;
+    // Called each time the settings are saved, with the values saved.
+    std::function<void(const Settings &)> settingsChanged;
     // The game's data folder and the HD interface art's folder, which the HD art generator reads
     // and writes. Both are needed to generate.
     std::string hdArtDataDir;

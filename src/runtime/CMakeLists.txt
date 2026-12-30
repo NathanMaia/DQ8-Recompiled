@@ -19,6 +19,9 @@ option(DQ8_LINK_OVERLAYS
 
 if(DQ8_LINK_GENERATED)
     target_sources(dq8 PRIVATE screen_size.cpp)
+    if(DQ8_DEBUG_SAVESTATES)
+        target_sources(dq8 PRIVATE debug_savestate.cpp)
+    endif()
     if(NOT TARGET ps2_runtime)
         message(FATAL_ERROR
             "DQ8_LINK_GENERATED=ON but the ps2_runtime target does not exist. "
@@ -94,6 +97,9 @@ if(DQ8_LINK_GENERATED)
     # Linked last, after everything that calls into the runtime.
     set(DQ8_GAME_ARCHIVES ${DQ8_GENERATED_TARGETS} ps2_runtime)
     target_compile_definitions(dq8 PRIVATE DQ8_LINK_GENERATED=1)
+    # The session log and its probes (src/diag). Only main.cpp calls into them:
+    # the frame meter and the redaction the other targets use are header-only.
+    target_link_libraries(dq8 PRIVATE dq8_diag)
     # On Windows the runtime's FFmpeg is DLLs; the launcher starts dq8.exe from
     # this build folder, so they go beside it. Elsewhere this does nothing.
     ps2x_stage_ffmpeg_runtime_dlls(dq8)

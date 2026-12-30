@@ -257,6 +257,30 @@ std::string serializeSettings(const Settings &s) {
     return out.str();
 }
 
+std::string describeSettings(const Settings &s) {
+    const auto flag = [](bool value) { return value ? "1" : "0"; };
+    std::ostringstream out;
+    out << "scale=" << s.resolutionScale << " present=" << nameOf(kPresentModes, s.display.presentMode)
+        << " fullscreen=" << flag(s.fullscreen) << " window=";
+    if (s.windowWidth <= 0 || s.windowHeight <= 0)
+        out << "auto";
+    else
+        out << s.windowWidth << 'x' << s.windowHeight;
+    out << " aspect=" << nameOf(kAspects, s.display.aspect)
+        << " filter=" << nameOf(kFilters, s.display.filter)
+        << " aniso=" << nameOf(kAnisotropies, s.display.anisotropy)
+        << " integer_scale=" << flag(s.display.integerScale)
+        << " remove_line_blend=" << flag(s.display.removeLineBlend)
+        << " area_downscale=" << flag(s.display.areaDownscale)
+        << " hide_edge_border=" << flag(s.display.hideEdgeBorder)
+        << " smooth_2d=" << nameOf(kSmooth2dModes, s.display.smooth2d)
+        << " hd_font=" << flag(s.display.hdFont)
+        << " hd_textures=" << flag(s.display.hdTextures)
+        << " video_quality=" << nameOf(kVideoQualities, s.display.videoQuality)
+        << " hd_movies=" << flag(s.display.hdMovies);
+    return out.str();
+}
+
 void parseSettings(const std::string &text, Settings &settings) {
     std::istringstream in(text);
     std::string section;

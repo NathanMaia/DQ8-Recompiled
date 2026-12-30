@@ -365,6 +365,7 @@ int playGame(const std::optional<std::filesystem::path> &checkout, const std::op
         return 1;
     const std::vector<std::string> args = gameCommand(gamePath(repo), workspace, config.disc, gameArgs);
     std::string error;
+    keepPreviousLog(workspace / "dq8.log");
     const int code = runProcessLogged(args, ChildEnvironment{}, workspace / "dq8.log", g_interrupted, error);
     if (!error.empty()) {
         std::fprintf(stderr, "%s\n", error.c_str());

@@ -119,6 +119,56 @@ void settingsRoundTrip() {
     require(!parsed.pad.slots(gfx::PadInput::Square, true)[1].bound(), "a cleared slot stays cleared");
 }
 
+// The session log's line for the settings: the defaults, changed values in a fixed key order,
+// and no folder or controller identifier.
+void settingsDescription() {
+    const std::string defaults =
+        "scale=1 present=vsync fullscreen=0 window=auto aspect=auto filter=sharp aniso=off integer_scale=0 "
+        "remove_line_blend=1 area_downscale=1 hide_edge_border=0 smooth_2d=sharp hd_font=0 hd_textures=0 "
+        "video_quality=high hd_movies=1";
+    const std::string defaultLine = ui::describeSettings(ui::Settings{});
+    require(defaultLine == defaults, "the default settings line: " + defaultLine);
+
+    ui::Settings changed;
+    changed.fullscreen = true;
+    changed.windowWidth = 1600;
+    changed.windowHeight = 1200;
+    changed.resolutionScale = 3u;
+    changed.display.presentMode = SDL_GPU_PRESENTMODE_MAILBOX;
+    changed.display.aspect = gfx::SdlGpuAspect::Native;
+    changed.display.filter = gfx::SdlGpuFilter::Nearest;
+    changed.display.anisotropy = gfx::SdlGpuAnisotropy::X8;
+    changed.display.integerScale = true;
+    changed.display.removeLineBlend = false;
+    changed.display.areaDownscale = false;
+    changed.display.hideEdgeBorder = true;
+    changed.display.smooth2d = gfx::SdlGpuSmooth2d::Mmpx;
+    changed.display.hdFont = true;
+    changed.display.hdTextures = true;
+    changed.display.videoQuality = gfx::SdlGpuVideoQuality::Off;
+    changed.display.hdMovies = false;
+    changed.hdMoviesDir = "D:/mods/movies";
+    changed.hdTexturesDir = "C:/custom/textures";
+    changed.pad.controllerSerial = "a0:ab:51:12:34:56";
+    const std::string line = ui::describeSettings(changed);
+    require(line == "scale=3 present=mailbox fullscreen=1 window=1600x1200 aspect=native filter=nearest "
+                    "aniso=8x integer_scale=1 remove_line_blend=0 area_downscale=0 hide_edge_border=1 "
+                    "smooth_2d=mmpx hd_font=1 hd_textures=1 video_quality=off hd_movies=0",
+            "the changed settings line: " + line);
+    require(line.find("hd_textures_dir") == std::string::npos && line.find("C:/custom") == std::string::npos,
+            "the HD textures folder is not in the settings line: " + line);
+    require(line.find("hd_movies_dir") == std::string::npos && line.find("D:/mods") == std::string::npos,
+            "the HD movies folder is not in the settings line: " + line);
+    require(line.find("serial") == std::string::npos && line.find("a0:ab") == std::string::npos,
+            "the controller serial is not in the settings line: " + line);
+
+    // A width or height of 0 means the window size is picked from the display.
+    ui::Settings oneSide;
+    oneSide.windowWidth = 1600;
+    require(ui::describeSettings(oneSide).find(" window=auto ") != std::string::npos,
+            "a window with a height of 0 reads as auto: " + ui::describeSettings(oneSide));
+}
+
 // Every mode is written by name and read back; the older 0 and 1 still read as off and sharp.
 void smooth2dModes() {
     const gfx::SdlGpuSmooth2d modes[] = {gfx::SdlGpuSmooth2d::Off, gfx::SdlGpuSmooth2d::Bicubic,
@@ -1755,6 +1805,7 @@ int main(int argc, char **argv) try {
     (void)argv;
 #endif
     settingsRoundTrip();
+    settingsDescription();
     smooth2dModes();
     anisotropicFilter();
     hdFontSetting();
