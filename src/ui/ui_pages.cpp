@@ -938,12 +938,30 @@ void Overlay::drawInterfacePage() {
     if (m_host.saveState || m_host.loadState || m_host.captureTrace) {
         sectionHeader("Debug");
         if (beginSettings("debug")) {
-            settingRow("Debug hotkeys", "Enable F8 GS trace capture. F5/F9 also need --enable-savestates (slower).");
+            settingRow("Debug hotkeys", "Enable F8 GS trace capture, and show the savestate option.");
             if (toggle("debughotkeys", &m_settings.debugHotkeys)) {
                 markDirty();
-                m_restartPromptOpen = (m_settings.debugHotkeys != m_initialDebugHotkeys);
+                m_restartPromptOpen = savestatesRestartNeeded(m_host.savestatesCommandLine, m_settings, m_initialSavestates);
             }
-            if (m_settings.debugHotkeys != m_initialDebugHotkeys) {
+            if (m_settings.debugHotkeys) {
+                static constexpr const char kSavestatesHelp[] =
+                    "F5 saves, F9 loads. The whole game runs slower. Command-line options win.";
+                if (m_host.savestatesCommandLine) {
+                    // The command line decides: the option shows the value in effect, and cannot be changed here.
+                    settingRow("Savestates (slower)", kSavestatesHelp, "Command line");
+                    int choice = resolveSavestates(m_host.savestatesCommandLine, m_settings) ? 1 : 0;
+                    static constexpr const char *kChoices[] = {"Off", "On"};
+                    static constexpr bool kLocked[] = {false, false};
+                    segmented("debugsavestates", &choice, kChoices, 2, kLocked);
+                } else {
+                    settingRow("Savestates (slower)", kSavestatesHelp);
+                    if (toggle("debugsavestates", &m_settings.debugSavestates)) {
+                        markDirty();
+                        m_restartPromptOpen = savestatesRestartNeeded(m_host.savestatesCommandLine, m_settings, m_initialSavestates);
+                    }
+                }
+            }
+            if (savestatesRestartNeeded(m_host.savestatesCommandLine, m_settings, m_initialSavestates)) {
                 settingRow("Restart required", "Changes take effect after restarting the game.");
                 if (m_host.requestRestart && ImGui::Button("Restart")) {
                     saveIfDirty(true);

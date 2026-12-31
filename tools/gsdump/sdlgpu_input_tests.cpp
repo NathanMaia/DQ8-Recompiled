@@ -2,6 +2,7 @@
 #include <array>
 #include <cstdio>
 #include <stdexcept>
+#include <vector>
 
 using dq8::gfx::SdlPadInput;
 namespace {
@@ -20,7 +21,7 @@ Report read(SdlPadInput &pad, const bool *keys = nullptr, bool focused = true) {
     pad.read(r.held, r.pressed, r.sticks);
     return r;
 }
-SDL_JoystickID attach() {
+SDL_JoystickID attach(const char *name = "DQ8 test controller") {
     SDL_VirtualJoystickDesc desc{};
     SDL_INIT_INTERFACE(&desc);
     desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
@@ -28,10 +29,26 @@ SDL_JoystickID attach() {
     desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
     desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1u;
     desc.button_mask = (1u << SDL_GAMEPAD_BUTTON_COUNT) - 1u;
-    desc.name = "DQ8 test controller";
+    desc.name = name;
     const auto id = SDL_AttachVirtualJoystick(&desc);
     require(id != 0u, "attach virtual gamepad");
     return id;
+}
+// Plays only the controller with this id, with the model and serial it reports
+// and the device picked for this session, so no other pad feeds the sticks.
+bool playOnly(SdlPadInput &pad, SDL_JoystickID id) {
+    for (const auto &info : pad.controllers()) {
+        if (info.id != id)
+            continue;
+        dq8::gfx::PadConfig config = pad.config();
+        config.controllers = dq8::gfx::ControllerSelection::One;
+        config.controllerGuid = info.guid;
+        config.controllerSerial = info.serial;
+        config.controllerInstance = info.id;
+        pad.setConfig(config);
+        return true;
+    }
+    return false;
 }
 } // namespace
 
@@ -40,6 +57,11 @@ int main() try {
     SdlPadInput pad;
     std::string error;
     require(pad.initialize(error), error.c_str());
+    // No physical pad feeds the keyboard checks, nor the sticks until the
+    // virtual controller is picked below: a pad at rest shifts their values.
+    dq8::gfx::PadConfig isolated = pad.config();
+    isolated.controllers = dq8::gfx::ControllerSelection::None;
+    pad.setConfig(isolated);
     std::array<bool, SDL_SCANCODE_COUNT> keys{};
     keys[SDL_SCANCODE_W] = keys[SDL_SCANCODE_D] = keys[SDL_SCANCODE_J] = true;
     keys[SDL_SCANCODE_UP] = keys[SDL_SCANCODE_R] = keys[SDL_SCANCODE_F] = true;
@@ -66,6 +88,7 @@ int main() try {
     SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, -32768);
     read(pad);
     require(SDL_GetGamepadFromID(id) != nullptr, "gamepad hotplug opens device");
+    require(playOnly(pad, id), "virtual controller is listed");
     SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTX, -32768);
     SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTY, 32767);
     SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_RIGHTX, 32767);
@@ -127,11 +150,22 @@ int main() try {
     require(SDL_DetachVirtualJoystick(id), "detach reconnected controller");
     read(pad);
 
+    const auto bystanderId = attach("DQ8 bystander controller");
     // Two controllers of one model share a GUID: the one picked plays, and
     // only it, until a restart forgets which device that was.
     const auto firstId = attach(), secondId = attach();
     read(pad);
-    auto listed = pad.controllers();
+    // The controllers the pad lists, without the bystander. With onePicked, no controller
+    // but the two test ones may be playing.
+    const auto virtualPads = [&](bool onePicked) {
+        auto all = pad.controllers();
+        for (const auto &info : all)
+            require(!onePicked || !info.active || info.id == firstId || info.id == secondId,
+                    "another controller does not play");
+        std::erase_if(all, [&](const auto &info) { return info.id != firstId && info.id != secondId; });
+        return all;
+    };
+    auto listed = virtualPads(false);
     require(listed.size() == 2u && listed[0].guid == listed[1].guid, "identical controllers share a GUID");
     dq8::gfx::PadConfig config = pad.config();
     config.controllers = dq8::gfx::ControllerSelection::One;
@@ -139,7 +173,7 @@ int main() try {
     config.controllerSerial = listed[1].serial;
     config.controllerInstance = listed[1].id;
     pad.setConfig(config);
-    listed = pad.controllers();
+    listed = virtualPads(true);
     require(!listed[0].active && listed[1].active, "the controller picked plays, not the first of its model");
     SDL_Joystick *firstPad = SDL_OpenJoystick(firstId), *secondPad = SDL_OpenJoystick(secondId);
     require(firstPad && secondPad, "open both virtual joysticks");
@@ -152,11 +186,12 @@ int main() try {
     read(pad);
     config.controllerInstance = 0; // as after a restart, with no serial to go by
     pad.setConfig(config);
-    listed = pad.controllers();
+    listed = virtualPads(true);
     require(listed[0].active && !listed[1].active, "without a serial, the first of the model plays");
     SDL_CloseJoystick(firstPad);
     SDL_CloseJoystick(secondPad);
     require(SDL_DetachVirtualJoystick(firstId) && SDL_DetachVirtualJoystick(secondId), "detach both controllers");
+    require(SDL_DetachVirtualJoystick(bystanderId), "detach bystander controller");
     read(pad);
     std::puts("PASS: SDL pad keyboard, analog, buttons, latching, focus, hotplug and the picked controller");
     return 0;

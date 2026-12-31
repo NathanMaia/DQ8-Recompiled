@@ -36,6 +36,7 @@
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // Debug accounting published by ps2xRuntime's GIF frontend (gs_frontend.cpp).
@@ -287,6 +288,23 @@ GsRegion opaqueSpriteBounds(const GSPrimitiveBatch &batch, const GsSurface &surf
             clipped(std::min(y0, y1), context.scissor.y0, context.scissor.y1 + 1u),
             clipped(std::max(x0, x1), context.scissor.x0, context.scissor.x1 + 1u),
             clipped(std::max(y0, y1), context.scissor.y0, context.scissor.y1 + 1u)};
+}
+
+// True when a width x height display of this surface shows a page that only another surface
+// holds on the GPU. The surface's texture is stale there, so local memory has to supply it.
+bool showsHeldPages(const GsSurface &surface, uint32_t width, uint32_t height) {
+    if (surface.heldPages.none())
+        return false;
+    GsPageSet shown;
+    gsMarkPages(shown, surface.base, surface.bufferWidth, surface.psm, width, height);
+    return (surface.heldPages & shown).any();
+}
+
+// The page cells a region touches, in pages of the format: the frame base is page aligned.
+GsRegion pageCells(const GsRegion &region, uint32_t psm) {
+    const GsPageExtent extent = gsPageExtent(psm);
+    return {region.x0 / extent.width, region.y0 / extent.height,
+            (region.x1 - 1u) / extent.width + 1u, (region.y1 - 1u) / extent.height + 1u};
 }
 
 bool samplesFitSurface(const GSPrimitiveBatch &batch, const GsSurface &surface,
@@ -719,42 +737,72 @@ struct SdlGpuBackend::Impl {
     bool transferPagesValid = false;
     bool transferCoveredValid = false;
     bool patchingHostWrite = false;
+    // True only while UploadImage hands a covered CT24 write to local memory: invalidatePages
+    // then keeps the GPU's alpha on the pages that write covers whole.
+    bool ct24Uploading = false;
     // A host write that skipped resolving the pages it covers is still arriving.
     bool coveredTransferOpen = false;
     bool indexedPatchTransferOpen = false;
     uint32_t indexedPatchCompletedBands = 0u;
+    // Something came between the payloads of an indexed patch write: the rest of it resolves.
+    bool indexedPatchAbandoned = false;
+    // A host write has sent part of its pixels and not the rest.
+    bool hostUploadOpen = false;
 
-    // Counts the open covered host write if something meets it before its last
-    // pixel, once; called before a draw or another transfer.
-    void noteTransferInterrupted() {
-        if (indexedPatchTransferOpen) {
-            indexedPatchTransferOpen = false;
-            const GSTransferSnapshot state = transfer ? transfer->snapshot() : GSTransferSnapshot{};
-            if (state.direction == 0u && state.copiedPixels < state.totalPixels) {
-                ++stats.interruptedCoveredTransfers;
-                const uint32_t rrw = transferCommand.trxreg.rrw;
-                if (rrw != 0u && targets) {
-                    const uint32_t completedY = indexedPatchCompletedBands * 16u;
-                    const uint32_t writtenRows = std::min<uint32_t>(
-                        transferCommand.trxreg.rrh, (state.copiedPixels + rrw - 1u) / rrw);
-                    if (writtenRows > completedY) {
-                        GsPageSet partialPages;
-                        gsMarkPages(partialPages, transferCommand.bitbltbuf.dbp,
-                                    std::max<uint32_t>(transferCommand.bitbltbuf.dbw, 1u),
-                                    transferCommand.bitbltbuf.dpsm, rrw, writtenRows - completedY,
-                                    transferCommand.trxpos.dsax,
-                                    transferCommand.trxpos.dsay + completedY);
-                        targets->invalidate(partialPages, false);
-                    }
-                }
-            }
-        }
-        if (!coveredTransferOpen)
+    // Ends the patching of an open indexed host write before anything else looks at its pages.
+    // Rows of an unfinished 16-row band are in local memory only, while the GPU still owns
+    // their pages: bring the pages back, put those texels on top again and release them.
+    void abandonIndexedPatch() {
+        if (!indexedPatchTransferOpen)
             return;
-        coveredTransferOpen = false;
+        indexedPatchTransferOpen = false;
         const GSTransferSnapshot state = transfer ? transfer->snapshot() : GSTransferSnapshot{};
-        if (state.direction == 0u && state.copiedPixels < state.totalPixels)
+        if (state.direction != 0u || state.copiedPixels >= state.totalPixels)
+            return;
+        indexedPatchAbandoned = true;
+        const uint32_t rrw = transferCommand.trxreg.rrw;
+        const uint32_t done = indexedPatchCompletedBands * 16u * rrw;
+        if (rrw == 0u || !targets || state.copiedPixels <= done)
+            return;
+        const uint32_t dbp = transferCommand.bitbltbuf.dbp;
+        const uint32_t dbw = std::max<uint32_t>(transferCommand.bitbltbuf.dbw, 1u);
+        const uint32_t dpsm = transferCommand.bitbltbuf.dpsm;
+        std::vector<uint32_t> written(state.copiedPixels - done);
+        const auto x = [&](uint32_t pixel) { return transferCommand.trxpos.dsax + pixel % rrw; };
+        const auto y = [&](uint32_t pixel) { return transferCommand.trxpos.dsay + pixel / rrw; };
+        for (uint32_t pixel = done; pixel < state.copiedPixels; ++pixel)
+            written[pixel - done] = vram.read(dpsm, dbp, dbw, x(pixel), y(pixel));
+        GsPageSet pages;
+        gsMarkPages(pages, dbp, dbw, dpsm, rrw, (state.copiedPixels - done + rrw - 1u) / rrw,
+                    transferCommand.trxpos.dsax, y(done));
+        std::string error;
+        if (!targets->resolve(pages, error)) {
+            setError(std::move(error));
+            return;
+        }
+        for (uint32_t pixel = done; pixel < state.copiedPixels; ++pixel)
+            vram.write(dpsm, dbp, dbw, x(pixel), y(pixel), written[pixel - done]);
+        invalidatePages(pages);
+    }
+
+    // Called before a draw or another transfer. When it lands between two payloads of a host
+    // write, the rest of that write can no longer count on replacing whole pages, nor be patched
+    // in by 16-row bands: what comes in between may draw over pixels already sent.
+    void noteTransferInterrupted() {
+        if (!hostUploadOpen && !coveredTransferOpen)
+            return;
+        const GSTransferSnapshot state = transfer ? transfer->snapshot() : GSTransferSnapshot{};
+        const bool unfinished = state.direction == 0u && state.copiedPixels < state.totalPixels;
+        if (unfinished && (coveredTransferOpen || indexedPatchTransferOpen))
             ++stats.interruptedCoveredTransfers;
+        coveredTransferOpen = false;
+        hostUploadOpen = false;
+        if (!unfinished || state.copiedPixels == 0u)
+            return;
+        transferCoveredPages.reset();
+        transferCoveredValid = true;
+        abandonIndexedPatch();
+        indexedPatchAbandoned = true;
     }
     std::unique_ptr<GsTargetCache> targets;
     std::unique_ptr<GsTextureCache> textures;
@@ -957,6 +1005,9 @@ struct SdlGpuBackend::Impl {
     // that frame, which shows as flicker.
     static constexpr uint32_t kHdTexMaxReadsPerFrame = 256u;
     std::unordered_map<uint64_t, uint64_t> hdTexKeyMemo;
+    // Regions a provisional key showed to have no replacement, by the same memo key (serial, cell).
+    // Cleared with hdTexKeyMemo. A region answered here is Skipped without any read.
+    std::unordered_set<uint64_t> hdTexNoArtMemo;
 
     // Runs the video enhancer on a detected frame. Returns false on an error
     // (lastError is set). On success `out` is the enhanced texture, or nullptr
@@ -1039,7 +1090,29 @@ struct SdlGpuBackend::Impl {
     // records the queued draws, and only one is made a frame: a frame that finds
     // the limit reached draws the PS2 atlas and tries again next frame. False on
     // an error (lastError is set).
+    // DQ8_GFX_TRACE_RESOLVES only: calls and wall time of the HD reads the draw path
+    // makes outside the texture cache's acquire, with the resolves they make inside.
+    uint64_t hdFontReadCalls = 0u, hdFontReadNanos = 0u;
+    uint64_t hdHudReadCalls = 0u, hdHudReadNanos = 0u;
+    uint64_t hdPackKeyCalls = 0u, hdPackKeyNanos = 0u;
+    struct TracedHdRead {
+        uint64_t &calls;
+        uint64_t &nanos;
+        bool on = resolveTraceEnabled();
+        std::chrono::steady_clock::time_point start =
+            on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        TracedHdRead(uint64_t &callCount, uint64_t &nanoCount) : calls(callCount), nanos(nanoCount) {}
+        ~TracedHdRead() {
+            if (!on)
+                return;
+            ++calls;
+            nanos += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start).count());
+        }
+    };
+
     bool hdFontTexture(const GSDrawState &state, uint64_t serial, SDL_GPUTexture *&out) {
+        TracedHdRead traced(hdFontReadCalls, hdFontReadNanos);
         out = nullptr;
         if (!hdFont)
             hdFont = std::make_unique<SdlGpuHdFont>(device);
@@ -1134,6 +1207,7 @@ struct SdlGpuBackend::Impl {
     // records the queued draws, and only one is made a frame, as for the HD text
     // font. False on an error (lastError is set).
     bool hdHudTexture(const GSDrawState &state, uint64_t serial, HdHudSet &set, SDL_GPUTexture *&out) {
+        TracedHdRead traced(hdHudReadCalls, hdHudReadNanos);
         out = nullptr;
         if (!hdHud)
             hdHud = std::make_unique<SdlGpuHdHud>(device);
@@ -1264,6 +1338,7 @@ struct SdlGpuBackend::Impl {
         if (hdTexPack)
             hdTexPack->release();
         hdTexKeyMemo.clear();
+        hdTexNoArtMemo.clear();
     }
 
     // Drops the pack altogether, flushing queued draws first; it is made again on next use.
@@ -1287,6 +1362,8 @@ struct SdlGpuBackend::Impl {
             return;
         }
         hdTexPack->retryMissing();
+        // A skip is remembered for the PNGs that were missing. One that appeared must be read.
+        hdTexNoArtMemo.clear();
     }
 
     enum class HdTexKey : uint8_t { Keyed, Skip, Failed };
@@ -1294,10 +1371,27 @@ struct SdlGpuBackend::Impl {
     // The content key of a declared region at `serial`. Known from the cache's tile hashes
     // when it holds them. Otherwise the region is read (`rgba` then holds it), once per
     // serial and at most kHdTexMaxReadsPerFrame times a frame (past that, Skip for the frame).
-    // Skip when the region, or
-    // the texture, has a deferred upload in it: its texels are not the ones drawn.
+    // Skip when the region, or the texture, has a deferred upload in it: its texels are not
+    // the ones drawn.
+    //
+    // A read of texels the GPU owns would resolve them back. For T8 and T4 they are keyed from
+    // local memory first (a provisional key). Unless a GPU local copy wrote them, what the GPU
+    // holds there is a draw's, not replacement art, so no replacement for the provisional key
+    // means none for the region: Skip, with no resolve. A replacement for it reads the texels
+    // for real, as before. The shortcut is not taken while capturing.
+    static bool hdKeyCheckEnabled() {
+        // DQ8_GFX_CHECK_HD_KEYS: every shortcut also reads its region for real, and logs
+        // [hdkey-check] when that key has a replacement. Read once.
+        static const bool enabled = [] {
+            const char *value = std::getenv("DQ8_GFX_CHECK_HD_KEYS");
+            return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+        }();
+        return enabled;
+    }
+
     HdTexKey hdTexRegionKey(const GSDrawState &state, const GsTexturePackCell &cell, uint64_t serial,
                             uint64_t &key, std::vector<uint8_t> &rgba) {
+        TracedHdRead traced(hdPackKeyCalls, hdPackKeyNanos);
         rgba.clear();
         const GsRegion rect{cell.rect.x0, cell.rect.y0, cell.rect.x1, cell.rect.y1};
         std::vector<uint64_t> hashes;
@@ -1316,11 +1410,62 @@ struct SdlGpuBackend::Impl {
             key = found->second;
             return HdTexKey::Keyed;
         }
+        if (hdTexNoArtMemo.count(memoKey) != 0u)
+            return HdTexKey::Skip;
         if (hdTexReadsThisFrame >= kHdTexMaxReadsPerFrame)
             return HdTexKey::Skip;
+        // One read for the region, whichever way it is keyed: a provisional key and the real read
+        // that a replacement for it leads to count together.
         ++hdTexReadsThisFrame;
-        ++stats.hdTextureReads;
         std::string error;
+        bool localCopied = false;
+        if (!hdTexPack->capturing() && textures->gpuOwnsTexels(state, rect, localCopied)) {
+            if (localCopied) {
+                ++stats.hdTextureKeyLocalCopyReads;
+            } else {
+                std::vector<uint8_t> local;
+                if (!textures->readRgbaRegionLocal(state, rect, local, error)) {
+                    setError(std::move(error));
+                    return HdTexKey::Failed;
+                }
+                ++stats.hdTextureKeyProvisionalReads;
+                if (local.size() == static_cast<size_t>(rect.width()) * rect.height() * 4u) {
+                    const uint64_t provisional =
+                        gsTexturePackRegionKey(local.data(), rect.width(), rect.height());
+                    if (!hdTexPack->hasReplacement(cell, provisional)) {
+                        ++stats.hdTextureKeyShortcuts;
+                        if (hdKeyCheckEnabled()) {
+                            // The real key, read for real, must have no replacement either.
+                            std::vector<uint8_t> real;
+                            std::string checkError;
+                            ++stats.hdTextureKeyChecks;
+                            if (!textures->readRgbaRegion(state, rect, real, checkError)) {
+                                std::fprintf(stderr, "[hdkey-check] group=%s read failed: %s\n",
+                                             cell.group.c_str(), dq8::diag::redact(checkError).c_str());
+                            } else if (real.size() == static_cast<size_t>(rect.width()) * rect.height() * 4u) {
+                                const uint64_t realKey =
+                                    gsTexturePackRegionKey(real.data(), rect.width(), rect.height());
+                                if (hdTexPack->hasReplacement(cell, realKey)) {
+                                    ++stats.hdTextureKeyCheckMismatches;
+                                    std::fprintf(stderr,
+                                                 "[hdkey-check] group=%s rect=%u,%u,%u,%u provisional=%016llx "
+                                                 "real=%016llx has a replacement, the shortcut skipped it\n",
+                                                 cell.group.c_str(), rect.x0, rect.y0, rect.x1, rect.y1,
+                                                 static_cast<unsigned long long>(provisional),
+                                                 static_cast<unsigned long long>(realKey));
+                                }
+                            }
+                        }
+                        if (hdTexNoArtMemo.size() >= 65536u)
+                            hdTexNoArtMemo.clear();
+                        hdTexNoArtMemo.insert(memoKey);
+                        return HdTexKey::Skip;
+                    }
+                    ++stats.hdTextureKeyPrecheckReads;
+                }
+            }
+        }
+        ++stats.hdTextureReads;
         if (!textures->readRgbaRegion(state, rect, rgba, error)) {
             setError(std::move(error));
             return HdTexKey::Failed;
@@ -1615,6 +1760,8 @@ struct SdlGpuBackend::Impl {
     std::vector<GsGpuVertex> stencilSubVerts;
 
     bool lastSubmitValid = false;
+    // Page cells already in the open batch's writtenPages (see pageCells).
+    GsRegion lastSubmitCells{};
     GSDrawState lastSubmitState{};
     GsSurface *lastSubmitColor = nullptr;
     GsSurface *lastSubmitSource = nullptr;
@@ -1735,6 +1882,12 @@ struct SdlGpuBackend::Impl {
     static constexpr size_t kMaxInFlightSubmits = 8u;
     std::array<SDL_GPUFence *, kMaxInFlightSubmits> submitFences{};
     size_t submitFenceCursor = 0u;
+    // DQ8_GFX_TRACE_RESOLVES only: waits on an occupied ring slot, how many of them
+    // found the GPU still busy, and the time in SDL's submit call and in those waits.
+    uint64_t submitRingWaits = 0u;
+    uint64_t submitRingBlocked = 0u;
+    uint64_t submitRingWaitNanos = 0u;
+    uint64_t submitCallNanos = 0u;
 
     void retireAllSubmitFences() {
         if (!device.valid())
@@ -1767,12 +1920,26 @@ struct SdlGpuBackend::Impl {
             targets->resetUploadCursor();
         if (textures)
             textures->resetUploadCursor();
+        const bool traced = resolveTraceEnabled();
+        const auto submitStart = traced ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
+        if (traced)
+            submitCallNanos += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - submitStart).count());
         if (!fence)
             return setError(std::string("SDL_SubmitGPUCommandBufferAndAcquireFence(staged): ") + SDL_GetError());
         SDL_GPUFence *&slot = submitFences[submitFenceCursor];
         if (slot) {
+            const bool busy = traced && !SDL_QueryGPUFence(device.handle(), slot);
+            const auto waitStart = traced ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             SDL_WaitForGPUFences(device.handle(), true, &slot, 1u);
+            if (traced) {
+                ++submitRingWaits;
+                if (busy)
+                    ++submitRingBlocked;
+                submitRingWaitNanos += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - waitStart).count());
+            }
             SDL_ReleaseGPUFence(device.handle(), slot);
             slot = nullptr;
         }
@@ -1976,6 +2143,7 @@ struct SdlGpuBackend::Impl {
     // them first: otherwise a transfer would overwrite a region whose pending
     // draws had not happened yet, and the draws would then be applied on top.
     bool settleFor(const GsPageSet &pages, bool hostWrite = false, const GsPageSet &covered = {}) {
+        abandonIndexedPatch();
         flushStencilRun();
         const bool touchesDraws =
             !batches.empty() && ((pendingSurfacePages | pendingReadPages) & pages).any();
@@ -1994,6 +2162,7 @@ struct SdlGpuBackend::Impl {
     }
 
     bool settleAll() {
+        abandonIndexedPatch();
         if (!flushDraws(true))
             return false;
         std::string error;
@@ -2062,6 +2231,34 @@ struct SdlGpuBackend::Impl {
         gsMarkPages(destinationPages, blt.dbp, dbw, psm, width, height, command.trxpos.dsax, command.trxpos.dsay);
         GsSurface *from = targets->nativeOwner(sourcePages, true);
         GsSurface *to = targets->nativeOwner(destinationPages, true);
+        // Pages that several GPU surfaces own, none of which holds all of a side, are merged into
+        // one native owner by GPU page copies, so the copy still runs on the GPU instead of
+        // resolving both sides to local memory. Overlapping source and destination keep the CPU
+        // path, as they always did.
+        if (((!from && targets->ownsAny(sourcePages)) || (!to && targets->ownsAny(destinationPages))) &&
+            (sourcePages & destinationPages).none()) {
+            if (stagedUploadCycles >= 128u && !submitStagedCommands())
+                return false;
+            std::string error;
+            SDL_GPUCommandBuffer *merge = ensureStagedCommands(error);
+            if (!merge)
+                return setError(std::move(error));
+            std::string mergeError;
+            bool merged = false;
+            if (!from && targets->ownsAny(sourcePages))
+                merged |= targets->consolidateNativeOwner(sourcePages, true, mergeError, merge) != nullptr;
+            // A merge moves pages between owners, so each side is looked up again before the next.
+            from = targets->nativeOwner(sourcePages, true);
+            to = targets->nativeOwner(destinationPages, true);
+            if (!to && targets->ownsAny(destinationPages) && mergeError.empty())
+                merged |= targets->consolidateNativeOwner(destinationPages, true, mergeError, merge) != nullptr;
+            if (!mergeError.empty())
+                return setError(std::move(mergeError));
+            if (merged)
+                ++stagedUploadCycles;
+            from = targets->nativeOwner(sourcePages, true);
+            to = targets->nativeOwner(destinationPages, true);
+        }
         const bool fromCpu = !from && to && to->texture &&
                              vram.attached() && width <= 512u && height <= 512u &&
                              !targets->ownsAny(sourcePages) && (sourcePages & destinationPages).none();
@@ -2272,9 +2469,12 @@ struct SdlGpuBackend::Impl {
         stagedHasLocalCopy = true;
         ++stagedUploadCycles;
         ++stagedRenderPasses;
-        targets->markDrawn(*to, cached.box);
+        // The box can cover pages the copy did not write, so only destinationPages are owned here.
+        targets->markDrawn(*to, cached.box, destinationPages);
         // Other views of those pages are stale now; the destination keeps them.
         targets->invalidate(destinationPages, true);
+        // What the destination now holds was copied, not drawn: its key cannot come from local memory.
+        targets->markLocalCopy(destinationPages);
         if (textures)
             textures->invalidate(destinationPages, GsTextureCache::InvalidationSource::Draw);
         ++stats.gpuLocalCopies;
@@ -2285,8 +2485,14 @@ struct SdlGpuBackend::Impl {
     // that region is now stale, and so is any texture built from it.
     void invalidatePages(const GsPageSet &pages) {
         lastSubmitValid = false;
-        if (!patchingHostWrite)
-            targets->invalidate(pages);
+        if (!patchingHostWrite) {
+            // A covered CT24 host write keeps the high byte of the pages it covers, so the
+            // GPU-owned ones among them take colour-only patches and keep their alpha.
+            GsPageSet rgbOnly;
+            if (ct24Uploading)
+                rgbOnly = targets->gpuAlphaPages() & pages & transferCoveredPages;
+            targets->invalidate(pages, false, rgbOnly);
+        }
         if (textures)
             textures->invalidate(pages, GsTextureCache::InvalidationSource::HostWrite);
     }
@@ -3220,16 +3426,20 @@ struct SdlGpuBackend::Impl {
                 const size_t startIdx = open - minBatches;
                 for (size_t index = startIdx; index < open; ++index)
                     batches[index].vertexCount += addedVertices;
-                if (!batches[startIdx].written.contains(written)) {
+                for (size_t index = startIdx; index < open; ++index)
+                    batches[index].written.merge(written);
+                // `written` is a bounding box: a primitive inside it can still reach a page
+                // that no earlier one touched.
+                const GsRegion cells = pageCells(written, lastSubmitColor->psm);
+                if (!lastSubmitCells.contains(cells)) {
                     GsPageSet wp;
                     gsMarkPages(wp, lastSubmitColor->base, lastSubmitColor->bufferWidth,
                                 lastSubmitColor->psm, written.width(), written.height(),
                                 written.x0, written.y0);
-                    for (size_t index = startIdx; index < open; ++index) {
-                        batches[index].written.merge(written);
+                    for (size_t index = startIdx; index < open; ++index)
                         batches[index].writtenPages |= wp;
-                    }
                     notePending(lastSubmitColor, wp);
+                    lastSubmitCells = cells;
                 }
                 return;
             }
@@ -3332,6 +3542,13 @@ struct SdlGpuBackend::Impl {
                 usedConstAlphaVal = a;
             }
         }
+        // CT24 has no destination alpha of its own. The GS supplies 0x80 (the CPU
+        // backend's fbrgba |= 0x80000000), not the high byte the texture carries
+        // as VRAM data, so Ad becomes the fixed 0x80 (a factor of exactly one).
+        if (color->psm == GS_PSM_CT24 && alpha.c == kBlendAlphaDest) {
+            alpha.c = kBlendAlphaFixed;
+            alpha.fix = 0x80u;
+        }
         const GsBlendTranslation blend = gsTranslateBlend(alpha, state.prim.abe);
         bool anyInexactStat = false;
         if (!framebufferFetch && blend.enabled && !blend.exact) {
@@ -3351,8 +3568,13 @@ struct SdlGpuBackend::Impl {
             anyInexactStat = true;
         }
 
+        // A CT24 target's alpha byte is VRAM data the GS never writes from a
+        // draw, so the alpha channel is masked off here. That also removes the
+        // alpha pass below for these targets.
         bool partialMask = false;
-        uint8_t writeMask = colorWriteMaskFromFbmsk(context.frame.fbmsk, partialMask);
+        const uint32_t frameMask = color->psm == GS_PSM_CT24
+            ? (context.frame.fbmsk | 0xff000000u) : context.frame.fbmsk;
+        uint8_t writeMask = colorWriteMaskFromFbmsk(frameMask, partialMask);
         if (!framebufferFetch && partialMask) {
             ++stats.partialChannelMasks;
             anyInexactStat = true;
@@ -3515,7 +3737,15 @@ struct SdlGpuBackend::Impl {
             // target being drawn into is read through a snapshot taken there.
             GsSurface *const candidate = gsIsIndexedPsm(context.tex0.psm) ? nullptr
                 : targets->sampleCandidate(context.tex0.tbp0, context.tex0.psm, context.tex0.tbw);
+            // The candidate's pages that only another surface holds and this read samples. Read
+            // again after a flush, since the flush can take them.
+            const auto heldSampled = [&]() -> GsPageSet {
+                if (!candidate || candidate->heldPages.none() || candidate == color)
+                    return {};
+                return candidate->heldPages & sourcePages;
+            };
             const bool inOrder = candidate && candidate->cpuPatches.empty() && candidate->needsUpload.empty() &&
+                                 heldSampled().none() &&
                                  !pendingDrawsTouchOthers(sourcePages, candidate);
             const bool canSnap = inOrder && candidate == color &&
                                  canSnapshotFeedback(batch, *color, feedbackPadding);
@@ -3554,11 +3784,36 @@ struct SdlGpuBackend::Impl {
             if (inOrder && candidate != color && samplesFitSurface(batch, *candidate)) {
                 sampled = candidate;
             } else if (!readsItself && !canReuseEagerSelfSnap) {
-                if (pendingDrawsTouch(sourcePages) && !flushDraws())
+                // Refreshing the candidate gathers all of its pages, not only the sampled ones:
+                // a queued draw on another surface has to write its page before that.
+                const bool refreshes = candidate && (!candidate->needsUpload.empty() ||
+                    !candidate->cpuPatches.empty() || heldSampled().any());
+                const bool landFirst = pendingDrawsTouch(sourcePages) ||
+                    (refreshes && pendingDrawsTouchOthers(candidate->pages, candidate));
+                if (landFirst && !flushDraws())
                     return;
                 if (!gsIsIndexedPsm(context.tex0.psm)) {
                     sampled = targets->findSampleSource(context.tex0.tbp0, context.tex0.psm,
-                                                        context.tex0.tbw);
+                                                        context.tex0.tbw, heldSampled());
+                    // The refresh can move pages of the drawn target into the sampled one:
+                    // take them back before this draw.
+                    if (targets->needsPrepareColorView(*color)) {
+                        if (stagedUploadCycles >= 128u && !submitStagedCommands())
+                            return;
+                        SDL_GPUCommandBuffer *again = ensureStagedCommands(error);
+                        if (!again || !targets->prepareColorView(*color, error, again)) {
+                            setError(std::move(error));
+                            return;
+                        }
+                        stagedHasTargetUpload = true;
+                    }
+                    // A 16-bit view that shares pages with the drawn target is stale again
+                    // once they are taken back, and it is refreshed whole, from local memory:
+                    // build the texture from local memory instead.
+                    if (sampled && sampled != color && !gsIsDepthPsm(sampled->psm) &&
+                        (sampled->psm == GS_PSM_CT16 || sampled->psm == GS_PSM_CT16S) &&
+                        (sampled->pages & color->pages).any())
+                        sampled = nullptr;
                 }
             }
             const bool directSample = sampled && sampled != color && samplesFitSurface(batch, *sampled);
@@ -3712,6 +3967,23 @@ struct SdlGpuBackend::Impl {
                 }
                 if (!texture && !textureError.empty())
                     setError(std::move(textureError));
+                // Building it from a target can gather pages there, pages of the drawn
+                // target among them, as the refresh above can: take them back before this draw.
+                if (targets->needsPrepareColorView(*color)) {
+                    if (textures->hasPendingIndex8() && textures->pendingIndex8Touches(color->pages) &&
+                        !textures->flushUploads(error)) {
+                        setError(std::move(error));
+                        return;
+                    }
+                    if (stagedUploadCycles >= 128u && !submitStagedCommands())
+                        return;
+                    SDL_GPUCommandBuffer *again = ensureStagedCommands(error);
+                    if (!again || !targets->prepareColorView(*color, error, again)) {
+                        setError(std::move(error));
+                        return;
+                    }
+                    stagedHasTargetUpload = true;
+                }
                 if (texture) {
                     readPages = sourcePages;
                     fromCache = sampled == nullptr;
@@ -4211,6 +4483,7 @@ struct SdlGpuBackend::Impl {
                 state.prim.type != GS_PRIM_SPRITE && !anyInexactStat &&
                 !widenedAlpha && !readAliasesColor) {
                 lastSubmitValid = true;
+                lastSubmitCells = pageCells(draw.written, color->psm);
                 lastSubmitState = state;
                 lastSubmitColor = color;
                 lastSubmitSource = draw.source;
@@ -4876,7 +5149,8 @@ struct SdlGpuBackend::Impl {
         // Host transfers can replace a cached target without another draw.
         // Read local memory until that target has consumed the new pixels.
         if (surface && !surface->undefined && surface->scale == factor &&
-            surface->needsUpload.empty()) {
+            surface->needsUpload.empty() &&
+            !showsHeldPages(*surface, originX + setup.width, originY + setup.height)) {
             std::vector<uint8_t> scaled;
             std::string error;
             if (downloadSurfaceScaled(*surface, scaled, error)) {
@@ -4916,6 +5190,9 @@ struct SdlGpuBackend::Impl {
         GsPageSet pages;
         gsMarkPages(pages, sourceBase, sourceWidth, sourcePsm,
                     originX + setup.width, originY + setup.height);
+        // A CT24 buffer shows colour only: pages whose colour local memory already holds need no resolve.
+        if ((sourcePsm & 0x3fu) == GS_PSM_CT24)
+            pages &= ~targets->cpuRgbPages();
         std::string error;
         if (!targets->resolve(pages, error))
             setError(std::move(error));
@@ -5350,6 +5627,47 @@ struct SdlGpuBackend::Impl {
                      static_cast<unsigned long long>(dVif1MpgSame),
                      static_cast<unsigned long long>(dGifDirect),
                      static_cast<unsigned long long>(dGifQueued));
+
+        if (resolveTraceEnabled()) {
+            static uint64_t prevSubmits = 0u, prevRingWaits = 0u, prevRingBlocked = 0u;
+            static uint64_t prevRingWaitNanos = 0u, prevSubmitCallNanos = 0u;
+            std::fprintf(stderr,
+                         "[gfx-submit] submits=%llu ring-waits=%llu ring-busy=%llu ring-wait=%.1fms submit-call=%.1fms\n",
+                         static_cast<unsigned long long>(gpuSubmits - prevSubmits),
+                         static_cast<unsigned long long>(submitRingWaits - prevRingWaits),
+                         static_cast<unsigned long long>(submitRingBlocked - prevRingBlocked),
+                         static_cast<double>(submitRingWaitNanos - prevRingWaitNanos) / 1e6,
+                         static_cast<double>(submitCallNanos - prevSubmitCallNanos) / 1e6);
+            prevSubmits = gpuSubmits;
+            prevRingWaits = submitRingWaits;
+            prevRingBlocked = submitRingBlocked;
+            prevRingWaitNanos = submitRingWaitNanos;
+            prevSubmitCallNanos = submitCallNanos;
+            static uint64_t prevFontCalls = 0u, prevFontNanos = 0u, prevHudCalls = 0u, prevHudNanos = 0u;
+            static uint64_t prevKeyCalls = 0u, prevKeyNanos = 0u;
+            std::fprintf(stderr,
+                         "[gfx-hd] font=%llu (%.2fms) hud=%llu (%.2fms) pack-key=%llu (%.2fms)\n",
+                         static_cast<unsigned long long>(hdFontReadCalls - prevFontCalls),
+                         static_cast<double>(hdFontReadNanos - prevFontNanos) / 1e6,
+                         static_cast<unsigned long long>(hdHudReadCalls - prevHudCalls),
+                         static_cast<double>(hdHudReadNanos - prevHudNanos) / 1e6,
+                         static_cast<unsigned long long>(hdPackKeyCalls - prevKeyCalls),
+                         static_cast<double>(hdPackKeyNanos - prevKeyNanos) / 1e6);
+            std::fprintf(stderr,
+                         "[gfx-hdkey] shortcuts=%llu provisional=%llu precheck=%llu local-copy=%llu checks=%llu mismatches=%llu\n",
+                         static_cast<unsigned long long>(stats.hdTextureKeyShortcuts),
+                         static_cast<unsigned long long>(stats.hdTextureKeyProvisionalReads),
+                         static_cast<unsigned long long>(stats.hdTextureKeyPrecheckReads),
+                         static_cast<unsigned long long>(stats.hdTextureKeyLocalCopyReads),
+                         static_cast<unsigned long long>(stats.hdTextureKeyChecks),
+                         static_cast<unsigned long long>(stats.hdTextureKeyCheckMismatches));
+            prevFontCalls = hdFontReadCalls;
+            prevFontNanos = hdFontReadNanos;
+            prevHudCalls = hdHudReadCalls;
+            prevHudNanos = hdHudReadNanos;
+            prevKeyCalls = hdPackKeyCalls;
+            prevKeyNanos = hdPackKeyNanos;
+        }
 
         previousVu0Calls = vu0Calls;
         previousVifFlushCalls = vifFlushCalls;
@@ -5932,13 +6250,15 @@ struct SdlGpuBackend::Impl {
             return false;
         GsSurface *surface1 = targets->findColorSurface(circuit1.fbp << 5u, circuit1.psm);
         GsSurface *surface2 = targets->findColorSurface(circuit2.fbp << 5u, circuit2.psm);
-        const auto valid = [factor](const GsSurface *surface) {
+        const auto valid = [factor](const GsSurface *surface, const GsDisplaySetup &circuit) {
             return surface && !surface->undefined && surface->scale == factor &&
-                   surface->needsUpload.empty() && surface->cpuPatches.empty();
+                   surface->needsUpload.empty() && surface->cpuPatches.empty() &&
+                   !showsHeldPages(*surface, circuit.originX + circuit.width,
+                                   circuit.originY + circuit.height);
         };
         // Mirror readCircuit's valid texture view without changing ownership or
         // importing CPU pixels. Pending transfers and aliases use its fallback.
-        if (!valid(surface1) || !valid(surface2))
+        if (!valid(surface1, circuit1) || !valid(surface2, circuit2))
             return false;
         const uint32_t width = std::max(circuit1.width, circuit2.width) * factor;
         const uint32_t height = std::max(circuit1.height, circuit2.height) * factor;
@@ -6043,7 +6363,7 @@ struct SdlGpuBackend::Impl {
             if (surface != nullptr && !surface->undefined && surface->scale == factor &&
                 surface->needsUpload.empty() && surface->cpuPatches.empty() &&
                 only.originX == 0u && only.originY == 0u &&
-                !halfHeightSource) {
+                !halfHeightSource && !showsHeldPages(*surface, only.width, only.height)) {
                 frame.width = only.width * factor;
                 frame.height = only.height * factor;
                 frame.rowPitchBytes = 0u;
@@ -6303,6 +6623,32 @@ struct SdlGpuBackend::Impl {
 SdlGpuBackend::SdlGpuBackend() : m_impl(std::make_unique<Impl>()) {}
 
 SdlGpuBackend::~SdlGpuBackend() {
+    if (resolveTraceEnabled()) {
+        // Totals for runs that never reach a stats interval, such as a replay.
+        std::fprintf(stderr,
+                     "[gfx-submit] total submits=%llu ring-waits=%llu ring-busy=%llu ring-wait=%.1fms submit-call=%.1fms\n",
+                     static_cast<unsigned long long>(m_impl->gpuSubmits),
+                     static_cast<unsigned long long>(m_impl->submitRingWaits),
+                     static_cast<unsigned long long>(m_impl->submitRingBlocked),
+                     static_cast<double>(m_impl->submitRingWaitNanos) / 1e6,
+                     static_cast<double>(m_impl->submitCallNanos) / 1e6);
+        std::fprintf(stderr,
+                     "[gfx-hd] total font=%llu (%.2fms) hud=%llu (%.2fms) pack-key=%llu (%.2fms)\n",
+                     static_cast<unsigned long long>(m_impl->hdFontReadCalls),
+                     static_cast<double>(m_impl->hdFontReadNanos) / 1e6,
+                     static_cast<unsigned long long>(m_impl->hdHudReadCalls),
+                     static_cast<double>(m_impl->hdHudReadNanos) / 1e6,
+                     static_cast<unsigned long long>(m_impl->hdPackKeyCalls),
+                     static_cast<double>(m_impl->hdPackKeyNanos) / 1e6);
+        std::fprintf(stderr,
+                     "[gfx-hdkey] total shortcuts=%llu provisional=%llu precheck=%llu local-copy=%llu checks=%llu mismatches=%llu\n",
+                     static_cast<unsigned long long>(m_impl->stats.hdTextureKeyShortcuts),
+                     static_cast<unsigned long long>(m_impl->stats.hdTextureKeyProvisionalReads),
+                     static_cast<unsigned long long>(m_impl->stats.hdTextureKeyPrecheckReads),
+                     static_cast<unsigned long long>(m_impl->stats.hdTextureKeyLocalCopyReads),
+                     static_cast<unsigned long long>(m_impl->stats.hdTextureKeyChecks),
+                     static_cast<unsigned long long>(m_impl->stats.hdTextureKeyCheckMismatches));
+    }
     CancelPreparedPresentations();
     if (m_impl->device.valid()) {
         m_impl->resetStagedState();
@@ -6423,6 +6769,13 @@ void SdlGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize) {
     m_impl->targets->reset();
     m_impl->textures->setDeferredUploads(true);
     m_impl->textures->setTimingEnabled(timed);
+    m_impl->targets->setBeforeGrow([impl = m_impl.get()](std::string &error) {
+        if (!impl->flushDraws()) {
+            error = impl->lastError;
+            return false;
+        }
+        return true;
+    });
     m_impl->textures->setBeforeStandaloneSubmit([impl = m_impl.get()](std::string &error) {
         if (!impl->submitStagedCommands()) {
             error = impl->lastError;
@@ -6513,6 +6866,8 @@ void SdlGpuBackend::BeginTransfer(const GSTransferCommand &command) {
     m_impl->transferCoveredValid = false;
     m_impl->indexedPatchTransferOpen = false;
     m_impl->indexedPatchCompletedBands = 0u;
+    m_impl->indexedPatchAbandoned = false;
+    m_impl->hostUploadOpen = false;
     if (command.direction == 2u) {
         if (!m_impl->flushDraws()) return;
         bool localCopied = false;
@@ -6571,8 +6926,7 @@ void SdlGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes) {
     const bool isIndexedPatch = isBlockAlignedIndexedTransfer(command);
     GsPageSet localPages;
     const GsPageSet *pagesPtr = nullptr;
-    if (before.direction == 0u && before.totalPixels != 0u &&
-        (isCt32Patch || isIndexedPatch) && data && sizeBytes != 0u) {
+    if (before.direction == 0u && before.totalPixels != 0u && data && sizeBytes != 0u) {
         if (m_impl->transferPagesValid) {
             pagesPtr = &m_impl->transferPages;
         } else {
@@ -6588,7 +6942,9 @@ void SdlGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes) {
             ((m_impl->pendingSurfacePages | m_impl->pendingReadPages) & *pagesPtr).any() &&
             !m_impl->flushDraws())
             return;
-        m_impl->patchingHostWrite = m_impl->targets->canPatchHostWrite(*pagesPtr);
+        m_impl->patchingHostWrite =
+            (isCt32Patch || (isIndexedPatch && !m_impl->indexedPatchAbandoned)) &&
+            m_impl->targets->canPatchHostWrite(*pagesPtr);
         if (!m_impl->patchingHostWrite) {
             m_impl->indexedPatchTransferOpen = false;
             if (!m_impl->transferCoveredValid) {
@@ -6603,7 +6959,10 @@ void SdlGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes) {
             m_impl->coveredTransferOpen = m_impl->coveredTransferOpen || m_impl->transferCoveredPages.any();
         }
     }
+    m_impl->ct24Uploading = m_impl->transferCoveredValid && command.direction == 0u &&
+                            command.bitbltbuf.dpsm == GS_PSM_CT24;
     m_impl->transfer->upload(data, sizeBytes);
+    m_impl->ct24Uploading = false;
     if (m_impl->coveredTransferOpen) {
         const auto state = m_impl->transfer->snapshot();
         m_impl->coveredTransferOpen = state.direction == 0u && state.copiedPixels < state.totalPixels;
@@ -6616,7 +6975,7 @@ void SdlGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes) {
                     std::max<uint32_t>(command.bitbltbuf.dbw, 1u),
                     command.trxpos.dsax, command.trxpos.dsay, command.trxreg.rrw,
                     before.copiedPixels, after.copiedPixels);
-        } else if (isIndexedPatch) {
+        } else if (isIndexedPatch && !m_impl->indexedPatchAbandoned) {
             const uint32_t rrw = command.trxreg.rrw;
             const uint32_t completedRows =
                 (after.direction != 0u || after.copiedPixels >= before.totalPixels)
@@ -6632,10 +6991,14 @@ void SdlGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes) {
                     command.bitbltbuf.dpsm, command.trxpos.dsax, bandStartY, rrw, bandHeight);
                 m_impl->indexedPatchCompletedBands = completedBands;
             }
-            m_impl->indexedPatchTransferOpen =
-                after.direction == 0u && after.copiedPixels < before.totalPixels;
         }
         m_impl->patchingHostWrite = false;
+    }
+    if (pagesPtr != nullptr) {
+        const auto state = m_impl->transfer->snapshot();
+        m_impl->hostUploadOpen = state.direction == 0u && state.copiedPixels < state.totalPixels;
+        m_impl->indexedPatchTransferOpen =
+            isIndexedPatch && !m_impl->indexedPatchAbandoned && m_impl->hostUploadOpen;
     }
 }
 
@@ -6766,25 +7129,73 @@ void SdlGpuBackend::CancelPreparedPresentations() noexcept {
 bool SdlGpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba) {
     std::lock_guard lock(m_impl->mutex);
     m_impl->lastSubmitValid = false;
-    if (!m_impl->device.valid() || !gsIsColorFramePsm(context.frame.psm))
+    if (!m_impl->device.valid() || !gsIsColorFramePsm(context.frame.psm) || context.frame.fbw == 0u)
         return false;
     if (!m_impl->flushDraws(true))
         return false;
 
-    std::string error;
-    GsSurface *surface = m_impl->targets->acquire(
-        context.frame.fbp << 5u, context.frame.fbw, context.frame.psm, false,
-        static_cast<uint32_t>(context.scissor.x1) + 1u,
-        static_cast<uint32_t>(context.scissor.y1) + 1u, error);
-    if (!surface || !m_impl->targets->prepareColorView(*surface, error)) {
-        m_impl->setError(std::move(error));
-        return false;
+    const uint32_t psm = context.frame.psm & 0x3fu;
+    const uint32_t x0 = context.scissor.x0;
+    const uint32_t y0 = context.scissor.y0;
+    const uint32_t x1 = std::max<uint32_t>(x0, context.scissor.x1);
+    const uint32_t y1 = std::max<uint32_t>(y0, context.scissor.y1);
+    if ((context.fba & 1ull) != 0ull && psm != GS_PSM_CT24)
+        rgba |= 0x80000000u;
+
+    // The GPU clear replaces every pixel and channel of the surface, so it only stands
+    // in for a CT32 clear that does the same.
+    if (psm == GS_PSM_CT32 && context.frame.fbmsk == 0u && x0 == 0u && y0 == 0u) {
+        std::string error;
+        GsSurface *surface = m_impl->targets->acquire(context.frame.fbp << 5u, context.frame.fbw,
+                                                      context.frame.psm, false, x1 + 1u, y1 + 1u, error);
+        if (!surface) {
+            m_impl->setError(std::move(error));
+            return false;
+        }
+        if (x1 + 1u >= surface->width && y1 + 1u >= surface->height) {
+            if (!m_impl->targets->prepareColorView(*surface, error)) {
+                m_impl->setError(std::move(error));
+                return false;
+            }
+            return m_impl->clearSurface(*surface,
+                                        static_cast<float>(rgba & 0xffu) / 255.0f,
+                                        static_cast<float>((rgba >> 8u) & 0xffu) / 255.0f,
+                                        static_cast<float>((rgba >> 16u) & 0xffu) / 255.0f,
+                                        static_cast<float>((rgba >> 24u) & 0xffu) / 255.0f);
+        }
     }
-    return m_impl->clearSurface(*surface,
-                                static_cast<float>(rgba & 0xffu) / 255.0f,
-                                static_cast<float>((rgba >> 8u) & 0xffu) / 255.0f,
-                                static_cast<float>((rgba >> 16u) & 0xffu) / 255.0f,
-                                static_cast<float>((rgba >> 24u) & 0xffu) / 255.0f);
+
+    // Anything narrower goes to local memory over the same inclusive scissor rectangle
+    // and FBMSK the CPU backend uses. Pages the GPU owns are brought back first; the
+    // surface is then rebuilt on use. CT24 keeps its high byte: only colour is written.
+    const uint32_t base = context.frame.fbp << 5u;
+    const uint32_t bw = context.frame.fbw;
+    GsPageSet pages;
+    gsMarkPages(pages, base, bw, psm, x1 - x0 + 1u, y1 - y0 + 1u, x0, y0);
+    if (!m_impl->settleFor(pages, true))
+        return false;
+    uint32_t colour = rgba;
+    uint32_t mask = context.frame.fbmsk;
+    if (psm == GS_PSM_CT24) {
+        colour &= 0x00ffffffu;
+        mask &= 0x00ffffffu;
+    } else if (psm == GS_PSM_CT16 || psm == GS_PSM_CT16S) {
+        colour = ((rgba >> 3u) & 0x1fu) | (((rgba >> 11u) & 0x1fu) << 5u) |
+                 (((rgba >> 19u) & 0x1fu) << 10u) | ((rgba >> 24u) >= 0x40u ? 0x8000u : 0u);
+        mask &= 0xffffu;
+    }
+    for (uint32_t y = y0; y <= y1; ++y) {
+        for (uint32_t x = x0; x <= x1; ++x) {
+            uint32_t pixel = colour;
+            if (mask != 0u) {
+                const uint32_t old = m_impl->vram.read(psm, base, bw, x, y);
+                pixel = (pixel & ~mask) | (old & mask);
+            }
+            m_impl->vram.write(psm, base, bw, x, y, pixel);
+        }
+    }
+    m_impl->invalidatePages(pages);
+    return true;
 }
 
 uint32_t SdlGpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) {
@@ -7188,6 +7599,7 @@ SdlGpuStats SdlGpuBackend::stats() const {
         result.textureEvictions = cache.evictions;
         result.texelsExpanded = cache.texelsExpanded;
         result.texturesFromRenderTargets = cache.renderTargetSources;
+        result.texturesExpandedFromTargets = cache.expandedFromTargets;
     }
     if (m_impl->hdTexPack) {
         result.hdTextureUploads = m_impl->hdTexPack->stats().uploads;

@@ -48,7 +48,7 @@ Overlay::Overlay(gfx::SdlGpuBackend &backend, Settings settings, std::string set
     : m_backend(backend), m_settings(std::move(settings)), m_settingsPath(std::move(settingsPath)),
       m_host(std::move(host))
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
-      , m_initialDebugHotkeys(m_settings.debugHotkeys)
+      , m_initialSavestates(resolveSavestates(m_host.savestatesCommandLine, m_settings))
 #endif
 {
     // A host that gives its own reading of the generator (the previews) needs no job of its own.

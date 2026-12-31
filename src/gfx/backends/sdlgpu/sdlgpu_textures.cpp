@@ -43,6 +43,56 @@ struct ScopedTexTimer {
     }
 };
 
+// Labels the texture resolves made while it is in scope, for
+// DQ8_GFX_TRACE_RESOLVES. Costs a branch when that is unset.
+struct TraceOrigin {
+    const char *&slot;
+    const char *saved = nullptr;
+    bool active = false;
+    TraceOrigin(const char *&target, const char *label) : slot(target) {
+        if (!resolveTraceEnabled())
+            return;
+        active = true;
+        saved = slot;
+        slot = label;
+    }
+    ~TraceOrigin() {
+        if (active)
+            slot = saved;
+    }
+};
+
+// Whether expandFromTarget can build this texture from a target: an 8-bit or a
+// 4-bit texture on a page-aligned base. With a buffer one unit wide the CPU reader
+// gives every page row the same pages and the page tables do not, so a 4-bit
+// texture, or an 8-bit one taller than a page, stays on the CPU.
+bool targetExpandable(const GsTextureKey &key) {
+    if ((key.tbp0 & 31u) != 0u)
+        return false;
+    const uint32_t psm = key.psm & 0x3fu;
+    if (psm == GS_PSM_T8)
+        return key.tbw >= 2u || key.height <= 64u;
+    return psm == GS_PSM_T4 && key.tbw >= 2u;
+}
+
+// The texture's part of a resolve tag: what it reads and whether the GPU could
+// expand it from its target instead.
+GsResolveTag traceTagFor(const GsTextureKey &key, const GsRegion &region, const char *origin) {
+    GsResolveTag tag;
+    tag.origin = origin;
+    tag.tbp0 = key.tbp0;
+    tag.tbw = key.tbw;
+    tag.psm = key.psm;
+    tag.width = key.width;
+    tag.height = key.height;
+    tag.cbp = key.cbp;
+    tag.cpsm = key.cpsm;
+    tag.sampled = region;
+    // expandFromTarget's own condition.
+    tag.fromTargetPossible = targetExpandable(key);
+    return tag;
+}
+
 // Beyond this the cache is cleared wholesale rather than evicting cleverly.
 // A GS scene addresses far fewer distinct textures than this; the cap exists
 // so a pathological stream cannot exhaust GPU memory.
@@ -574,6 +624,7 @@ SDL_GPUTexture *GsTextureCache::acquire(const GSDrawState &state, std::string &e
             found->second.dirtyPages.reset();
         }
         if (found->second.clutDirty) {
+            TraceOrigin origin(m_traceOrigin, "acquire-clut");
             if (!resolveSource(key, {}, error)) return nullptr;
             refreshClut(key, found->second);
         }
@@ -632,6 +683,7 @@ bool GsTextureCache::readFourBitAtlas(const GSDrawState &state, uint32_t rows,
                                       std::vector<uint8_t> &indices,
                                       std::array<uint32_t, 16> &colours, std::string &error) {
     const GsTextureKey key = keyFor(state);
+    TraceOrigin origin(m_traceOrigin, "hd-font");
     const uint32_t psm = key.psm & 0x3fu;
     if (psm != GS_PSM_T4HH && psm != GS_PSM_T4HL) {
         error = "hd font: texture is not PSMT4HH or PSMT4HL";
@@ -672,6 +724,7 @@ bool GsTextureCache::readFourBitAtlas(const GSDrawState &state, uint32_t rows,
 bool GsTextureCache::readRgbaTexture(const GSDrawState &state, uint32_t width, uint32_t height,
                                      std::vector<uint8_t> &rgba, std::string &error) {
     const GsTextureKey key = keyFor(state);
+    TraceOrigin origin(m_traceOrigin, "hd-hud");
     if ((key.psm & 0x3fu) != GS_PSM_T8 || key.width != width || key.height != height) {
         error = "hd hud: texture is not an 8-bit atlas of the expected size";
         return false;
@@ -693,11 +746,45 @@ bool GsTextureCache::readRgbaTexture(const GSDrawState &state, uint32_t width, u
 bool GsTextureCache::readRgbaRegion(const GSDrawState &state, const GsRegion &rect,
                                     std::vector<uint8_t> &rgba, std::string &error) {
     const GsTextureKey key = keyFor(state);
+    TraceOrigin origin(m_traceOrigin, "hd-pack");
     if (rect.empty() || rect.x1 > key.width || rect.y1 > key.height) {
         error = "hd texture: region lies outside its texture";
         return false;
     }
     if (!resolveSource(key, rect, error))
+        return false;
+    expand(key, rect, false);
+    rgba.assign(m_staging.begin(), m_staging.end());
+    return true;
+}
+
+bool GsTextureCache::gpuOwnsTexels(const GSDrawState &state, const GsRegion &rect, bool &localCopied) {
+    const GsTextureKey key = keyFor(state);
+    localCopied = false;
+    const uint32_t psm = key.psm & 0x3fu;
+    if ((psm != GS_PSM_T8 && psm != GS_PSM_T4) || rect.empty() || rect.x1 > key.width ||
+        rect.y1 > key.height)
+        return false;
+    // The same pages readRgbaRegion's resolve would bring back: those not CPU-current.
+    GsPageSet pages;
+    m_targets.markReadPagesIndexed(pages, key.tbp0, key.tbw, key.psm, rect);
+    if (!m_targets.ownsAny(pages))
+        return false;
+    localCopied = m_targets.ownsLocalCopy(pages);
+    return true;
+}
+
+bool GsTextureCache::readRgbaRegionLocal(const GSDrawState &state, const GsRegion &rect,
+                                         std::vector<uint8_t> &rgba, std::string &error) {
+    const GsTextureKey key = keyFor(state);
+    TraceOrigin origin(m_traceOrigin, "hd-pack");
+    if (rect.empty() || rect.x1 > key.width || rect.y1 > key.height) {
+        error = "hd texture: region lies outside its texture";
+        return false;
+    }
+    // The palette is what the texels index, so it is brought up to date. The texels are not:
+    // local memory holds them as they were before the GPU drew over them.
+    if (!resolveSource(key, {}, error))
         return false;
     expand(key, rect, false);
     rgba.assign(m_staging.begin(), m_staging.end());
@@ -1410,9 +1497,12 @@ bool GsTextureCache::resolveSource(const GsTextureKey &key, const GsRegion &regi
     ScopedTexTimer timer(m_stats.resolveNanos, m_timingEnabled);
     GsPageSet pages;
     if (!region.empty()) {
-        if (key.psm == GS_PSM_CT32 || key.psm == GS_PSM_CT24 ||
+        if (key.psm == GS_PSM_CT32 ||
             key.psm == GS_PSM_T8H || key.psm == GS_PSM_T4HL || key.psm == GS_PSM_T4HH) {
             m_targets.markReadPagesCt32(pages, key.tbp0, key.tbw, region);
+        } else if (key.psm == GS_PSM_CT24) {
+            // A CT24 texel is colour only: pages whose colour local memory holds need no resolve.
+            m_targets.markReadPagesCt24(pages, key.tbp0, key.tbw, region);
         } else if ((key.psm & 0x3fu) == GS_PSM_T8 || (key.psm & 0x3fu) == GS_PSM_T4) {
             m_targets.markReadPagesIndexed(pages, key.tbp0, key.tbw, key.psm, region);
         } else {
@@ -1420,8 +1510,15 @@ bool GsTextureCache::resolveSource(const GsTextureKey &key, const GsRegion &regi
                         region.width(), region.height(), region.x0, region.y0);
         }
     }
+    if (!resolveTraceEnabled()) {
+        markClutReads(key, pages);
+        return m_targets.resolve(pages, error, ResolveCaller::Texture);
+    }
+    // Traced: the palette-only test is made before the palette pages join the request.
+    GsResolveTag tag = traceTagFor(key, region, m_traceOrigin ? m_traceOrigin : "texel-other");
+    tag.clutOnly = region.empty() || !m_targets.ownsAny(pages);
     markClutReads(key, pages);
-    return m_targets.resolve(pages, error, ResolveCaller::Texture);
+    return m_targets.resolve(pages, error, ResolveCaller::Texture, &tag);
 }
 
 void GsTextureCache::markClutReads(const GsTextureKey &key, GsPageSet &pages) const {
@@ -1482,14 +1579,33 @@ bool GsTextureCache::splitCpuReadyPrefix(const GsTextureKey &key, const GsRegion
     return true;
 }
 
+// Whether the CPU path for `region` would read a target back: pages it needs are
+// owned by a target and not CPU-current. A split that leaves a CPU-ready prefix
+// reads nothing back, so that case is not one. expandFromTarget only takes the
+// GPU route when this holds, so every other texture keeps its CPU path and hash.
+bool GsTextureCache::cpuPathResolves(const GsTextureKey &key, const GsRegion &region,
+                                     const GsRegion *sampledRegion) const {
+    GsRegion prefix{};
+    GsRegion deferred{};
+    if (splitCpuReadyPrefix(key, region, sampledRegion, prefix, deferred))
+        return false;
+    GsPageSet readPages;
+    m_targets.markReadPagesIndexed(readPages, key.tbp0, key.tbw, key.psm, region);
+    return m_targets.ownsAny(readPages);
+}
+
 bool GsTextureCache::expandFromTarget(const GsTextureKey &key, Entry &entry, GsRegion region,
-                                      bool &handled, std::string &error) {
+                                      const GsRegion *sampledRegion, bool &handled,
+                                      std::string &error) {
     handled = false;
-    if ((key.psm & 0x3fu) != GS_PSM_T8 || (key.tbp0 & 31u) != 0u)
+    if (!targetExpandable(key))
         return true;
     GsPageSet texelPages;
     markTexelPages(key, texelPages);
     if (!m_targets.ownsAny(texelPages))
+        return true;
+    const bool fourBit = (key.psm & 0x3fu) == GS_PSM_T4;
+    if (fourBit && !cpuPathResolves(key, region, sampledRegion))
         return true;
     GsSurface *singleOwner = m_targets.nativeOwner(texelPages, true);
     if (!singleOwner && !m_pendingIndex8.empty() && pendingIndex8Touches(texelPages)) {
@@ -1513,7 +1629,9 @@ bool GsTextureCache::expandFromTarget(const GsTextureKey &key, Entry &entry, GsR
             return false;
         }
     }
-    if (!target)
+    // The shader addresses whole pages: a target that stops partway down its last page row
+    // does not hold all of them.
+    if (!target || target->height % 32u != 0u)
         return true;
 
     // The palette is still read on the CPU; only the texels come from the target.
@@ -1525,7 +1643,13 @@ bool GsTextureCache::expandFromTarget(const GsTextureKey &key, Entry &entry, GsR
     }
     GsPageSet clutPages;
     markClutReads(key, clutPages);
-    if (!m_targets.resolve(clutPages, error, ResolveCaller::Texture))
+    GsResolveTag clutTag;
+    const bool traced = resolveTraceEnabled();
+    if (traced) {
+        clutTag = traceTagFor(key, {}, "clut-target");
+        clutTag.clutOnly = true;
+    }
+    if (!m_targets.resolve(clutPages, error, ResolveCaller::Texture, traced ? &clutTag : nullptr))
         return false;
     if (!target->cpuPatches.empty() || !target->needsUpload.empty()) {
         if (m_activeCommandProvider) {
@@ -1586,12 +1710,15 @@ bool GsTextureCache::expandFromTarget(const GsTextureKey &key, Entry &entry, GsR
         pending.expand.height = key.height;
         pending.expand.region = rect;
         pending.expand.pages = pages;
-        std::memcpy(pending.expand.palette.data(), m_clutRgba.data(), sizeof(pending.expand.palette));
+        pending.expand.fourBit = fourBit;
+        // m_clutRgba has 16 entries for a 4-bit texture; the device zeroes the rest.
+        std::copy_n(m_clutRgba.begin(), m_clutRgba.size(), pending.expand.palette.begin());
         m_pendingIndex8.push_back(pending);
         m_pendingIndex8SourcePages |= target->pages;
     } else {
-        if (!m_device.expandIndexed8(target->texture, m_clutRgba.data(), entry.texture, key.width,
-                                     key.height, rect, pages, error))
+        if (!m_device.expandIndexed8(target->texture, m_clutRgba.data(), m_clutRgba.size(),
+                                     entry.texture, key.width, key.height, rect, pages, fourBit,
+                                     error))
             return false;
     }
     ++m_stats.expandedFromTargets;
@@ -1607,6 +1734,7 @@ void GsTextureCache::checkAgainstCpu(const GsTextureKey &key, Entry &entry, cons
     static const bool enabled = std::getenv("DQ8_GFX_CHECK_GPU_TEXTURES") != nullptr;
     if (!enabled)
         return;
+    TraceOrigin origin(m_traceOrigin, "check");
     std::vector<uint8_t> gpu;
     std::string error;
     if (!m_device.downloadTexture(entry.texture, key.width, key.height, gpu, error) ||
@@ -1628,12 +1756,13 @@ void GsTextureCache::checkAgainstCpu(const GsTextureKey &key, Entry &entry, cons
 
 bool GsTextureCache::update(const GsTextureKey &key, Entry &entry, std::string &error,
                             const GsRegion *sampledRegion) {
+    TraceOrigin origin(m_traceOrigin, "update");
     const GsRegion fullDirty = entry.dirty;
     if (fullDirty.empty() || !entry.texture)
         return true;
 
     bool expanded = false;
-    if (!expandFromTarget(key, entry, fullDirty, expanded, error))
+    if (!expandFromTarget(key, entry, fullDirty, sampledRegion, expanded, error))
         return false;
     if (expanded) {
         // The GPU copy came from a target, so its tiles are unknown.
@@ -1815,6 +1944,7 @@ bool GsTextureCache::update(const GsTextureKey &key, Entry &entry, std::string &
 bool GsTextureCache::updateTiles(const GsTextureKey &key, Entry &entry, const GsRegion &region,
                                  bool &changed, std::string &error) {
     changed = false;
+    TraceOrigin origin(m_traceOrigin, "update-tiles");
     // The tile-aligned rectangle around the region, clipped to the texture. Every
     // tile in it lies wholly inside, so each one is compared in full.
     GsRegion tiles{};
@@ -1854,6 +1984,7 @@ bool GsTextureCache::build(const GsTextureKey &key, Entry &entry, std::string &e
         return false;
     }
 
+    TraceOrigin origin(m_traceOrigin, "build");
     // A texture may be sourced from a region a render target still owns --
     // render-to-texture, which DQ8 uses. Resolving costs the extra detail a
     // scaled target holds; sampling the target directly is the fix, and is not
@@ -1864,7 +1995,7 @@ bool GsTextureCache::build(const GsTextureKey &key, Entry &entry, std::string &e
         ++m_stats.renderTargetSources;
 
     bool expanded = false;
-    if (!expandFromTarget(key, entry, {0u, 0u, key.width, key.height}, expanded, error))
+    if (!expandFromTarget(key, entry, {0u, 0u, key.width, key.height}, sampledRegion, expanded, error))
         return false;
     if (expanded) {
         entry.identity = {};

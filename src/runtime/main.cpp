@@ -160,7 +160,8 @@ namespace
                                                  const std::string &hdArtDataDir, const std::string &hdArtPackageDir,
                                                  bool sound
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
-                                                 , bool savestatesEnabled, uint32_t entryPoint,
+                                                 , bool savestatesEnabled, std::optional<bool> savestatesCommandLine,
+                                                 uint32_t entryPoint,
                                                  const std::filesystem::path &savestatePath,
                                                  std::shared_ptr<dq8::gfx::GsTraceBackend *> traceSlot,
                                                  bool *restartRequested
@@ -193,6 +194,7 @@ namespace
         host.hdArtDataDir = hdArtDataDir;
         host.hdArtPackageDir = hdArtPackageDir;
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+        host.savestatesCommandLine = savestatesCommandLine;
         if (savestatesEnabled)
         {
             host.saveState = [&runtime, entryPoint, savestatePath](std::string &error) {
@@ -829,6 +831,8 @@ int main(int argc, char **argv)
                         "                   Set PS2X_DECI2_LOG_LIMIT=0 to remove the log limit.\n"
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
                         "  --enable-savestates  debug-only single-slot savestates (F5 save, F9 load)\n"
+                        "                       takes priority over the in-game menu's Savestates option\n"
+                        "  --disable-savestates turns them off, taking priority over the in-game menu's option\n"
                         "  --state-path=PATH    debug savestate file (default: <exe>/debug.dq8state)\n"
                         "  --load-state=PATH    implies --enable-savestates and loads state on boot\n"
 #endif
@@ -1021,12 +1025,23 @@ int main(int argc, char **argv)
                 loggedSettings.resolutionScale =
                     resolutionScale != 0u ? resolutionScale : settings.resolutionScale;
                 dq8::diag::SessionLog::instance().setSettings(dq8::ui::describeSettings(loggedSettings));
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+                // The menu's option decides, unless the command line set savestates either way.
+                savestatesEnabled = dq8::ui::resolveSavestates(savestatesCliOverride, settings);
+#endif
                 menu = createMenu(runtime, *sdlBackend, std::move(settings), settingsPath, hdArtDataDir,
                                   hdArtPackageDir, sound
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
-                                  , savestatesEnabled, entryPoint, savestatePath, traceSlot, &restartRequested
+                                  , savestatesEnabled, savestatesCliOverride, entryPoint, savestatePath, traceSlot,
+                                  &restartRequested
 #endif
                                   );
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+                // A menu that failed to start offers no savestate option, so the option does not turn savestates on
+                // (and with them the safe mode). The command line still does.
+                if (!menu)
+                    savestatesEnabled = savestatesCliOverride.value_or(false);
+#endif
             }
         }
     }

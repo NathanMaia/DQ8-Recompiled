@@ -174,14 +174,19 @@ public:
         SDL_Rect region{};
         std::array<uint32_t, 4> pages{};
         std::array<uint32_t, 256> palette{};
+        // A PSMT4 texture: 16 palette entries, and the nibble of each texel.
+        bool fourBit = false;
     };
 
-    // Builds an 8-bit indexed texture from the CT32 target holding its bytes,
-    // through `palette` (256 RGBA8). `pages`: the texture's base page and pages
-    // per row, then the target's; the target must cover every page read.
-    bool expandIndexed8(SDL_GPUTexture *target, const uint32_t *palette, SDL_GPUTexture *destination,
-                        uint32_t width, uint32_t height, const SDL_Rect &region,
-                        const std::array<uint32_t, 4> &pages, std::string &error);
+    // Builds an 8-bit (or, with `fourBit`, 4-bit) indexed texture from the CT32
+    // target holding its bits, through `palette` (RGBA8). Only the first
+    // `paletteEntries` are read; the rest of the palette is zero. `pages`: the
+    // texture's base page and pages per row, then the target's; the target must
+    // cover every page read.
+    bool expandIndexed8(SDL_GPUTexture *target, const uint32_t *palette, size_t paletteEntries,
+                        SDL_GPUTexture *destination, uint32_t width, uint32_t height,
+                        const SDL_Rect &region, const std::array<uint32_t, 4> &pages, bool fourBit,
+                        std::string &error);
     bool recordExpandIndexed8Batch(SDL_GPUCommandBuffer *commands, const Index8Expand *items,
                                    size_t count, std::string &error);
     void resetStagedUploadCursors() noexcept { m_index8UploadCursor = 0u; }
@@ -261,8 +266,11 @@ private:
     SDL_GPUGraphicsPipeline *m_displayPipeline = nullptr;
     SDL_GPUGraphicsPipeline *m_resamplePipeline = nullptr;
     SDL_GPUGraphicsPipeline *m_index8Pipeline = nullptr;
+    // PSMT4 counterpart of m_index8Pipeline, with its own 128x128 placement.
+    SDL_GPUGraphicsPipeline *m_index4Pipeline = nullptr;
     SDL_GPUTexture *m_index8Palette = nullptr;
     SDL_GPUTexture *m_index8Placement = nullptr;
+    SDL_GPUTexture *m_index4Placement = nullptr;
     SDL_GPUTransferBuffer *m_index8Upload = nullptr;
     uint32_t m_index8UploadCapacity = 0u;
     uint32_t m_index8UploadCursor = 0u;

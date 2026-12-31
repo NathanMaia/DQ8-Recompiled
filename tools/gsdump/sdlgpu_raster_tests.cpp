@@ -41,6 +41,7 @@
 #include <fstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1009,16 +1010,1092 @@ bool aliasedColorTargetsCase(Harness &harness) {
         return false;
     for (uint32_t y = 0u; y < kSurfaceHeight; ++y) {
         for (uint32_t x = 0u; x < kSurfaceWidth; ++x) {
-            const uint32_t got = harness.gpuPixel(x, y) & 0xffffffu;
-            const uint32_t want = harness.cpuPixel(x, y) & 0xffffffu;
+            // Whole words: the CT24 high byte is part of what the CPU backend leaves in VRAM.
+            const uint32_t got = harness.gpuPixel(x, y);
+            const uint32_t want = harness.cpuPixel(x, y);
             if (got != want) {
-                std::fprintf(stderr, "FAIL: aliased color targets: (%u,%u) got %06x expected %06x\n",
+                std::fprintf(stderr, "FAIL: aliased color targets: (%u,%u) got %08x expected %08x\n",
                              x, y, got, want);
                 return false;
             }
         }
     }
     return true;
+}
+
+// CT24 keeps the high byte of each word in VRAM. No draw writes it, the texture
+// carries it, and a resolve writes it back unchanged. The cases below compare
+// the whole of VRAM with the CPU backend at 1x and 2x.
+bool sameVramAsCpu(Harness &harness, const char *caseName, uint32_t scale) {
+    if (reportBackendError(harness, caseName))
+        return false;
+    if (harness.snapshot != harness.cpuVram) {
+        std::fprintf(stderr, "FAIL: %s scale=%u: VRAM differs from the CPU backend\n",
+                     caseName, scale);
+        return false;
+    }
+    return true;
+}
+
+bool ct24HighByteCase(Harness &harness) {
+    for (uint32_t scale : {1u, 2u}) {
+        harness.gpu->setResolutionScale(scale);
+        harness.begin(0x5au);  // every byte 0x5a, so the high byte starts non-zero
+        GSDrawState state = baseState();
+        state.context.frame.psm = GS_PSM_CT24;
+        // The vertex alpha of 0x80 must not reach the high byte.
+        harness.submit(spriteBatch(state, 8.0f, 8.0f, 40.0f, 24.0f,
+                                   rgba(0x10u, 0xb0u, 0x20u, 0x80u)));
+        // FBMSK keeps the green byte: a partially masked CT24 write.
+        GSDrawState masked = state;
+        masked.context.frame.fbmsk = 0x0000ff00u;
+        harness.submit(spriteBatch(masked, 20.0f, 12.0f, 56.0f, 32.0f,
+                                   rgba(0xe0u, 0x40u, 0x90u, 0x10u)));
+        harness.finish();
+        if (!sameVramAsCpu(harness, "ct24 high byte", scale))
+            return false;
+        for (uint32_t y = 0u; y < kSurfaceHeight; ++y) {
+            for (uint32_t x = 0u; x < kSurfaceWidth; ++x) {
+                if ((harness.gpuPixel(x, y) >> 24u) != 0x5au) {
+                    std::fprintf(stderr, "FAIL: ct24 high byte scale=%u: (%u,%u) lost its high byte\n",
+                                 scale, x, y);
+                    return false;
+                }
+            }
+        }
+    }
+    harness.gpu->setResolutionScale(1u);
+    return true;
+}
+
+// On a CT24 target Ad is the GS's 0x80, not the high byte the texture holds.
+// (Cs - Cd) * Ad + Cd with Ad = 0x80 is exactly Cs.
+bool ct24DestinationAlphaCase(Harness &harness) {
+    for (uint32_t scale : {1u, 2u}) {
+        harness.gpu->setResolutionScale(scale);
+        harness.begin(0x5au);
+        GSDrawState state = baseState();
+        state.context.frame.psm = GS_PSM_CT24;
+        state.prim.abe = true;
+        state.context.alpha = 0x54u;  // A = Cs, B = Cd, C = Ad, D = Cd
+        harness.submit(spriteBatch(state, 8.0f, 8.0f, 56.0f, 40.0f,
+                                   rgba(0x30u, 0xa0u, 0x60u, 0x40u)));
+        harness.finish();
+        if (!sameVramAsCpu(harness, "ct24 destination alpha", scale))
+            return false;
+        for (uint32_t y = 0u; y < kSurfaceHeight; ++y) {
+            for (uint32_t x = 0u; x < kSurfaceWidth; ++x) {
+                if ((harness.gpuPixel(x, y) >> 24u) != 0x5au) {
+                    std::fprintf(stderr, "FAIL: ct24 destination alpha scale=%u: (%u,%u) lost its high byte\n",
+                                 scale, x, y);
+                    return false;
+                }
+            }
+        }
+    }
+    harness.gpu->setResolutionScale(1u);
+    return true;
+}
+
+// A CT24 clear writes colour bits over the scissor and FBMSK, as the CPU does,
+// and leaves the high byte alone. A draw after it reads the cleared colour.
+bool ct24ClearCase(Harness &harness) {
+    for (uint32_t scale : {1u, 2u}) {
+        for (uint32_t masked : {0u, 1u}) {
+            harness.gpu->setResolutionScale(scale);
+            harness.begin(0x5au);
+            GSDrawState state = baseState();
+            state.context.frame.psm = GS_PSM_CT24;
+            // A draw first, so the clear has GPU-owned pixels to bring back.
+            harness.submit(spriteBatch(state, 0.0f, 0.0f, 48.0f, 32.0f,
+                                       rgba(0x12u, 0x34u, 0x56u, 0x80u)));
+            auto clearContext = state.context;
+            clearContext.frame.fbmsk = masked != 0u ? 0x000000ffu : 0u;
+            harness.gpu->ClearFramebuffer(clearContext, rgba(0x80u, 0x40u, 0x20u, 0x00u));
+            harness.cpu.ClearFramebuffer(clearContext, rgba(0x80u, 0x40u, 0x20u, 0x00u));
+            harness.submit(spriteBatch(state, 16.0f, 16.0f, 80.0f, 56.0f,
+                                       rgba(0x01u, 0x02u, 0x03u, 0x80u)));
+            harness.finish();
+            if (!sameVramAsCpu(harness, "ct24 clear", scale))
+                return false;
+            for (uint32_t y = 0u; y < kSurfaceHeight; ++y) {
+                for (uint32_t x = 0u; x < kSurfaceWidth; ++x) {
+                    if ((harness.gpuPixel(x, y) >> 24u) != 0x5au) {
+                        std::fprintf(stderr, "FAIL: ct24 clear scale=%u masked=%u: (%u,%u) lost its high byte\n",
+                                     scale, masked, x, y);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    harness.gpu->setResolutionScale(1u);
+    return true;
+}
+
+// A host write changes a CT24 target's high byte too. The next draw must
+// refresh the texture with that byte rather than the one it held before.
+bool ct24RefreshCase(Harness &harness) {
+    for (uint32_t scale : {1u, 2u}) {
+        harness.gpu->setResolutionScale(scale);
+        harness.begin(0x5au);
+        GSDrawState state = baseState();
+        state.context.frame.psm = GS_PSM_CT24;
+        harness.submit(spriteBatch(state, 0.0f, 0.0f, 64.0f, 32.0f,
+                                   rgba(0x12u, 0x34u, 0x56u, 0x80u)));
+        harness.gpu->Flush();
+        harness.cpu.Flush();
+        const uint32_t replacement = rgba(0xc0u, 0x40u, 0x10u, 0xc3u);
+        harness.gpu->WriteVram(GS_PSM_CT32, kFramePage << 5u, kFrameWidthBlocks, 83, 51, replacement);
+        harness.cpu.WriteVram(GS_PSM_CT32, kFramePage << 5u, kFrameWidthBlocks, 83, 51, replacement);
+        harness.submit(spriteBatch(state, 72.0f, 40.0f, 96.0f, 56.0f,
+                                   rgba(0x20u, 0x90u, 0x30u, 0x80u)));
+        harness.finish();
+        if (!sameVramAsCpu(harness, "ct24 refresh", scale))
+            return false;
+        if ((harness.gpuPixel(83, 51) >> 24u) != 0xc3u) {
+            std::fprintf(stderr, "FAIL: ct24 refresh scale=%u: host-written high byte lost (got %02x)\n",
+                         scale, harness.gpuPixel(83, 51) >> 24u);
+            return false;
+        }
+    }
+    harness.gpu->setResolutionScale(1u);
+    return true;
+}
+
+// A CT24 view and a CT32 view of the same pages take each other's GPU-owned
+// pages by copy, in either order. Neither may resolve before the readback, and
+// the sprites leave part of each target to the import.
+bool ct24CrossViewCase(Harness &harness) {
+    for (uint32_t scale : {1u, 2u}) {
+        for (uint32_t order : {0u, 1u}) {
+            harness.gpu->setResolutionScale(scale);
+            harness.begin(0x5au);
+            GSDrawState first = baseState();
+            GSDrawState second = baseState();
+            first.context.frame.psm = order == 0u ? GS_PSM_CT24 : GS_PSM_CT32;
+            second.context.frame.psm = order == 0u ? GS_PSM_CT32 : GS_PSM_CT24;
+            harness.submit(spriteBatch(first, 8.0f, 8.0f, 56.0f, 40.0f,
+                                       rgba(0x12u, 0x34u, 0x56u, 0x80u)));
+            harness.submit(spriteBatch(second, 24.0f, 20.0f, 96.0f, 52.0f,
+                                       rgba(0xa0u, 0x40u, 0x20u, 0x60u)));
+            if (reportBackendError(harness, "ct24 cross view") ||
+                harness.gpu->stats().colorResolves != 0u) {
+                std::fprintf(stderr, "FAIL: ct24 cross view scale=%u order=%u: resolved before the readback\n",
+                             scale, order);
+                return false;
+            }
+            harness.finish();
+            if (!sameVramAsCpu(harness, "ct24 cross view", scale))
+                return false;
+        }
+    }
+    harness.gpu->setResolutionScale(1u);
+    return true;
+}
+
+// A CT32 target over one CT24 view and one CT16 view of the same pages. The CT24
+// owner is copied on the GPU; the CT16 owner is not a whole-page CT32 view, so
+// it is the one source that resolves.
+bool ct24MixedViewsCase(Harness &harness) {
+    for (uint32_t scale : {1u, 2u}) {
+        harness.gpu->setResolutionScale(scale);
+        harness.begin(0x5au);
+        // The CT24 sprite stays in the second page row and the CT16 one in the
+        // first, with a row to spare: a sprite's written bounds reach one row past
+        // its edge, and that row must not make the two views share a page.
+        GSDrawState state24 = baseState();
+        state24.context.frame.psm = GS_PSM_CT24;
+        harness.submit(spriteBatch(state24, 0.0f, 40.0f, 128.0f, 64.0f,
+                                   rgba(0x12u, 0x34u, 0x56u, 0x80u)));
+        GSDrawState state16 = baseState();
+        state16.context.frame.psm = GS_PSM_CT16;
+        harness.submit(spriteBatch(state16, 0.0f, 0.0f, 128.0f, 24.0f,
+                                   rgba(0xc0u, 0x40u, 0x10u, 0x80u)));
+        GSDrawState state32 = baseState();
+        harness.submit(spriteBatch(state32, 4.0f, 4.0f, 60.0f, 28.0f,
+                                   rgba(0x20u, 0x90u, 0x30u, 0x80u)));
+        if (reportBackendError(harness, "ct24 mixed views") ||
+            harness.gpu->stats().colorResolves != 1u) {
+            std::fprintf(stderr, "FAIL: ct24 mixed views scale=%u: expected one resolve (the CT16 view)\n",
+                         scale);
+            return false;
+        }
+        harness.finish();
+        if (!sameVramAsCpu(harness, "ct24 mixed views", scale))
+            return false;
+    }
+    harness.gpu->setResolutionScale(1u);
+    return true;
+}
+
+// One host IMAGE transfer into the frame page, applied to the GPU backend and to
+// the CPU backend alike. `blockOffset` moves the destination base in 256-byte
+// blocks from the page's first block. A non-zero `bytes` stops the transfer early.
+void hostImage(Harness &harness, uint32_t psm, uint32_t blockOffset, uint32_t x, uint32_t y,
+               uint32_t width, uint32_t height, uint8_t seed, uint32_t bytes = 0u) {
+    GSTransferCommand command{};
+    command.direction = 0u;
+    command.bitbltbuf.dbp = (kFramePage << 5u) + blockOffset;
+    command.bitbltbuf.dbw = static_cast<uint8_t>(kFrameWidthBlocks);
+    command.bitbltbuf.dpsm = static_cast<uint8_t>(psm);
+    command.trxpos.dsax = static_cast<uint16_t>(x);
+    command.trxpos.dsay = static_cast<uint16_t>(y);
+    command.trxreg.rrw = static_cast<uint16_t>(width);
+    command.trxreg.rrh = static_cast<uint16_t>(height);
+    // Z24 and CT24 pack three bytes a pixel, CT16 and CT16S two.
+    const uint32_t bitsPerPixel =
+        psm == GS_PSM_CT32 ? 32u
+        : (psm == GS_PSM_Z24 || psm == GS_PSM_CT24) ? 24u
+        : (psm == GS_PSM_CT16 || psm == GS_PSM_CT16S) ? 16u
+        : (psm == GS_PSM_T8H ? 8u : 4u);
+    std::vector<uint8_t> payload(size_t(width) * height * bitsPerPixel / 8u);
+    if (bytes != 0u)
+        payload.resize(std::min<size_t>(payload.size(), bytes));
+    for (size_t i = 0u; i < payload.size(); ++i)
+        payload[i] = static_cast<uint8_t>(seed + i * 29u);
+    harness.gpu->BeginTransfer(command);
+    harness.cpu.BeginTransfer(command);
+    for (size_t offset = 0u; offset < payload.size();) {
+        const size_t count = std::min<size_t>(71u, payload.size() - offset);
+        harness.gpu->UploadImage(payload.data() + offset, static_cast<uint32_t>(count));
+        offset += count;
+    }
+    // The CPU backend drops the bytes of a pixel that a call ends inside, where
+    // the GPU transfer engine carries them into the next call. The CPU therefore
+    // takes the whole image in one call; the GPU keeps the 71-byte slices above.
+    harness.cpu.UploadImage(payload.data(), static_cast<uint32_t>(payload.size()));
+}
+
+// Host writes into pages the GPU owns as CT24: T8H, T4HL and T4HH uploads and a
+// partial CT32 upload land on VRAM the CT24 texture holds. A draw before and
+// after must leave all of VRAM as the CPU backend does, at 1x and 2x.
+bool ct24HostWriteCase(Harness &harness) {
+    struct Upload {
+        uint32_t psm;
+        uint32_t blockOffset;
+        uint32_t x;
+        uint32_t y;
+        uint32_t width;
+        uint32_t height;
+    };
+    // The CT32 partial sits 28 blocks into the page, as hostPatchOwnershipCase
+    // places its partial. A base on the page boundary takes a different patch path.
+    const std::array<Upload, 4> uploads{{
+        {GS_PSM_T8H, 0u, 8u, 8u, 16u, 16u},
+        {GS_PSM_T4HL, 0u, 40u, 16u, 16u, 16u},
+        {GS_PSM_T4HH, 0u, 16u, 40u, 32u, 8u},
+        {GS_PSM_CT32, 28u, 3u, 5u, 13u, 11u},
+    }};
+    for (uint32_t scale : {1u, 2u}) {
+        harness.gpu->setResolutionScale(scale);
+        for (const Upload &upload : uploads) {
+            harness.begin(0x5au);
+            GSDrawState state = baseState();
+            state.context.frame.psm = GS_PSM_CT24;
+            harness.submit(spriteBatch(state, 0.0f, 0.0f, 128.0f, 64.0f,
+                                       rgba(0x12u, 0x34u, 0x56u, 0x80u)));
+            hostImage(harness, upload.psm, upload.blockOffset, upload.x, upload.y,
+                      upload.width, upload.height, 0x21u);
+            harness.submit(spriteBatch(state, 20.0f, 12.0f, 100.0f, 50.0f,
+                                       rgba(0x90u, 0x30u, 0xc0u, 0x80u)));
+            harness.finish();
+            const std::string name = "ct24 host write psm=" + std::to_string(upload.psm) +
+                                     " block=" + std::to_string(upload.blockOffset);
+            if (!sameVramAsCpu(harness, name.c_str(), scale))
+                return false;
+        }
+    }
+    harness.gpu->setResolutionScale(1u);
+    return true;
+}
+
+// A full-page T8H upload writes only the high byte of each CT32 word, a Z24
+// upload only the low 24 bits, and T4HL and T4HH only their four index bits, so
+// none of them replaces the colour the GPU owns on that page. Over a CT24 or CT32
+// page, a draw before and after must leave all of VRAM as the CPU backend does,
+// at 1x and 2x.
+bool fullPageHostWriteCase(Harness &harness) {
+    struct Upload {
+        uint32_t frame;  // PSM of the colour page the GPU owns
+        uint32_t psm;    // PSM of the host upload over it
+    };
+    const std::array<Upload, 5> uploads{{
+        {GS_PSM_CT24, GS_PSM_T8H},
+        {GS_PSM_CT32, GS_PSM_T8H},
+        {GS_PSM_CT32, GS_PSM_Z24},
+        {GS_PSM_CT32, GS_PSM_T4HL},
+        {GS_PSM_CT32, GS_PSM_T4HH},
+    }};
+    for (uint32_t scale : {1u, 2u}) {
+        harness.gpu->setResolutionScale(scale);
+        for (const Upload &upload : uploads) {
+            harness.begin(0x5au);
+            GSDrawState state = baseState();
+            state.context.frame.psm = upload.frame;
+            harness.submit(spriteBatch(state, 0.0f, 0.0f, 128.0f, 64.0f,
+                                       rgba(0x12u, 0x34u, 0x56u, 0x80u)));
+            // 64x32 at (0,0): exactly the first page of the frame.
+            hostImage(harness, upload.psm, 0u, 0u, 0u, 64u, 32u, 0x21u);
+            harness.submit(spriteBatch(state, 20.0f, 12.0f, 100.0f, 50.0f,
+                                       rgba(0x90u, 0x30u, 0xc0u, 0x80u)));
+            harness.finish();
+            const std::string name = "full page host write frame=" + std::to_string(upload.frame) +
+                                     " psm=" + std::to_string(upload.psm);
+            if (!sameVramAsCpu(harness, name.c_str(), scale))
+                return false;
+        }
+    }
+    harness.gpu->setResolutionScale(1u);
+    return true;
+}
+
+// A CT24 host write over a page whose alpha a CT32 draw, or a GPU copy, wrote on the GPU.
+// A CT24 write keeps the high byte, so that alpha lives only on the GPU until a resolve: a
+// write covering a page whole keeps it there, and a partial one resolves the page first.
+// Each variant counts the colour resolves its draws and writes make, read before the
+// readback, and the variants that copy or interrupt a write also count those. At 1x and 2x,
+// VRAM must then match the CPU backend's.
+//   0  draw, whole-page write, draw                               -> 0 resolves
+//   1  draw, draw on the next page, GPU copy of the first onto it,
+//      whole-page write there, draw                               -> 0 resolves, 1 local copy
+//   2  draw, partial write, draw                                  -> 1 resolve
+//   3  draw, whole-page write                                     -> 0 resolves
+//   4  draw over 32x16, whole 128x64 write                        -> 0 resolves
+//   5  draw over 128x16, 96x32 write                              -> 1 resolve
+//   6  CT24 draw, a CT32 page copied onto the CT24 page, whole-
+//      page CT24 write, draw                                      -> 0 resolves, 1 local copy
+//   7  half a page written (3072 bytes), sprite on another page   -> 0 resolves, 1 interrupted write
+//   8  draw, whole-page CT24 write, 16x8 CT32 write inside it, draw -> 0 resolves
+//   9  draw over 32x16, whole 128x64 CT24 write, 64x64 CT16 write,
+//      six 8x8 draws                                              -> 0 resolves
+//   10 draw over 32x16, whole 128x64 CT24 write, 64x64 CT16 write,
+//      a CT16 draw of 128x128 (scissor y 0..127), a 16x16 draw     -> 0 resolves
+bool ct24AlphaHostWriteCase(Harness &harness) {
+    constexpr uint32_t kCopyBlockOffset = 32u;      // the page after the frame's first one
+    constexpr uint32_t kSourceBlockOffset = 512u;   // a page the frame never draws into
+    constexpr uint32_t kUnchecked = ~0u;
+    const uint32_t drawColour = rgba(0x12u, 0x34u, 0x56u, 0x80u);
+    const uint32_t laterColour = rgba(0x90u, 0x30u, 0xc0u, 0x80u);
+    for (uint32_t scale : {1u, 2u}) {
+        harness.gpu->setResolutionScale(scale);
+        for (uint32_t variant : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u}) {
+            harness.begin(0x5au);
+            GSDrawState state = baseState();
+            if (variant == 6u)
+                state.context.frame.psm = GS_PSM_CT24;
+            // Alpha 0x80 on the draws: the high byte the CPU backend holds is 0x80, not 0x5a.
+            uint32_t resolves = 0u;
+            uint32_t localCopies = kUnchecked;
+            uint32_t interrupted = kUnchecked;
+            if (variant == 7u) {
+                hostImage(harness, GS_PSM_CT24, 0u, 0u, 0u, 64u, 32u, 0x21u, 3072u);
+                harness.submit(spriteBatch(state, 72.0f, 40.0f, 96.0f, 56.0f, laterColour));
+                interrupted = 1u;
+            } else {
+                if (variant == 4u || variant == 9u || variant == 10u)
+                    harness.submit(spriteBatch(state, 0.0f, 0.0f, 32.0f, 16.0f, drawColour));
+                else if (variant == 5u)
+                    harness.submit(spriteBatch(state, 0.0f, 0.0f, 128.0f, 16.0f, drawColour));
+                else
+                    harness.submit(spriteBatch(state, 0.0f, 0.0f, 64.0f, 32.0f, drawColour));
+                bool finalDraw = variant == 0u || variant == 1u || variant == 2u || variant == 6u ||
+                                 variant == 8u;
+                if (variant == 1u) {
+                    // The next page is drawn first, so the GPU owns it when the copy lands there.
+                    harness.submit(spriteBatch(state, 64.0f, 0.0f, 128.0f, 32.0f,
+                                               rgba(0x40u, 0x80u, 0xa0u, 0x20u)));
+                    GSTransferCommand copy{};
+                    copy.direction = 2u;
+                    copy.bitbltbuf.sbp = kFramePage << 5u;
+                    copy.bitbltbuf.sbw = kFrameWidthBlocks;
+                    copy.bitbltbuf.spsm = GS_PSM_CT32;
+                    copy.bitbltbuf.dbp = (kFramePage << 5u) + kCopyBlockOffset;
+                    copy.bitbltbuf.dbw = kFrameWidthBlocks;
+                    copy.bitbltbuf.dpsm = GS_PSM_CT32;
+                    copy.trxreg.rrw = 64u;
+                    copy.trxreg.rrh = 32u;
+                    harness.gpu->BeginTransfer(copy);
+                    harness.cpu.BeginTransfer(copy);
+                    localCopies = 1u;
+                    hostImage(harness, GS_PSM_CT24, kCopyBlockOffset, 0u, 0u, 64u, 32u, 0x21u);
+                } else if (variant == 6u) {
+                    // A CT32 page written elsewhere, copied onto the CT24 page: its alpha is the GPU's.
+                    hostImage(harness, GS_PSM_CT32, kSourceBlockOffset, 0u, 0u, 64u, 32u, 0x21u);
+                    GSTransferCommand copy{};
+                    copy.direction = 2u;
+                    copy.bitbltbuf.sbp = (kFramePage << 5u) + kSourceBlockOffset;
+                    copy.bitbltbuf.sbw = kFrameWidthBlocks;
+                    copy.bitbltbuf.spsm = GS_PSM_CT32;
+                    copy.bitbltbuf.dbp = kFramePage << 5u;
+                    copy.bitbltbuf.dbw = kFrameWidthBlocks;
+                    copy.bitbltbuf.dpsm = GS_PSM_CT32;
+                    copy.trxreg.rrw = 64u;
+                    copy.trxreg.rrh = 32u;
+                    harness.gpu->BeginTransfer(copy);
+                    harness.cpu.BeginTransfer(copy);
+                    localCopies = 1u;
+                    hostImage(harness, GS_PSM_CT24, 0u, 0u, 0u, 64u, 32u, 0x21u);
+                } else if (variant == 2u) {
+                    hostImage(harness, GS_PSM_CT24, 0u, 3u, 5u, 40u, 16u, 0x21u);
+                } else if (variant == 4u) {
+                    hostImage(harness, GS_PSM_CT24, 0u, 0u, 0u, 128u, 64u, 0x21u);
+                } else if (variant == 5u) {
+                    hostImage(harness, GS_PSM_CT24, 0u, 0u, 0u, 96u, 32u, 0x21u);
+                } else if (variant == 8u) {
+                    hostImage(harness, GS_PSM_CT24, 0u, 0u, 0u, 64u, 32u, 0x21u);
+                    hostImage(harness, GS_PSM_CT32, 0u, 8u, 4u, 16u, 8u, 0x63u);
+                } else if (variant == 9u || variant == 10u) {
+                    hostImage(harness, GS_PSM_CT24, 0u, 0u, 0u, 128u, 64u, 0x21u);
+                    hostImage(harness, GS_PSM_CT16, 0u, 0u, 0u, 64u, 64u, 0x47u);
+                } else {
+                    hostImage(harness, GS_PSM_CT24, 0u, 0u, 0u, 64u, 32u, 0x21u);
+                }
+                if (variant == 2u || variant == 5u)
+                    resolves = 1u;
+                if (finalDraw)
+                    harness.submit(spriteBatch(state, 20.0f, 12.0f, 100.0f, 50.0f, laterColour));
+                if (variant == 9u) {
+                    // Six 8x8 draws, spread over the 128x64 frame.
+                    const std::array<std::array<float, 2>, 6> origins{{
+                        {64.0f, 0.0f}, {118.0f, 22.0f}, {0.0f, 32.0f},
+                        {54.0f, 54.0f}, {64.0f, 32.0f}, {118.0f, 54.0f},
+                    }};
+                    for (const auto &origin : origins)
+                        harness.submit(spriteBatch(state, origin[0], origin[1], origin[0] + 8.0f,
+                                                   origin[1] + 8.0f, laterColour));
+                }
+                if (variant == 10u) {
+                    // A CT16 draw over the whole frame, then a CT32 draw of 16x16.
+                    GSDrawState ct16 = state;
+                    ct16.context.frame.psm = GS_PSM_CT16;
+                    ct16.context.scissor.y1 = 127;
+                    harness.submit(spriteBatch(ct16, 0.0f, 0.0f, 128.0f, 128.0f,
+                                               rgba(40u, 80u, 120u, 128u)));
+                    harness.submit(spriteBatch(state, 0.0f, 0.0f, 16.0f, 16.0f, drawColour));
+                }
+            }
+            harness.gpu->Flush();
+            harness.cpu.Flush();
+            const auto stats = harness.gpu->stats();
+            const std::string name = "ct24 alpha host write variant=" + std::to_string(variant) +
+                                     " scale=" + std::to_string(scale);
+            if (reportBackendError(harness, name.c_str()) || stats.colorResolves != resolves ||
+                (localCopies != kUnchecked && stats.gpuLocalCopies != localCopies) ||
+                (interrupted != kUnchecked && stats.interruptedCoveredTransfers != interrupted)) {
+                std::fprintf(stderr,
+                             "FAIL: %s: resolves=%llu (expected %u) localCopies=%llu interrupted=%llu\n",
+                             name.c_str(), static_cast<unsigned long long>(stats.colorResolves),
+                             resolves, static_cast<unsigned long long>(stats.gpuLocalCopies),
+                             static_cast<unsigned long long>(stats.interruptedCoveredTransfers));
+                return false;
+            }
+            harness.finish();
+            if (!sameVramAsCpu(harness, name.c_str(), scale))
+                return false;
+        }
+    }
+    harness.gpu->setResolutionScale(1u);
+    return true;
+}
+
+// Three targets whose pages overlap. P is 128x128 at kFramePage. T, a 64x32 target
+// at kFramePage+4 (kFramePage+3 in variant 4), lies inside P's pages, and D is a
+// 128x64 target of its own. While T owns that page on the GPU, P's local copy of it
+// is stale, so each read of P must bring the page back first: a texture sample of
+// P, a copy out of P, a readback of T, or a presentation of P.
+//   0  P, T and D drawn, local copy P->D 128x32, P sampled whole  -> 0 resolves, 1 local copy
+//   1  as 0, with the copy D->P 128x32 instead                    -> 0 resolves, 1 local copy
+//   2  as 0, a readback of T's page before the sample              -> 1 resolve
+//   3  as 0, the copy repeated five times; the refreshed pixels
+//      after the five equal those after the first                  -> 0 resolves, 5 local copies
+//   4  P drawn over its first row of pages only; T drawn at kFramePage+3
+//      after it; copy D (64x64, a one-page stride) onto kFramePage+1,
+//      whose bounding box reaches T's page without writing it; then that
+//      page read back, and P sampled                              -> 1 resolve, 1 local copy
+//   5  as 0 with no sample; P presented at 128x64, which composes on
+//      the GPU with no resolve, then at 128x96, whose pixel (10,70) is
+//      T's colour, read back by the CPU for each circuit          -> 2 resolves, 1 local copy
+//   6  as 0, P drawn 80 rows; the sampling target starts at page kFramePage+6,
+//      shares P's last pages, which nothing owns, and draws below them -> 0 resolves, 1 local copy
+// At 1x and 2x, VRAM must match the CPU backend's. Failures accumulate across the variants.
+bool thirdOwnerStalePagesCase(Harness &harness) {
+    constexpr uint32_t kSamplePage = 64u;                    // the target that samples P
+    constexpr uint32_t kDestinationPage = kFramePage + 16u;  // D
+    const uint32_t colourP = rgba(0x30u, 0x60u, 0x90u, 0x80u);
+    const uint32_t colourT = rgba(0xa0u, 0x20u, 0x10u, 0x80u);
+    const uint32_t colourD = rgba(0x70u, 0x10u, 0x50u, 0x80u);
+    const uint32_t neutral = rgba(0x80u, 0x80u, 0x80u, 0x80u);
+
+    // A CT32 target of the given page, scissored to width x height.
+    const auto target = [](uint32_t page, uint32_t width, uint32_t height) {
+        GSDrawState state = baseState();
+        state.context.frame.fbp = page;
+        state.context.frame.fbw = kFrameWidthBlocks;
+        state.context.frame.psm = GS_PSM_CT32;
+        state.context.scissor.x1 = static_cast<uint16_t>(width - 1u);
+        state.context.scissor.y1 = static_cast<uint16_t>(height - 1u);
+        return state;
+    };
+    const auto localCopy = [&](uint32_t sourcePage, uint32_t sourceStride, uint32_t destPage,
+                               uint32_t destStride, uint32_t width, uint32_t height) {
+        GSTransferCommand copy{};
+        copy.direction = 2u;
+        copy.bitbltbuf.sbp = sourcePage << 5u;
+        copy.bitbltbuf.sbw = static_cast<uint8_t>(sourceStride);
+        copy.bitbltbuf.spsm = GS_PSM_CT32;
+        copy.bitbltbuf.dbp = destPage << 5u;
+        copy.bitbltbuf.dbw = static_cast<uint8_t>(destStride);
+        copy.bitbltbuf.dpsm = GS_PSM_CT32;
+        copy.trxreg.rrw = static_cast<uint16_t>(width);
+        copy.trxreg.rrh = static_cast<uint16_t>(height);
+        harness.gpu->BeginTransfer(copy);
+        harness.cpu.BeginTransfer(copy);
+    };
+    // P sampled, nearest and decal, into a target of its own: whole (128x128), or with
+    // beside set, P's rows 64..96 into a 128x64 target at kFramePage+6. FST coordinates
+    // are in 1/16 texel: 8 starts half a texel in, and 128*16+8 is half a texel past the
+    // last column.
+    const auto sampleP = [&](bool beside) {
+        GSDrawState state = beside ? target(kFramePage + 6u, 128u, 64u)
+                                   : target(kSamplePage, 128u, 128u);
+        state.prim.tme = true;
+        state.prim.fst = true;
+        state.context.tex0.tbp0 = kFramePage << 5u;
+        state.context.tex0.tbw = static_cast<uint8_t>(kFrameWidthBlocks);
+        state.context.tex0.psm = GS_PSM_CT32;
+        state.context.tex0.tw = 7u;
+        state.context.tex0.th = 7u;
+        state.context.tex0.tfx = 1u;
+        state.context.tex0.tcc = 1u;
+        state.textureWidth = 128u;
+        state.textureHeight = 128u;
+        GSPrimitiveBatch batch{};
+        batch.vertexCount = 2u;
+        batch.vertices[0] = vertex(0.0f, beside ? 32.0f : 0.0f, 1u, neutral);
+        batch.vertices[1] = vertex(128.0f, beside ? 64.0f : 128.0f, 1u, neutral);
+        batch.vertices[0].u = 8u;
+        batch.vertices[0].v = static_cast<uint16_t>(beside ? 64u * 16u + 8u : 8u);
+        batch.vertices[1].u = static_cast<uint16_t>(128u * 16u + 8u);
+        batch.vertices[1].v = static_cast<uint16_t>(beside ? 96u * 16u + 8u : 128u * 16u + 8u);
+        batch.state = state;
+        batch.state.prim.type = GS_PRIM_SPRITE;
+        harness.submit(batch);
+    };
+    const auto presentP = [&](uint32_t width, uint32_t height) {
+        GSPresentationRequest request{};
+        request.pmode = 3u | (1ull << 5u) | (0x80ull << 8u);
+        request.dispfb1 = request.dispfb2 = kFramePage | (static_cast<uint64_t>(kFrameWidthBlocks) << 9u);
+        request.display1 = request.display2 = (static_cast<uint64_t>(width - 1u) << 32u) |
+                                              (static_cast<uint64_t>(height - 1u) << 44u);
+        return harness.gpu->Present(request);
+    };
+
+    uint32_t failures = 0u;
+    for (uint32_t scale : {1u, 2u}) {
+        harness.gpu->setResolutionScale(scale);
+        for (uint32_t variant = 0u; variant <= 6u; ++variant) {
+            const uint32_t thirdPage = kFramePage + (variant == 4u ? 3u : 4u);
+            const std::string name = "third owner stale pages variant=" + std::to_string(variant) +
+                                     " scale=" + std::to_string(scale);
+            bool runOk = true;
+            auto report = [&](const std::string &reason) {
+                std::fprintf(stderr, "FAIL: %s: %s\n", name.c_str(), reason.c_str());
+                runOk = false;
+            };
+            harness.begin();
+            // In variant 4 P draws only its first row of pages. In variant 6 P draws 80 rows, not
+            // 96: 96 gives P 97 rows of pixels through the sprite's one-pixel slack, which claims
+            // the pages the sampling target shares. A whole-P draw would give P the page the copy's
+            // bounding box reaches, and the copy would then claim nothing new.
+            const float pHeight = variant == 4u ? 32.0f : variant == 6u ? 80.0f : 128.0f;
+            harness.submit(spriteBatch(target(kFramePage, 128u, 128u), 0.0f, 0.0f, 128.0f, pHeight, colourP));
+            harness.submit(spriteBatch(target(thirdPage, 128u, 32u), 0.0f, 0.0f, 64.0f, 32.0f, colourT));
+            harness.submit(spriteBatch(target(kDestinationPage, 128u, 64u), 0.0f, 0.0f, 128.0f, 64.0f, colourD));
+
+            uint32_t resolves = 0u;
+            uint32_t localCopies = 1u;
+            if (variant == 4u) {
+                // The copy's bounding box reaches T's first page, which nothing has drawn.
+                localCopy(kDestinationPage, kFrameWidthBlocks, kFramePage + 1u, 1u, 64u, 64u);
+                resolves = 1u; // the readback below
+            } else if (variant == 1u) {
+                localCopy(kDestinationPage, kFrameWidthBlocks, kFramePage, kFrameWidthBlocks, 128u, 32u);
+            } else {
+                localCopy(kFramePage, kFrameWidthBlocks, kDestinationPage, kFrameWidthBlocks, 128u, 32u);
+                if (variant == 3u) {
+                    harness.gpu->Flush();
+                    const uint64_t refreshedAfterFirst = harness.gpu->stats().refreshedPixels;
+                    for (uint32_t repeat = 1u; repeat < 5u; ++repeat)
+                        localCopy(kFramePage, kFrameWidthBlocks, kDestinationPage, kFrameWidthBlocks, 128u, 32u);
+                    harness.gpu->Flush();
+                    const uint64_t refreshedAfterFive = harness.gpu->stats().refreshedPixels;
+                    if (refreshedAfterFive != refreshedAfterFirst)
+                        report("refreshed pixels after five copies " + std::to_string(refreshedAfterFive) +
+                               ", after the first " + std::to_string(refreshedAfterFirst));
+                    localCopies = 5u;
+                }
+            }
+            if (variant == 4u) // reads the page the copy's box reaches, before P is sampled
+                harness.gpu->ReadVram(GS_PSM_CT32, thirdPage << 5u, kFrameWidthBlocks, 10u, 10u);
+            if (variant == 2u) {
+                // A readback of T's page resolves it before P is sampled.
+                harness.gpu->ReadVram(GS_PSM_CT32, thirdPage << 5u, kFrameWidthBlocks, 10u, 10u);
+                resolves = 1u;
+            }
+            if (variant != 5u) {
+                sampleP(variant == 6u);
+            } else {
+                // The 128x96 display covers T's page, which the CPU read of each circuit
+                // resolves: two resolves in all. Before that and the 128x64 display, none.
+                resolves = 2u;
+                harness.gpu->Flush();
+                if (harness.gpu->stats().colorResolves != 0u)
+                    report("resolves before the presentations=" +
+                           std::to_string(harness.gpu->stats().colorResolves) + " (expected 0)");
+                const uint64_t composedBefore = harness.gpu->stats().gpuComposedPresents;
+                const PresentationFrame shortFrame = presentP(128u, 64u);
+                if (reportBackendError(harness, name.c_str()) || !shortFrame.HasHostPixels())
+                    report("presentation at 128x64 produced no host pixels");
+                else if (harness.gpu->stats().gpuComposedPresents != composedBefore + 1u)
+                    report("presentation at 128x64 was not composed on the GPU");
+                if (harness.gpu->stats().colorResolves != 0u)
+                    report("resolves after the 128x64 presentation=" +
+                           std::to_string(harness.gpu->stats().colorResolves) + " (expected 0)");
+                const PresentationFrame tall = presentP(128u, 96u);
+                const size_t offset = (size_t(70u * scale) * tall.width + 10u * scale) * 4u;
+                if (reportBackendError(harness, name.c_str()) || !tall.HasHostPixels() ||
+                    offset + 4u > tall.pixels.size()) {
+                    report("presentation at 128x96 produced no host pixels");
+                } else {
+                    uint32_t pixel = 0u;
+                    std::memcpy(&pixel, tall.pixels.data() + offset, 4u);
+                    if ((pixel & 0xffffffu) != (colourT & 0xffffffu))
+                        report("presentation at 128x96 shows " + std::to_string(pixel & 0xffffffu) +
+                               " at (10,70), not T's colour");
+                }
+                if (harness.gpu->stats().colorResolves != resolves)
+                    report("resolves after the 128x96 presentation=" +
+                           std::to_string(harness.gpu->stats().colorResolves) + " (expected 2)");
+            }
+            harness.gpu->Flush();
+            harness.cpu.Flush();
+            const auto stats = harness.gpu->stats();
+            if (reportBackendError(harness, name.c_str()))
+                runOk = false;
+            if (stats.colorResolves != resolves || stats.gpuLocalCopies != localCopies)
+                report("resolves=" + std::to_string(stats.colorResolves) + " (expected " +
+                       std::to_string(resolves) + ") local copies=" +
+                       std::to_string(stats.gpuLocalCopies) + " (expected " +
+                       std::to_string(localCopies) + ")");
+            harness.finish();
+            if (!sameVramAsCpu(harness, name.c_str(), scale))
+                runOk = false;
+            if (!runOk)
+                ++failures;
+        }
+    }
+    harness.gpu->setResolutionScale(1u);
+    if (failures != 0u) {
+        std::fprintf(stderr, "FAIL: third owner stale pages: %u of 14 runs failed\n", failures);
+        return false;
+    }
+    return true;
+}
+
+// A GPU local copy whose source or destination pages more than one GPU surface owns, none of
+// them holding all of that side. Such a copy used to resolve both sides to local memory before
+// it ran. Now each side is merged into one native owner by GPU page copies, and the copy runs
+// on the GPU: no colour resolve may happen before the readback, and a later readback of the
+// destination and the finish must leave VRAM as the CPU backend does.
+//   0  source pages held by two surfaces, destination by one
+//   1  source and destination pages each held by two surfaces
+//   2  source held by one surface, destination by two
+//   3  each side held by one surface: the copy already ran on the GPU (control)
+bool localCopyMergedOwnersCase(Harness &harness) {
+    constexpr uint32_t kSourceBase = kFramePage;             // pages 32 and 33
+    constexpr uint32_t kSourceSecond = kFramePage + 1u;      // 33: its own surface in variants 0 and 1
+    constexpr uint32_t kDestinationBase = kFramePage + 4u;   // pages 36 and 37
+    constexpr uint32_t kDestinationSecond = kFramePage + 5u; // 37: its own surface in variants 1 and 2
+    const uint32_t drawColour = rgba(0x12u, 0x34u, 0x56u, 0x80u);
+    const uint32_t otherColour = rgba(0x40u, 0x80u, 0xa0u, 0x20u);
+    for (uint32_t scale : {1u, 2u}) {
+        harness.gpu->setResolutionScale(scale);
+        for (uint32_t variant : {0u, 1u, 2u, 3u}) {
+            harness.begin(0x5au);
+            const bool sourceTwo = variant == 0u || variant == 1u;
+            const bool destinationTwo = variant == 1u || variant == 2u;
+            GSDrawState state = baseState();
+            // Each draw covers one whole 64x32 page, so every page is owned by the surface drawn into it.
+            GSDrawState source = state;
+            source.context.frame.fbp = kSourceBase;
+            harness.submit(spriteBatch(source, 0.0f, 0.0f, 64.0f, 32.0f, drawColour));
+            if (sourceTwo) {
+                GSDrawState second = state;
+                second.context.frame.fbp = kSourceSecond;
+                harness.submit(spriteBatch(second, 0.0f, 0.0f, 64.0f, 32.0f, otherColour));
+            }
+            GSDrawState destination = state;
+            destination.context.frame.fbp = kDestinationBase;
+            harness.submit(spriteBatch(destination, 0.0f, 0.0f, 64.0f, 32.0f, rgba(0x90u, 0x30u, 0xc0u, 0x80u)));
+            if (destinationTwo) {
+                GSDrawState second = state;
+                second.context.frame.fbp = kDestinationSecond;
+                harness.submit(spriteBatch(second, 0.0f, 0.0f, 64.0f, 32.0f, rgba(0x20u, 0x60u, 0x10u, 0x80u)));
+            }
+            // A 128x32 copy: source pages 32-33 onto destination pages 36-37.
+            GSTransferCommand copy{};
+            copy.direction = 2u;
+            copy.bitbltbuf.sbp = kSourceBase << 5u;
+            copy.bitbltbuf.sbw = kFrameWidthBlocks;
+            copy.bitbltbuf.spsm = GS_PSM_CT32;
+            copy.bitbltbuf.dbp = kDestinationBase << 5u;
+            copy.bitbltbuf.dbw = kFrameWidthBlocks;
+            copy.bitbltbuf.dpsm = GS_PSM_CT32;
+            copy.trxreg.rrw = 128u;
+            copy.trxreg.rrh = 32u;
+            harness.gpu->BeginTransfer(copy);
+            harness.cpu.BeginTransfer(copy);
+            harness.submit(spriteBatch(destination, 20.0f, 12.0f, 100.0f, 30.0f, otherColour));
+            harness.gpu->Flush();
+            harness.cpu.Flush();
+            const auto stats = harness.gpu->stats();
+            const std::string name = "local copy merged owners variant=" + std::to_string(variant) +
+                                     " scale=" + std::to_string(scale);
+            if (reportBackendError(harness, name.c_str()) || stats.colorResolves != 0u ||
+                stats.gpuLocalCopies != 1u) {
+                std::fprintf(stderr,
+                             "FAIL: %s: colour resolves before the readback=%llu (expected 0) "
+                             "local copies=%llu (expected 1)\n",
+                             name.c_str(), static_cast<unsigned long long>(stats.colorResolves),
+                             static_cast<unsigned long long>(stats.gpuLocalCopies));
+                return false;
+            }
+            // Reading the destination back is a resolve; its pixel must match the CPU backend's.
+            const uint32_t readBase = kDestinationBase << 5u;
+            for (uint32_t x : {10u, 70u, 100u}) {
+                const uint32_t gpuValue = harness.gpu->ReadVram(GS_PSM_CT32, readBase, kFrameWidthBlocks, x, 10u);
+                const uint32_t cpuValue = harness.cpu.ReadVram(GS_PSM_CT32, readBase, kFrameWidthBlocks, x, 10u);
+                if (gpuValue != cpuValue) {
+                    std::fprintf(stderr, "FAIL: %s: destination pixel %u reads %08x, the CPU backend %08x\n",
+                                 name.c_str(), x, gpuValue, cpuValue);
+                    return false;
+                }
+            }
+            harness.finish();
+            if (!sameVramAsCpu(harness, name.c_str(), scale))
+                return false;
+        }
+    }
+    harness.gpu->setResolutionScale(1u);
+    return true;
+}
+
+// A GPU local copy between a 128x128 owner P (pages 32..39) and a 128x32 surface D (pages 48
+// and 49), while other GPU surfaces own pages inside P's extent. T (CT32, page 36) is a third
+// owner that is not a side of the copy. S (page 33) is the second owner of the copy's side in
+// the variants that name it. Merging that side imports the pages it lacks from the other
+// owners, and the owner's upload region must keep the pages a third surface still holds: local
+// memory does not hold them, so an upload there would write stale content. P is then sampled
+// whole as a texture over FBP 64, and VRAM must match the CPU backend's.
+//   0  B->D with S
+//   1  B->D without S
+//   2  D->B with S: the destination pages are held by P and S
+//   3  D->B without S
+//   4  B->D with S, and T2 (CT16) at T's base, an alias of T on the same pages
+// Variants 0-3 also require exactly one GPU local copy and no colour resolve before the
+// readback. Every variant requires the VRAM to match the CPU backend's.
+bool localCopyThirdOwnerCase(Harness &harness) {
+    constexpr uint32_t kOwnerBase = kFramePage;              // P: pages 32..39
+    constexpr uint32_t kSecondBase = kFramePage + 1u;        // S: page 33
+    constexpr uint32_t kThirdBase = kFramePage + 4u;         // T: page 36
+    constexpr uint32_t kDestinationBase = kFramePage + 16u;  // D: pages 48 and 49
+    constexpr uint32_t kSampleBase = 64u;                    // the textured sprite's target
+    const uint32_t ownerColour = rgba(0x12u, 0x34u, 0x56u, 0x80u);
+    const uint32_t secondColour = rgba(0x40u, 0x80u, 0xa0u, 0x20u);
+    const uint32_t thirdColour = rgba(0xa0u, 0x20u, 0x10u, 0x80u);
+    const uint32_t aliasColour = rgba(0x30u, 0xc0u, 0x50u, 0x80u);
+    const uint32_t destinationColour = rgba(0x90u, 0x30u, 0xc0u, 0x80u);
+    // A draw state on one surface, its scissor cut to the rows `bottom` (inclusive) of it.
+    auto surfaceState = [](uint32_t fbp, uint32_t psm, uint32_t bottom) {
+        GSDrawState state = baseState();
+        state.context.frame.fbp = fbp;
+        state.context.frame.psm = static_cast<uint8_t>(psm);
+        state.context.scissor = {0u, 127u, 0u, static_cast<uint16_t>(bottom)};
+        return state;
+    };
+    bool ok = true;
+    for (uint32_t scale : {1u, 2u}) {
+        harness.gpu->setResolutionScale(scale);
+        for (uint32_t variant : {0u, 1u, 2u, 3u, 4u}) {
+            const std::string name = "local copy third owner variant=" + std::to_string(variant) +
+                                     " scale=" + std::to_string(scale);
+            const bool withSecond = variant == 0u || variant == 2u || variant == 4u;
+            const bool fromOwner = variant == 0u || variant == 1u || variant == 4u;
+            harness.begin(0x5au);
+            // P: the whole 128x128 owner.
+            harness.submit(spriteBatch(surfaceState(kOwnerBase, GS_PSM_CT32, 127u),
+                                       0.0f, 0.0f, 128.0f, 128.0f, ownerColour));
+            // T: the third owner, inside P's extent.
+            harness.submit(spriteBatch(surfaceState(kThirdBase, GS_PSM_CT32, 31u),
+                                       0.0f, 0.0f, 64.0f, 32.0f, thirdColour));
+            if (variant == 4u) {
+                harness.submit(spriteBatch(surfaceState(kThirdBase, GS_PSM_CT16, 63u),
+                                           0.0f, 0.0f, 64.0f, 64.0f, aliasColour));
+            }
+            if (withSecond) {
+                harness.submit(spriteBatch(surfaceState(kSecondBase, GS_PSM_CT32, 31u),
+                                           0.0f, 0.0f, 64.0f, 32.0f, secondColour));
+            }
+            // D: the other side of the copy.
+            harness.submit(spriteBatch(surfaceState(kDestinationBase, GS_PSM_CT32, 31u),
+                                       0.0f, 0.0f, 128.0f, 32.0f, destinationColour));
+            // A 128x32 local copy: pages B..B+1 onto D, or D onto B.
+            GSTransferCommand copy{};
+            copy.direction = 2u;
+            copy.bitbltbuf.sbp = (fromOwner ? kOwnerBase : kDestinationBase) << 5u;
+            copy.bitbltbuf.sbw = kFrameWidthBlocks;
+            copy.bitbltbuf.spsm = GS_PSM_CT32;
+            copy.bitbltbuf.dbp = (fromOwner ? kDestinationBase : kOwnerBase) << 5u;
+            copy.bitbltbuf.dbw = kFrameWidthBlocks;
+            copy.bitbltbuf.dpsm = GS_PSM_CT32;
+            copy.trxreg.rrw = 128u;
+            copy.trxreg.rrh = 32u;
+            harness.gpu->BeginTransfer(copy);
+            harness.cpu.BeginTransfer(copy);
+            // P sampled whole, nearest filtered, one texel per pixel.
+            GSDrawState sample = surfaceState(kSampleBase, GS_PSM_CT32, 127u);
+            sample.prim.tme = sample.prim.fst = true;
+            sample.textureWidth = 128u;
+            sample.textureHeight = 128u;
+            sample.linearFilter = false;
+            sample.context.tex0.tbp0 = kOwnerBase << 5u;
+            sample.context.tex0.tbw = kFrameWidthBlocks;
+            sample.context.tex0.psm = GS_PSM_CT32;
+            sample.context.tex0.tfx = sample.context.tex0.tcc = 1u;
+            auto batch = spriteBatch(sample, 0.0f, 0.0f, 128.0f, 128.0f,
+                                     rgba(0x80u, 0x80u, 0x80u, 0x80u));
+            batch.vertices[0].u = batch.vertices[0].v = 8u;
+            batch.vertices[1].u = batch.vertices[1].v = 128u * 16u + 8u;
+            harness.submit(batch);
+            harness.gpu->Flush();
+            harness.cpu.Flush();
+            const auto stats = harness.gpu->stats();
+            if (variant < 4u && (stats.gpuLocalCopies != 1u || stats.colorResolves != 0u)) {
+                std::fprintf(stderr,
+                             "FAIL: %s: colour resolves before the readback=%llu (expected 0) "
+                             "local copies=%llu (expected 1)\n",
+                             name.c_str(), static_cast<unsigned long long>(stats.colorResolves),
+                             static_cast<unsigned long long>(stats.gpuLocalCopies));
+                ok = false;
+            }
+            harness.finish();
+            if (!sameVramAsCpu(harness, name.c_str(), scale))
+                ok = false;
+        }
+    }
+    harness.gpu->setResolutionScale(1u);
+    return ok;
+}
+
+// The merged owners of localCopyThirdOwnerCase, copied again and again. P (128 wide, only its first
+// 16 rows drawn, pages 32..39), D (128x32, pages 48 and 49) and two third owners, T (page 36) and U
+// (page 39), are drawn once. T and U are 63 wide, so each stays in one page. Each of four rounds
+// draws S (63x32, page 33, a second owner of the copy's source) again, copies P's pages 32-33 onto
+// D and flushes both backends. Every round is one GPU local copy, and none resolves a colour. The
+// refreshed pixels and colour refreshes are read after the first round and after the last. VRAM
+// must match the CPU backend's at the end.
+bool mergedCopyRefreshCase(Harness &harness) {
+    constexpr uint32_t kOwnerBase = kFramePage;              // P: pages 32..39
+    constexpr uint32_t kSecondBase = kFramePage + 1u;        // S: page 33
+    constexpr uint32_t kThirdBase = kFramePage + 4u;         // T: page 36
+    constexpr uint32_t kDestinationBase = kFramePage + 16u;  // D: pages 48 and 49
+    constexpr uint32_t kFourthBase = kFramePage + 7u;        // U: page 39
+    constexpr uint32_t kRounds = 4u;
+    const uint32_t ownerColour = rgba(0x12u, 0x34u, 0x56u, 0x80u);
+    const uint32_t secondColour = rgba(0x40u, 0x80u, 0xa0u, 0x20u);
+    const uint32_t thirdColour = rgba(0xa0u, 0x20u, 0x10u, 0x80u);
+    const uint32_t destinationColour = rgba(0x90u, 0x30u, 0xc0u, 0x80u);
+    // A CT32 draw state on one surface, its scissor cut to the rows `bottom` (inclusive) of it.
+    auto surfaceState = [](uint32_t fbp, uint32_t bottom) {
+        GSDrawState state = baseState();
+        state.context.frame.fbp = fbp;
+        state.context.frame.psm = GS_PSM_CT32;
+        state.context.scissor = {0u, 127u, 0u, static_cast<uint16_t>(bottom)};
+        return state;
+    };
+    // The copy of P's pages 32-33 onto D, 128x32.
+    GSTransferCommand copy{};
+    copy.direction = 2u;
+    copy.bitbltbuf.sbp = kOwnerBase << 5u;
+    copy.bitbltbuf.sbw = kFrameWidthBlocks;
+    copy.bitbltbuf.spsm = GS_PSM_CT32;
+    copy.bitbltbuf.dbp = kDestinationBase << 5u;
+    copy.bitbltbuf.dbw = kFrameWidthBlocks;
+    copy.bitbltbuf.dpsm = GS_PSM_CT32;
+    copy.trxreg.rrw = 128u;
+    copy.trxreg.rrh = 32u;
+    bool ok = true;
+    for (uint32_t scale : {1u, 2u}) {
+        harness.gpu->setResolutionScale(scale);
+        const std::string name = "merged copy refresh scale=" + std::to_string(scale);
+        harness.begin(0x5au);
+        harness.submit(spriteBatch(surfaceState(kOwnerBase, 127u), 0.0f, 0.0f, 128.0f, 16.0f, ownerColour));
+        harness.submit(spriteBatch(surfaceState(kThirdBase, 31u), 0.0f, 0.0f, 63.0f, 32.0f, thirdColour));
+        harness.submit(spriteBatch(surfaceState(kFourthBase, 31u), 0.0f, 0.0f, 63.0f, 32.0f, thirdColour));
+        harness.submit(spriteBatch(surfaceState(kDestinationBase, 31u), 0.0f, 0.0f, 128.0f, 32.0f,
+                                   destinationColour));
+        uint64_t refreshed[kRounds] = {};
+        uint64_t refreshes[kRounds] = {};
+        for (uint32_t round = 0u; round < kRounds; ++round) {
+            harness.submit(spriteBatch(surfaceState(kSecondBase, 31u), 0.0f, 0.0f, 63.0f, 32.0f, secondColour));
+            harness.gpu->BeginTransfer(copy);
+            harness.cpu.BeginTransfer(copy);
+            harness.gpu->Flush();
+            harness.cpu.Flush();
+            refreshed[round] = harness.gpu->stats().refreshedPixels;
+            refreshes[round] = harness.gpu->stats().colorRefreshes;
+        }
+        const auto stats = harness.gpu->stats();
+        std::fprintf(stderr, "merged copy refresh: scale=%u refreshed pixels after rounds 1-4: %llu %llu %llu %llu\n",
+                     scale, static_cast<unsigned long long>(refreshed[0]),
+                     static_cast<unsigned long long>(refreshed[1]), static_cast<unsigned long long>(refreshed[2]),
+                     static_cast<unsigned long long>(refreshed[3]));
+        if (reportBackendError(harness, name.c_str()))
+            ok = false;
+        if (stats.gpuLocalCopies != kRounds || stats.colorResolves != 0u) {
+            std::fprintf(stderr,
+                         "FAIL: %s: local copies=%llu (expected %u) colour resolves=%llu (expected 0)\n",
+                         name.c_str(), static_cast<unsigned long long>(stats.gpuLocalCopies), kRounds,
+                         static_cast<unsigned long long>(stats.colorResolves));
+            ok = false;
+        }
+        if (refreshed[kRounds - 1] != refreshed[0] || refreshes[kRounds - 1] != refreshes[0]) {
+            std::fprintf(stderr,
+                         "FAIL: %s: refreshed pixels after the last round %llu, after the first %llu; "
+                         "colour refreshes after the last round %llu, after the first %llu\n",
+                         name.c_str(), static_cast<unsigned long long>(refreshed[kRounds - 1]),
+                         static_cast<unsigned long long>(refreshed[0]),
+                         static_cast<unsigned long long>(refreshes[kRounds - 1]),
+                         static_cast<unsigned long long>(refreshes[0]));
+            ok = false;
+        }
+        harness.finish();
+        if (!sameVramAsCpu(harness, name.c_str(), scale))
+            ok = false;
+    }
+    harness.gpu->setResolutionScale(1u);
+    return ok;
+}
+
+// A GPU local copy leaves the drawn view owning pages of the sampled owner P, while a third
+// surface holds a page of P that the draw samples. P (128x128, pages 32..39) is drawn, then the
+// views at pages 34 and 35, then T (page 36). 48->34 is copied, 32->56 leaves page 36 in P's
+// heldPages, and the view at 34 draws with P's rows 64..96 (page 36).
+//   0  the copy's destination is held by two surfaces (34 and 35)
+//   1  the copy's destination is held by one surface (34, 128 wide)
+//   2  the view at 34 is created before P and drawn again after T; only 32->56 is copied and the
+//      view draws a 63x31 sprite with P's rows 64..95, so it writes only page 34. Without the
+//      prepare after findSampleSource, P would keep the pages the view draws and resolve over them.
+// Variants 0 and 1 run both copies and variant 2 one, all on the GPU with no colour resolve before
+// the readback, and VRAM must match the CPU backend's at 1x and 2x.
+bool mergedCopyHeldSampleCase(Harness &harness) {
+    constexpr uint32_t kOwnerBase = kFramePage;              // P: pages 32..39
+    constexpr uint32_t kViewBase = kFramePage + 2u;          // page 34
+    constexpr uint32_t kViewSecondBase = kFramePage + 3u;    // page 35
+    constexpr uint32_t kThirdBase = kFramePage + 4u;         // T: page 36
+    constexpr uint32_t kSourceBase = kFramePage + 16u;       // D: pages 48 and 49
+    constexpr uint32_t kRenewBase = kFramePage + 24u;        // pages 56 and 57
+    auto surfaceState = [](uint32_t fbp) {
+        GSDrawState state = baseState();
+        state.context.frame.fbp = fbp;
+        state.context.frame.psm = GS_PSM_CT32;
+        state.context.scissor = {0u, 127u, 0u, static_cast<uint16_t>(fbp == kFramePage ? 127u : 31u)};
+        return state;
+    };
+    auto copyPages = [&](uint32_t from, uint32_t to) {
+        GSTransferCommand copy{};
+        copy.direction = 2u;
+        copy.bitbltbuf.sbp = from << 5u;
+        copy.bitbltbuf.sbw = kFrameWidthBlocks;
+        copy.bitbltbuf.spsm = GS_PSM_CT32;
+        copy.bitbltbuf.dbp = to << 5u;
+        copy.bitbltbuf.dbw = kFrameWidthBlocks;
+        copy.bitbltbuf.dpsm = GS_PSM_CT32;
+        copy.trxreg.rrw = 128u;
+        copy.trxreg.rrh = 32u;
+        harness.gpu->BeginTransfer(copy);
+        harness.cpu.BeginTransfer(copy);
+    };
+    bool ok = true;
+    for (uint32_t scale : {1u, 2u}) {
+        harness.gpu->setResolutionScale(scale);
+        for (uint32_t variant : {0u, 1u, 2u}) {
+            const std::string name = "merged copy held sample variant=" + std::to_string(variant) +
+                                     " scale=" + std::to_string(scale);
+            auto draw = [&](uint32_t base, float width, float height, uint32_t colour) {
+                harness.submit(spriteBatch(surfaceState(base), 0.0f, 0.0f, width, height, colour));
+            };
+            harness.begin(0x5au);
+            if (variant == 2u) {
+                // The view is created before P, so a resolve writes it first and P after it.
+                draw(kViewBase, 127.0f, 32.0f, rgba(0x40u, 0x80u, 0xa0u, 0x20u));
+                draw(kOwnerBase, 128.0f, 128.0f, rgba(0x12u, 0x34u, 0x56u, 0x80u));
+                draw(kThirdBase, 63.0f, 32.0f, rgba(0xa0u, 0x20u, 0x10u, 0x80u));
+                draw(kViewBase, 127.0f, 32.0f, rgba(0x30u, 0xc0u, 0x50u, 0x80u));
+                draw(kRenewBase, 128.0f, 32.0f, rgba(0x40u, 0x80u, 0xa0u, 0x20u));
+                copyPages(kOwnerBase, kRenewBase);
+            } else {
+                draw(kOwnerBase, 128.0f, 128.0f, rgba(0x12u, 0x34u, 0x56u, 0x80u));
+                draw(kSourceBase, 128.0f, 32.0f, rgba(0x90u, 0x30u, 0xc0u, 0x80u));
+                draw(kRenewBase, 128.0f, 32.0f, rgba(0x40u, 0x80u, 0xa0u, 0x20u));
+                // 63 wide is one page with the sprite's one-pixel slack, 127 wide is two.
+                draw(kViewBase, variant == 0u ? 63.0f : 127.0f, 32.0f, rgba(0x40u, 0x80u, 0xa0u, 0x20u));
+                if (variant == 0u)
+                    draw(kViewSecondBase, 63.0f, 32.0f, rgba(0x30u, 0xc0u, 0x50u, 0x80u));
+                draw(kThirdBase, 63.0f, 32.0f, rgba(0xa0u, 0x20u, 0x10u, 0x80u));
+                copyPages(kSourceBase, kViewBase);
+                copyPages(kOwnerBase, kRenewBase);
+            }
+            GSDrawState sample = surfaceState(kViewBase);
+            sample.prim.tme = sample.prim.fst = true;
+            sample.textureWidth = 128u;
+            sample.textureHeight = 128u;
+            sample.linearFilter = false;
+            sample.context.tex0.tbp0 = kOwnerBase << 5u;
+            sample.context.tex0.tbw = kFrameWidthBlocks;
+            sample.context.tex0.psm = GS_PSM_CT32;
+            sample.context.tex0.tw = sample.context.tex0.th = 7u;
+            sample.context.tex0.tfx = sample.context.tex0.tcc = 1u;
+            // Variant 2 writes only page 34 of the view, so P keeps page 35 either way.
+            const uint32_t sampleWidth = variant == 2u ? 63u : 64u;
+            const uint32_t sampleHeight = variant == 2u ? 31u : 32u;
+            auto batch = spriteBatch(sample, 0.0f, 0.0f, static_cast<float>(sampleWidth),
+                                     static_cast<float>(sampleHeight), rgba(0x80u, 0x80u, 0x80u, 0x80u));
+            batch.vertices[0].u = 8u;
+            batch.vertices[0].v = 64u * 16u + 8u;
+            batch.vertices[1].u = static_cast<uint16_t>(sampleWidth * 16u + 8u);
+            batch.vertices[1].v = static_cast<uint16_t>((64u + sampleHeight) * 16u + 8u);
+            harness.submit(batch);
+            harness.gpu->Flush();
+            harness.cpu.Flush();
+            const auto stats = harness.gpu->stats();
+            const uint32_t expectedCopies = variant == 2u ? 1u : 2u;
+            if (reportBackendError(harness, name.c_str()) || stats.gpuLocalCopies != expectedCopies ||
+                stats.colorResolves != 0u) {
+                std::fprintf(stderr,
+                             "FAIL: %s: local copies=%llu (expected %u) colour resolves=%llu (expected 0)\n",
+                             name.c_str(), static_cast<unsigned long long>(stats.gpuLocalCopies), expectedCopies,
+                             static_cast<unsigned long long>(stats.colorResolves));
+                ok = false;
+            }
+            harness.finish();
+            if (!sameVramAsCpu(harness, name.c_str(), scale))
+                ok = false;
+        }
+    }
+    harness.gpu->setResolutionScale(1u);
+    return ok;
 }
 
 bool smallDrawReadbackCase(Harness &harness) {
@@ -2046,6 +3123,377 @@ uint32_t hostPixel(const PresentationFrame &frame, uint32_t x, uint32_t y) {
 
 uint32_t channel(uint32_t pixel, uint32_t shift) {
     return (pixel >> shift) & 0xffu;
+}
+
+// A CT24 host write over a page whose alpha a CT32 draw wrote on the GPU, then read back.
+// The colour of that page is current in local memory, so a CT24 texture read of it needs no
+// resolve, while a CT32 read does. A draw over the page makes the next CT24 read resolve.
+// Variants: a CT24 read (0 resolves); a CT32 read (1); a draw over the page, then a CT24
+// read (1); a 128x64 draw and a 128x64 CT24 write, then a CT24 presentation (0 resolves),
+// whose pixels must match the CPU backend's VRAM. At 1x and 2x, every variant must end
+// with VRAM equal to the CPU backend's.
+bool ct24RgbReadCase(Harness &harness) {
+    constexpr uint32_t kSamplerFramePage = 64u;  // a page the frame never uses
+    const auto sample = [&](uint32_t psm) {
+        GSDrawState sampler = baseState();
+        sampler.context.frame = {kSamplerFramePage, kFrameWidthBlocks, GS_PSM_CT32, 0u};
+        sampler.prim.tme = true;
+        sampler.prim.fst = true;
+        sampler.textureWidth = 64u;
+        sampler.textureHeight = 32u;
+        sampler.context.tex0.tbp0 = kFramePage << 5u;
+        sampler.context.tex0.tbw = 1u;
+        sampler.context.tex0.psm = psm;
+        sampler.context.tex0.tfx = 1u;
+        sampler.context.tex0.tcc = 1u;
+        harness.submit(texelSprite(sampler, 0.0f, 0.0f, 64.0f, 32.0f, 64.0f, 32.0f));
+    };
+    for (uint32_t scale : {1u, 2u}) {
+        harness.gpu->setResolutionScale(scale);
+        for (uint32_t variant : {0u, 1u, 2u, 3u}) {
+            harness.begin(0x5au);
+            const GSDrawState state = baseState();
+            // Variant 3 draws and uploads the whole 128x64 frame; the others use the first 64x32.
+            const float drawWidth = variant == 3u ? 128.0f : 64.0f;
+            const float drawHeight = variant == 3u ? 64.0f : 32.0f;
+            const uint32_t writeWidth = variant == 3u ? 128u : 64u;
+            const uint32_t writeHeight = variant == 3u ? 64u : 32u;
+            harness.submit(spriteBatch(state, 0.0f, 0.0f, drawWidth, drawHeight,
+                                       rgba(0x12u, 0x34u, 0x56u, 0x80u)));
+            hostImage(harness, GS_PSM_CT24, 0u, 0u, 0u, writeWidth, writeHeight, 0x21u);
+            const std::string name = "ct24 rgb read variant=" + std::to_string(variant) +
+                                     " scale=" + std::to_string(scale);
+            if (variant == 3u) {
+                // The draw and the CT24 write both cover the frame whole, so local memory holds the
+                // colour of every page while the GPU keeps only alpha. A CT24 presentation reads
+                // colour alone, so it resolves nothing.
+                const PresentationFrame frame = presentFrame(harness, GS_PSM_CT24);
+                if (reportBackendError(harness, name.c_str()) || !frame.HasHostPixels() ||
+                    harness.gpu->stats().colorResolves != 0u) {
+                    std::fprintf(stderr, "FAIL: %s: resolves=%llu (expected 0)\n", name.c_str(),
+                                 static_cast<unsigned long long>(harness.gpu->stats().colorResolves));
+                    return false;
+                }
+                harness.cpu.Flush();
+                harness.cpuReader.attach(harness.cpuVram.data(), kVramBytes);
+                if (frame.width < kSurfaceWidth * scale || frame.height < kSurfaceHeight * scale) {
+                    std::fprintf(stderr, "FAIL: %s: presented %ux%u, expected at least %ux%u\n",
+                                 name.c_str(), frame.width, frame.height,
+                                 kSurfaceWidth * scale, kSurfaceHeight * scale);
+                    return false;
+                }
+                // Each GS pixel is a scale x scale block; its centre stands for it.
+                for (uint32_t y = 0u; y < kSurfaceHeight; ++y) {
+                    for (uint32_t x = 0u; x < kSurfaceWidth; ++x) {
+                        const uint32_t got = hostPixel(frame, x * scale + scale / 2u,
+                                                       y * scale + scale / 2u) & 0x00ffffffu;
+                        const uint32_t want = harness.cpuReader.read(
+                            GS_PSM_CT24, kFramePage << 5u, kFrameWidthBlocks, x, y) & 0x00ffffffu;
+                        if (got != want) {
+                            std::fprintf(stderr, "FAIL: %s: pixel (%u,%u) presents %06x, the CPU backend %06x\n",
+                                         name.c_str(), x, y, got, want);
+                            return false;
+                        }
+                    }
+                }
+                harness.finish();
+                if (!sameVramAsCpu(harness, name.c_str(), scale))
+                    return false;
+                continue;
+            }
+            const uint32_t expected = variant == 0u ? 0u : 1u;
+            if (variant == 0u)
+                sample(GS_PSM_CT24);
+            else if (variant == 1u)
+                sample(GS_PSM_CT32);
+            else {
+                harness.submit(spriteBatch(state, 20.0f, 12.0f, 40.0f, 24.0f,
+                                           rgba(0x90u, 0x30u, 0xc0u, 0x80u)));
+                sample(GS_PSM_CT24);
+            }
+            harness.gpu->Flush();
+            harness.cpu.Flush();
+            if (reportBackendError(harness, name.c_str()) ||
+                harness.gpu->stats().colorResolves != expected) {
+                std::fprintf(stderr, "FAIL: %s: resolves=%llu (expected %u)\n", name.c_str(),
+                             static_cast<unsigned long long>(harness.gpu->stats().colorResolves),
+                             expected);
+                return false;
+            }
+            harness.finish();
+            if (!sameVramAsCpu(harness, name.c_str(), scale))
+                return false;
+        }
+    }
+    harness.gpu->setResolutionScale(1u);
+    return true;
+}
+
+// Live CT24/CT16/CT16S targets sampled bilinearly at 2x-8x. Sampling a live target
+// expands its texels through TEXA (the path that sets misc.z in the shader). Two
+// oracles:
+//   * Fast path against general path, exact. REPEAT and CLAMP may take the fast
+//     path; a region wrap that covers the whole texture gives the same texel
+//     indices through the general path. The two must match bit for bit.
+//   * The same texels stored already expanded in a CT32 target (no TEXA). Its
+//     texels are UNORM reads, while TEXA divides the stored byte by 255 in
+//     float, so the two can differ by one step in the last bit: one step per
+//     channel is allowed here. Region wraps are checked this way.
+constexpr uint32_t kTexaTexels = 16u;        // GS texture size, a power of two
+constexpr uint32_t kTexaSourcePage = 40u;    // the CT24/CT16 live target
+constexpr uint32_t kTexaExpandedPage = 72u;  // the same texels, expanded, in CT32
+constexpr uint32_t kTexaTa0 = 0x40u;
+constexpr uint32_t kTexaTa1 = 0xc0u;
+
+// TEXA expansion of one stored live texel, as expandLiveTexel does it in gs_draw.frag
+// for each fetched tap. CT16 and CT16S share one layout, so both expand the same way.
+uint32_t expandLiveTexel(uint32_t raw, uint32_t psm, bool aem) {
+    uint32_t r = raw & 0xffu;
+    uint32_t g = (raw >> 8u) & 0xffu;
+    uint32_t b = (raw >> 16u) & 0xffu;
+    const uint32_t a = raw >> 24u;
+    const bool ct16 = psm == GS_PSM_CT16 || psm == GS_PSM_CT16S;
+    const bool alphaBit = ct16 && a >= 128u;
+    if (ct16) {
+        r &= ~7u;
+        g &= ~7u;
+        b &= ~7u;
+    }
+    const bool transparent = !alphaBit && aem && r == 0u && g == 0u && b == 0u;
+    const uint32_t alpha = transparent ? 0u : alphaBit ? kTexaTa1 : kTexaTa0;
+    return rgba(static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(b),
+                static_cast<uint8_t>(alpha));
+}
+
+// Stored content, per triangle: each GS texel is split on its diagonal, and the two
+// triangles hold different content, so the physical texels inside one GS texel are
+// not all equal. Half 0 is the triangle above the diagonal, half 1 the one below.
+// Full 8-bit rgb (CT16 keeps only the top five bits, so its expansion changes
+// these), black texels for AEM, and alpha at 0, below and above the CT16 alpha bit.
+uint32_t liveTexel(uint32_t x, uint32_t y, uint32_t half) {
+    const uint32_t s = 2u * x + half;  // one index per triangle
+    const bool black = (s + y) % 5u == 0u;
+    const uint32_t r = black ? 0u : (s * 37u + y * 11u) & 0xffu;
+    const uint32_t g = black ? 0u : (s * 5u + y * 29u + 3u) & 0xffu;
+    const uint32_t b = black ? 0u : (s * 17u + y * 3u + 5u) & 0xffu;
+    const uint32_t alphas[3] = {0x00u, 0x80u, 0xffu};
+    return rgba(static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(b),
+                static_cast<uint8_t>(alphas[(s * 5u + y * 7u) % 3u]));
+}
+
+// Each GS texel is two triangles split on its diagonal, in `page` as `psm`. A flat
+// sprite per texel would give every physical texel inside it one colour, so a
+// sampler that dropped the sub-texel position would still match. The triangles are
+// flat rather than Gouraud: the expanded copy must match the source per pixel, and
+// TEXA expansion is not linear, so interpolated colours would not expand to the same
+// values.
+void drawLiveTexels(Harness &harness, uint32_t page, uint32_t psm,
+                    const std::function<uint32_t(uint32_t, uint32_t, uint32_t)> &colorAt) {
+    auto state = baseState();
+    state.context.frame.fbp = page;
+    state.context.frame.psm = psm;
+    for (uint32_t y = 0u; y < kTexaTexels; ++y) {
+        for (uint32_t x = 0u; x < kTexaTexels; ++x) {
+            const float x0 = float(x);
+            const float y0 = float(y);
+            const float x1 = x0 + 1.0f;
+            const float y1 = y0 + 1.0f;
+            harness.gpu->Submit(triangleBatch(state, x0, y0, x1, y0, x1, y1, colorAt(x, y, 0u)));
+            harness.gpu->Submit(triangleBatch(state, x0, y0, x1, y1, x0, y1, colorAt(x, y, 1u)));
+        }
+    }
+}
+
+// Draws the content, then samples it over the whole surface at `scale` with texel
+// coordinates running past the texture edge, and presents the result. `expanded`
+// picks the CT32 copy of the TEXA-expanded texels instead of the live target.
+bool texaSampleScene(Harness &harness, uint32_t scale, uint32_t psm, bool aem, uint64_t wrap,
+                     bool expanded, PresentationFrame &out, std::vector<uint32_t> &vram) {
+    harness.gpu->setResolutionScale(scale);
+    harness.begin();
+    if (expanded) {
+        drawLiveTexels(harness, kTexaExpandedPage, GS_PSM_CT32,
+                       [&](uint32_t x, uint32_t y, uint32_t half) {
+                           return expandLiveTexel(liveTexel(x, y, half), psm, aem);
+                       });
+    } else {
+        drawLiveTexels(harness, kTexaSourcePage, psm,
+                       [](uint32_t x, uint32_t y, uint32_t half) { return liveTexel(x, y, half); });
+    }
+    auto state = baseState();
+    state.prim.tme = true;
+    state.prim.fst = true;
+    state.linearFilter = true;
+    state.textureWidth = static_cast<uint16_t>(kTexaTexels);
+    state.textureHeight = static_cast<uint16_t>(kTexaTexels);
+    state.context.tex0.tbp0 = (expanded ? kTexaExpandedPage : kTexaSourcePage) << 5u;
+    state.context.tex0.tbw = kFrameWidthBlocks;
+    state.context.tex0.psm = expanded ? GS_PSM_CT32 : psm;
+    state.context.tex0.tw = 4u;
+    state.context.tex0.th = 4u;
+    state.context.tex0.tfx = 0u;
+    state.context.tex0.tcc = 1u;
+    state.texa.ta0 = static_cast<uint8_t>(kTexaTa0);
+    state.texa.ta1 = static_cast<uint8_t>(kTexaTa1);
+    state.texa.aem = aem;
+    state.context.clamp = wrap;
+    auto batch = spriteBatch(state, 0.0f, 0.0f, float(kSurfaceWidth), float(kSurfaceHeight),
+                             rgba(0x80u, 0x80u, 0x80u, 0x80u));
+    batch.vertices[0].u = 0u;
+    batch.vertices[0].v = 0u;
+    batch.vertices[1].u = static_cast<uint16_t>((kTexaTexels + 8u) * 16u);
+    batch.vertices[1].v = static_cast<uint16_t>((kTexaTexels + 8u) * 16u);
+    harness.gpu->Submit(batch);
+    out = presentFrame(harness);
+    harness.gpu->setResolutionScale(1u);
+    // The presented screen has no alpha, so the frame page is also read back from VRAM.
+    harness.finish();
+    vram.resize(static_cast<size_t>(kSurfaceWidth) * kSurfaceHeight);
+    for (uint32_t y = 0u; y < kSurfaceHeight; ++y)
+        for (uint32_t x = 0u; x < kSurfaceWidth; ++x)
+            vram[static_cast<size_t>(y) * kSurfaceWidth + x] = harness.gpuPixel(x, y);
+    if (reportBackendError(harness, "live target TEXA scaled"))
+        return false;
+    const uint64_t sampled = harness.gpu->stats().texturesFromLiveTargets;
+    if (sampled != 1u) {
+        std::fprintf(stderr, "FAIL: live target TEXA scaled: %llu texture(s) from live targets, expected 1\n",
+                     static_cast<unsigned long long>(sampled));
+        return false;
+    }
+    return out.HasHostPixels();
+}
+
+// Wraps of the sampled texture (16 texels). The region wraps that cover the whole
+// texture give the same texel indices as REPEAT and CLAMP, but never take the fast
+// path, so they stand for the general path.
+constexpr uint64_t kTexaRepeat = 0u;
+constexpr uint64_t kTexaClamp = 1u | (1ull << 2u);
+constexpr uint64_t kTexaRegionRepeatAll = 3u | (3ull << 2u) | (0xfull << 4u) | (0xfull << 24u);
+constexpr uint64_t kTexaRegionClampAll = 2u | (2ull << 2u) | (15ull << 14u) | (15ull << 34u);
+// Region wraps that cut into the texture: a clamp to inner edges, and a mask with an OR.
+constexpr uint64_t kTexaRegionClampInner = 2u | (2ull << 2u) | (2ull << 4u) | (13ull << 14u) |
+                                           (3ull << 24u) | (12ull << 34u);
+constexpr uint64_t kTexaRegionRepeatInner = 3u | (3ull << 2u) | (0x7ull << 4u) | (0x8ull << 14u) |
+                                            (0x3ull << 24u) | (0x4ull << 34u);
+
+std::string hexOf(uint64_t value) {
+    char buffer[24];
+    std::snprintf(buffer, sizeof buffer, "%llx", static_cast<unsigned long long>(value));
+    return buffer;
+}
+
+// Largest difference over the four channels of two presented pixels.
+uint32_t maxChannelDiff(uint32_t a, uint32_t b) {
+    uint32_t worst = 0u;
+    for (uint32_t shift = 0u; shift < 32u; shift += 8u) {
+        const uint32_t ca = channel(a, shift);
+        const uint32_t cb = channel(b, shift);
+        worst = std::max(worst, ca > cb ? ca - cb : cb - ca);
+    }
+    return worst;
+}
+
+// The colour channels of a packed pixel; the top byte is alpha (see rgba).
+constexpr uint32_t kColourBits = 0x00ffffffu;
+
+// Pixel by pixel within `tolerance` per channel. Nothing sampled is a failure, since
+// a comparison of two empty frames proves nothing. Only colour counts toward that:
+// alpha alone is not sampled content, and a frame whose alpha is set everywhere
+// would otherwise always count as sampled.
+bool framesMatch(const PresentationFrame &got, const PresentationFrame &want, uint32_t tolerance,
+                 const std::string &label) {
+    if (got.width != want.width || got.height != want.height) {
+        std::fprintf(stderr, "FAIL: live target TEXA scaled [%s]: %ux%u against %ux%u\n", label.c_str(),
+                     got.width, got.height, want.width, want.height);
+        return false;
+    }
+    uint32_t lit = 0u;
+    for (uint32_t y = 0u; y < want.height; ++y) {
+        for (uint32_t x = 0u; x < want.width; ++x) {
+            const uint32_t g = hostPixel(got, x, y);
+            const uint32_t w = hostPixel(want, x, y);
+            if ((w & kColourBits) != 0u)
+                ++lit;
+            if (maxChannelDiff(g, w) > tolerance) {
+                std::fprintf(stderr, "FAIL: live target TEXA scaled [%s] (%u,%u) got=%08x want=%08x\n",
+                             label.c_str(), x, y, g, w);
+                return false;
+            }
+        }
+    }
+    if (lit == 0u) {
+        std::fprintf(stderr, "FAIL: live target TEXA scaled [%s]: nothing sampled\n", label.c_str());
+        return false;
+    }
+    return true;
+}
+
+// The VRAM frame page, pixel by pixel within `tolerance` per channel. Alpha is in it,
+// but the empty check counts colour only, as framesMatch does.
+bool vramMatch(const std::vector<uint32_t> &got, const std::vector<uint32_t> &want, uint32_t tolerance,
+               const std::string &label) {
+    uint32_t lit = 0u;
+    for (size_t i = 0u; i < want.size(); ++i) {
+        if ((want[i] & kColourBits) != 0u)
+            ++lit;
+        if (maxChannelDiff(got[i], want[i]) > tolerance) {
+            std::fprintf(stderr, "FAIL: live target TEXA scaled [%s] VRAM (%zu,%zu) got=%08x want=%08x\n",
+                         label.c_str(), i % kSurfaceWidth, i / kSurfaceWidth, got[i], want[i]);
+            return false;
+        }
+    }
+    if (lit == 0u) {
+        std::fprintf(stderr, "FAIL: live target TEXA scaled [%s]: VRAM frame empty\n", label.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool liveTargetTexaScaledCase(Harness &harness) {
+    constexpr uint32_t scales[] = {2u, 3u, 4u, 6u, 8u};
+    constexpr uint32_t psms[] = {GS_PSM_CT24, GS_PSM_CT16, GS_PSM_CT16S};
+    constexpr uint64_t expandedWraps[] = {kTexaRepeat, kTexaClamp, kTexaRegionClampInner,
+                                          kTexaRegionRepeatInner};
+    const std::pair<uint64_t, uint64_t> fastAgainstGeneral[] = {
+        {kTexaRepeat, kTexaRegionRepeatAll},
+        {kTexaClamp, kTexaRegionClampAll},
+    };
+    for (const uint32_t scale : scales) {
+        for (const uint32_t psm : psms) {
+            for (const bool aem : {false, true}) {
+                const std::string where = "scale " + std::to_string(scale) + " psm " +
+                                          std::to_string(psm) + (aem ? " aem" : " no-aem");
+                for (const auto &[fast, general] : fastAgainstGeneral) {
+                    PresentationFrame a;
+                    PresentationFrame b;
+                    std::vector<uint32_t> va;
+                    std::vector<uint32_t> vb;
+                    const std::string label = where + " wrap " + hexOf(fast) + " vs general " + hexOf(general);
+                    if (!texaSampleScene(harness, scale, psm, aem, fast, false, a, va) ||
+                        !texaSampleScene(harness, scale, psm, aem, general, false, b, vb) ||
+                        !framesMatch(a, b, 0u, label) || !vramMatch(va, vb, 0u, label)) {
+                        harness.gpu->setResolutionScale(1u);
+                        return false;
+                    }
+                }
+                for (const uint64_t wrap : expandedWraps) {
+                    PresentationFrame source;
+                    PresentationFrame expanded;
+                    std::vector<uint32_t> vs;
+                    std::vector<uint32_t> ve;
+                    const std::string label = where + " wrap " + hexOf(wrap) + " vs expanded CT32";
+                    if (!texaSampleScene(harness, scale, psm, aem, wrap, false, source, vs) ||
+                        !texaSampleScene(harness, scale, psm, aem, wrap, true, expanded, ve) ||
+                        !framesMatch(source, expanded, 1u, label) || !vramMatch(vs, ve, 1u, label)) {
+                        harness.gpu->setResolutionScale(1u);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    harness.gpu->setResolutionScale(1u);
+    return !reportBackendError(harness, "live target TEXA scaled");
 }
 
 // Runs one scene at `scale` with the 2D filter on or off, then presents it as
@@ -7088,6 +8536,203 @@ bool hdTexPartialIndexedCase(Harness &harness) {
     return true;
 }
 
+// A CT32 draw into the page at `page`, 64 pixels wide, that leaves the 8 x 8 block at the page's
+// origin alone: its 256 bytes are where a 16 x 16 T8 region at the origin sits. Afterwards the GPU
+// owns the page, and the region's texels are still local memory's.
+void drawLeftoverTarget(Harness &harness, uint32_t page) {
+    GSDrawState state = baseState();
+    state.context.frame = {page, 1u, GS_PSM_CT32, 0u};
+    state.context.scissor = {0u, 63u, 0u, 31u};
+    harness.gpu->Submit(spriteBatch(state, 8.0f, 0.0f, 64.0f, 32.0f, rgba(0x20u, 0x40u, 0x60u, 0xffu)));
+}
+
+// The sprite of submitIndexedRect, over the indexed texture at `base` (the palette stays put).
+void submitIndexedRectAt(Harness &harness, uint32_t base, uint32_t u0, uint32_t v0, uint32_t u1,
+                         uint32_t v1, float x0, float y0, float x1, float y1) {
+    GSDrawState state = paletteState(kHdTexSide, kHdTexSide);
+    state.context.tex0.tbp0 = base;
+    state.context.tex0.tw = log2Texels(kHdTexSide);
+    state.context.tex0.th = log2Texels(kHdTexSide);
+    GSPrimitiveBatch batch = spriteBatch(state, x0, y0, x1, y1, rgba(0x80u, 0x80u, 0x80u, 0x80u));
+    batch.vertices[0].u = static_cast<uint16_t>(u0 * 16u);
+    batch.vertices[0].v = static_cast<uint16_t>(v0 * 16u);
+    batch.vertices[1].u = static_cast<uint16_t>(u1 * 16u);
+    batch.vertices[1].v = static_cast<uint16_t>(v1 * 16u);
+    harness.gpu->Submit(batch);
+}
+
+// The indexed sheet at kSmoothTextureBlock, its 8 x 8 part read drawn at the PS2 origin, after the
+// GPU drew over the rest of the sheet's page. The sheet's texels stay as local memory holds them.
+PresentationFrame presentLeftoverSheet(Harness &harness) {
+    harness.begin();
+    writeHdIndexedTexture(harness, 1u);
+    drawLeftoverTarget(harness, kSmoothTextureBlock >> 5u);
+    submitIndexedRect(harness, 0u, 0u, 8u, 8u, 0.0f, 0.0f, 8.0f, 8.0f, false);
+    return presentFrame(harness);
+}
+
+// A part read whose texels the GPU owns, where the GPU drew elsewhere in their page and the texels
+// are the sheet's own. The pack has art for another content only. The provisional key of the sheet
+// has none, so the read is skipped and not resolved: the frame is the one with the pack off, and the
+// pack resolves nothing that frame does not.
+bool hdTexLeftoverSheetCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makePartFolder("leftover-sheet", "nearest", true);
+    if (!writePartArt(folder, 2u, [](uint32_t x, uint32_t y) { return hdTexArt(2u, x, y); })) {
+        std::fprintf(stderr, "FAIL: hd texture leftover sheet: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, false);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    const PresentationFrame reference = presentLeftoverSheet(harness);
+    const dq8::gfx::SdlGpuStats referenceStats = harness.gpu->stats();
+    if (reportBackendError(harness, "hd texture leftover sheet reference"))
+        return false;
+
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    const PresentationFrame frame = presentLeftoverSheet(harness);
+    const dq8::gfx::SdlGpuStats stats = harness.gpu->stats();
+    if (reportBackendError(harness, "hd texture leftover sheet"))
+        return false;
+    if (hdTexRgbDiffers(reference, frame) != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture leftover sheet: the frame is not the PS2 frame\n");
+        return false;
+    }
+    if (stats.hdTextureKeyShortcuts == 0u) {
+        std::fprintf(stderr, "FAIL: hd texture leftover sheet: the read was not keyed from local memory\n");
+        return false;
+    }
+    if (stats.colorResolves != referenceStats.colorResolves) {
+        std::fprintf(stderr, "FAIL: hd texture leftover sheet: the pack resolved %llu more surfaces than the PS2 frame\n",
+                     static_cast<unsigned long long>(stats.colorResolves - referenceStats.colorResolves));
+        return false;
+    }
+    return true;
+}
+
+// The same frame with the sheet's own art in the pack. The provisional key is the sheet's, which
+// has a replacement, so the region is read for real and drawn from the replacement.
+bool hdTexLeftoverArtCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makePartFolder("leftover-art", "nearest", true);
+    if (!writePartArt(folder, 1u, [](uint32_t x, uint32_t y) { return hdTexArt(1u, x, y); })) {
+        std::fprintf(stderr, "FAIL: hd texture leftover art: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    const PresentationFrame frame = presentLeftoverSheet(harness);
+    const dq8::gfx::SdlGpuStats stats = harness.gpu->stats();
+    if (reportBackendError(harness, "hd texture leftover art"))
+        return false;
+    if (hdTexRectArtMismatches(frame, 1u, 32u, 32u, 0u, 0u, "hd texture leftover art") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture leftover art: the part read was not drawn from the replacement\n");
+        return false;
+    }
+    if (stats.hdTextureDraws == 0u || stats.hdTextureKeyShortcuts != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture leftover art: %llu draws, %llu shortcuts (want >0, 0)\n",
+                     static_cast<unsigned long long>(stats.hdTextureDraws),
+                     static_cast<unsigned long long>(stats.hdTextureKeyShortcuts));
+        return false;
+    }
+    return true;
+}
+
+// The part read of hdTexLeftoverSheetCase, first with no art for its key (skipped, and the skip is
+// remembered for the texels), then with the art in the folder and a refresh requested. The refresh
+// must end the skip: the same texels, read again, are drawn from the replacement.
+bool hdTexLeftoverRetryCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    const std::filesystem::path folder = makePartFolder("leftover-retry", "nearest", true);
+    if (!writePartArt(folder, 2u, [](uint32_t x, uint32_t y) { return hdTexArt(2u, x, y); })) {
+        std::fprintf(stderr, "FAIL: hd texture leftover retry: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    writeHdIndexedTexture(harness, 1u);
+    drawLeftoverTarget(harness, kSmoothTextureBlock >> 5u);
+    submitIndexedRect(harness, 0u, 0u, 8u, 8u, 0.0f, 0.0f, 8.0f, 8.0f, false);
+    const PresentationFrame skipped = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture leftover retry skipped"))
+        return false;
+
+    // The sheet's own art appears; the refresh is taken as the next frame starts.
+    if (!writePartArt(folder, 1u, [](uint32_t x, uint32_t y) { return hdTexArt(1u, x, y); })) {
+        std::fprintf(stderr, "FAIL: hd texture leftover retry: the late test PNG could not be written\n");
+        return false;
+    }
+    harness.gpu->requestHdTexturePackRefresh();
+    submitIndexedRect(harness, 0u, 0u, 8u, 8u, 0.0f, 0.0f, 8.0f, 8.0f, false);
+    presentFrame(harness);
+    if (reportBackendError(harness, "hd texture leftover retry refresh"))
+        return false;
+    submitIndexedRect(harness, 0u, 0u, 8u, 8u, 0.0f, 0.0f, 8.0f, 8.0f, false);
+    const PresentationFrame refreshed = presentFrame(harness);
+    if (reportBackendError(harness, "hd texture leftover retry"))
+        return false;
+    if (hdTexRgbDiffers(skipped, refreshed) == 0u) {
+        std::fprintf(stderr, "FAIL: hd texture leftover retry: the refresh changed nothing in the frame\n");
+        return false;
+    }
+    if (hdTexRectArtMismatches(refreshed, 1u, 32u, 32u, 0u, 0u, "hd texture leftover retry") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture leftover retry: the refresh did not end the skip of the texels\n");
+        return false;
+    }
+    return true;
+}
+
+// The art of the sheet is carried into a page the GPU drew on by a GPU local copy. The page holds
+// the copy, not what local memory has there, so its key cannot come from local memory: the region is
+// read for real, and the replacement is drawn.
+bool hdTexLocalCopyArtCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    constexpr uint32_t kCopyBlock = 96u << 5u;
+    const std::filesystem::path folder = makePartFolder("local-copy-art", "nearest", true);
+    if (!writePartArt(folder, 1u, [](uint32_t x, uint32_t y) { return hdTexArt(1u, x, y); })) {
+        std::fprintf(stderr, "FAIL: hd texture local copy art: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.begin();
+    writeHdIndexedTexture(harness, 1u);
+    drawLeftoverTarget(harness, kCopyBlock >> 5u);
+    GSTransferCommand command{};
+    command.direction = 2u;
+    command.bitbltbuf.sbp = kSmoothTextureBlock;
+    command.bitbltbuf.sbw = 1u;
+    command.bitbltbuf.spsm = GS_PSM_T8;
+    command.bitbltbuf.dbp = kCopyBlock;
+    command.bitbltbuf.dbw = 1u;
+    command.bitbltbuf.dpsm = GS_PSM_T8;
+    command.trxreg.rrw = kHdTexSide;
+    command.trxreg.rrh = kHdTexSide;
+    harness.gpu->BeginTransfer(command);
+    submitIndexedRectAt(harness, kCopyBlock, 0u, 0u, 8u, 8u, 0.0f, 0.0f, 8.0f, 8.0f);
+    const PresentationFrame frame = presentFrame(harness);
+    const dq8::gfx::SdlGpuStats stats = harness.gpu->stats();
+    if (reportBackendError(harness, "hd texture local copy art"))
+        return false;
+    if (stats.gpuLocalCopies == 0u) {
+        std::fprintf(stderr, "FAIL: hd texture local copy art: the copy was not made on the GPU\n");
+        return false;
+    }
+    if (hdTexRectArtMismatches(frame, 1u, 32u, 32u, 0u, 0u, "hd texture local copy art") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture local copy art: the copied part was not drawn from the replacement\n");
+        return false;
+    }
+    if (stats.hdTextureKeyLocalCopyReads == 0u || stats.hdTextureKeyShortcuts != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture local copy art: %llu local-copy reads, %llu shortcuts (want >0, 0)\n",
+                     static_cast<unsigned long long>(stats.hdTextureKeyLocalCopyReads),
+                     static_cast<unsigned long long>(stats.hdTextureKeyShortcuts));
+        return false;
+    }
+    return true;
+}
+
 // A mirrored part read of a parcial region: the sprite runs backwards over host columns 0 to 31. The
 // GS reads one texel further on than the corners span for a mirrored sprite, so the part read is
 // texels 1 to 8, which the grid holds at HD columns 8 to 39 (grid texel = texel + 1). Host column x
@@ -9246,6 +10891,159 @@ bool runAnisoCases(Harness &harness) {
 
 } // namespace
 
+// -----------------------------------------------------------------------
+// PSMT4 textures built from a target. The nibbles are drawn into a CT32 or CT24
+// target one pixel at a time, so the target owns the pages and the texture is
+// expanded from it on the GPU. The CPU backend gets the same draws, and its
+// local memory is the reference.
+// -----------------------------------------------------------------------
+namespace {
+
+constexpr uint32_t kT4Page = 200u;     // texture base, and the target's base
+constexpr uint32_t kT4Bw = 4u;         // 256 texels wide: pages kT4Page and kT4Page + 1
+constexpr uint32_t kT4Width = 256u;
+constexpr uint32_t kT4Height = 128u;
+constexpr uint32_t kT4ClutPage = 232u;
+constexpr uint32_t kT4FramePage = 32u; // the 256 x 128 screen, clear of the pages above
+
+// Any function of the position that varies within a word and between the pages.
+uint32_t t4Nibble(uint32_t x, uint32_t y, uint32_t salt) {
+    return (x * 5u + y * 3u + (x * y) / 7u + salt * 11u) & 15u;
+}
+
+// The nibbles of texels [x0, x1) of both pages, written as a PSMT4 texture.
+void writeT4Texels(dq8::gfx::GsVram &writer, uint32_t salt, uint32_t x0, uint32_t x1) {
+    for (uint32_t y = 0u; y < kT4Height; ++y)
+        for (uint32_t x = x0; x < x1; ++x)
+            writer.write(GS_PSM_T4, kT4Page << 5u, kT4Bw, x, y, t4Nibble(x, y, salt));
+}
+
+// The 256 palette entries at kT4ClutPage, in both backends' local memory.
+uint32_t t4Colour(uint32_t i) {
+    return rgba(static_cast<uint8_t>(i * 37u + 9u), static_cast<uint8_t>(i * 83u + 1u),
+                static_cast<uint8_t>(255u - i * 15u), static_cast<uint8_t>(0x40u + i * 5u));
+}
+
+void writeT4Palette(Harness &harness) {
+    dq8::gfx::GsVram gpuWriter;
+    gpuWriter.attach(harness.gpuVram.data(), kVramBytes);
+    dq8::gfx::GsVram cpuWriter;
+    cpuWriter.attach(harness.cpuVram.data(), kVramBytes);
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        gpuWriter.write(GS_PSM_CT32, kT4ClutPage << 5u, 1u, i & 15u, i >> 4u, t4Colour(i));
+        cpuWriter.write(GS_PSM_CT32, kT4ClutPage << 5u, 1u, i & 15u, i >> 4u, t4Colour(i));
+    }
+}
+
+// One sprite per CT32 word of the texture pages in pixel columns [x0, x1), each
+// word's four bytes as its colour, so the target holds the nibbles afterwards.
+// `scratch` is the local memory those nibbles were written into.
+void drawT4Words(Harness &harness, uint32_t psm, std::vector<uint8_t> &scratch, uint32_t x0,
+                 uint32_t x1) {
+    dq8::gfx::GsVram reader;
+    reader.attach(scratch.data(), kVramBytes);
+    GSDrawState target = baseState();
+    target.context.frame = {kT4Page, 2u, static_cast<uint8_t>(psm), 0u};
+    target.context.scissor = {0u, 127u, 0u, 31u};
+    for (uint32_t y = 0u; y < 32u; ++y)
+        for (uint32_t x = x0; x < x1; ++x) {
+            const uint32_t word = reader.read(GS_PSM_CT32, kT4Page << 5u, 2u, x, y);
+            harness.submit(spriteBatch(target, float(x), float(y), float(x + 1u), float(y + 1u), word));
+        }
+}
+
+// The texture, sampled at one screen pixel per texel in decal mode, with its
+// CLUT row at `csa`.
+void submitT4Sample(Harness &harness, uint32_t csa) {
+    GSDrawState state = baseState();
+    state.context.frame = {kT4FramePage, 4u, GS_PSM_CT32, 0u};
+    state.context.scissor = {0u, static_cast<uint16_t>(kT4Width - 1u), 0u,
+                             static_cast<uint16_t>(kT4Height - 1u)};
+    state.prim.tme = true;
+    state.prim.fst = true;
+    state.context.tex0.tbp0 = kT4Page << 5u;
+    state.context.tex0.tbw = kT4Bw;
+    state.context.tex0.psm = GS_PSM_T4;
+    state.context.tex0.cbp = kT4ClutPage << 5u;
+    state.context.tex0.cpsm = GS_PSM_CT32;
+    state.context.tex0.csm = 0u;
+    state.context.tex0.csa = static_cast<uint8_t>(csa);
+    state.context.tex0.tfx = 1u;
+    state.context.tex0.tcc = 1u;
+    state.context.tex0.tw = 8u;
+    state.context.tex0.th = 7u;
+    state.textureWidth = kT4Width;
+    state.textureHeight = kT4Height;
+    GSPrimitiveBatch batch = spriteBatch(state, 0.0f, 0.0f, float(kT4Width), float(kT4Height),
+                                         rgba(0x80u, 0x80u, 0x80u, 0x80u));
+    batch.vertices[0].u = 0u;
+    batch.vertices[0].v = 0u;
+    batch.vertices[1].u = static_cast<uint16_t>(kT4Width * 16u);
+    batch.vertices[1].v = static_cast<uint16_t>(kT4Height * 16u);
+    harness.submit(batch);
+}
+
+// A PSMT4 texture expanded from a target of `targetPsm` at `scale`, with its CLUT
+// row at `csa`. With `partial`, the right-hand page is then redrawn with other
+// nibbles and the texture sampled again, so only that page is updated.
+bool t4FromTargetCase(Harness &harness, uint32_t targetPsm, uint32_t scale, uint32_t csa,
+                      bool partial, const char *label) {
+    harness.gpu->setResolutionScale(scale);
+    harness.begin(targetPsm == GS_PSM_CT24 ? 0x5au : 0u);
+    writeT4Palette(harness);
+    std::vector<uint8_t> scratch(kVramBytes, 0u);
+    dq8::gfx::GsVram writer;
+    writer.attach(scratch.data(), kVramBytes);
+    writeT4Texels(writer, 1u, 0u, kT4Width);
+    // CT32 columns 0..63 hold the first page, 64..127 the second.
+    drawT4Words(harness, targetPsm, scratch, 0u, 128u);
+    submitT4Sample(harness, csa);
+    if (partial) {
+        writeT4Texels(writer, 2u, kT4Width / 2u, kT4Width);
+        drawT4Words(harness, targetPsm, scratch, 64u, 128u);
+        submitT4Sample(harness, csa);
+    }
+    harness.finish();
+    const bool same = sameVramAsCpu(harness, label, scale);
+    const uint64_t wanted = partial ? 2u : 1u;
+    const uint64_t expanded = harness.gpu->stats().texturesExpandedFromTargets;
+    harness.gpu->setResolutionScale(1u);
+    if (!same)
+        return false;
+    if (expanded < wanted) {
+        std::fprintf(stderr, "FAIL: %s scale=%u: the texture was not expanded from its target (%llu)\n",
+                     label, scale, static_cast<unsigned long long>(expanded));
+        return false;
+    }
+    return true;
+}
+
+bool t4FromTargetCases(Harness &harness) {
+    struct Variant {
+        uint32_t psm;
+        uint32_t scale;
+        uint32_t csa;
+        bool partial;
+        const char *label;
+    };
+    const Variant variants[] = {
+        {GS_PSM_CT32, 1u, 0u, false, "t4 from ct32 target"},
+        {GS_PSM_CT32, 2u, 0u, false, "t4 from ct32 target"},
+        {GS_PSM_CT24, 1u, 0u, false, "t4 from ct24 target"},
+        {GS_PSM_CT24, 2u, 0u, false, "t4 from ct24 target"},
+        {GS_PSM_CT32, 1u, 5u, false, "t4 palette row 5 from ct32 target"},
+        {GS_PSM_CT32, 2u, 5u, true, "t4 partial update from ct32 target"},
+        {GS_PSM_CT24, 1u, 0u, true, "t4 partial update from ct24 target"},
+    };
+    for (const Variant &variant : variants)
+        if (!t4FromTargetCase(harness, variant.psm, variant.scale, variant.csa, variant.partial,
+                              variant.label))
+            return false;
+    return true;
+}
+
+} // namespace
+
 // The HD text font and HUD cells are drawn with a font: the Windows system fonts,
 // or on Linux the Liberation fonts built into the binary. Elsewhere there is none,
 // so their cases are skipped. On Windows and Linux a missing font still fails them.
@@ -9254,6 +11052,267 @@ constexpr bool kHasSystemFonts = true;
 #else
 constexpr bool kHasSystemFonts = false;
 #endif
+
+// --- Ownership of GS pages between render targets, transfers and textures -----
+// Every case ends with local memory equal to the CPU backend's, at 1x and 2x.
+
+// The same pseudo random bytes in both local memories, so a lost or stale page shows.
+void beginNoise(Harness &harness) {
+    harness.begin();
+    uint32_t x = 0x12345678u;
+    for (size_t i = 0u; i < harness.gpuVram.size(); i += 4u) {
+        x ^= x << 13u;
+        x ^= x >> 17u;
+        x ^= x << 5u;
+        std::memcpy(&harness.gpuVram[i], &x, 4u);
+    }
+    std::copy(harness.gpuVram.begin(), harness.gpuVram.end(), harness.cpuVram.begin());
+}
+
+bool sameAfter(Harness &harness, const char *name, const std::function<void()> &operations) {
+    for (uint32_t scale : {1u, 2u}) {
+        harness.gpu->setResolutionScale(scale);
+        beginNoise(harness);
+        operations();
+        harness.finish();
+        if (!sameVramAsCpu(harness, name, scale))
+            return false;
+    }
+    harness.gpu->setResolutionScale(1u);
+    return true;
+}
+
+// A frame of `width` scissored pixels (the whole buffer width when 0) by `height` rows.
+GSDrawState frameState(uint32_t page, uint32_t bw, uint32_t height, uint32_t psm = GS_PSM_CT32,
+                       uint32_t width = 0u) {
+    GSDrawState state = baseState();
+    state.context.frame = {page, bw, static_cast<uint8_t>(psm), 0u};
+    state.context.scissor = {0u, static_cast<uint16_t>((width != 0u ? width : bw * 64u) - 1u),
+                             0u, static_cast<uint16_t>(height - 1u)};
+    return state;
+}
+
+// `state` sampling a 2^tw x 2^th decal texture at `block`; indexed formats use the CLUT at `clut`.
+GSDrawState sampling(GSDrawState state, uint32_t block, uint32_t bw, uint32_t psm, uint32_t tw,
+                     uint32_t th, uint32_t clut = 0u, uint32_t cpsm = GS_PSM_CT32, uint32_t csa = 0u) {
+    state.prim.tme = true;
+    state.prim.fst = true;
+    auto &tex = state.context.tex0;
+    tex.tbp0 = block;
+    tex.tbw = static_cast<uint8_t>(bw);
+    tex.psm = static_cast<uint8_t>(psm);
+    tex.tw = static_cast<uint8_t>(tw);
+    tex.th = static_cast<uint8_t>(th);
+    tex.tcc = 1u;
+    tex.tfx = 1u;
+    tex.cbp = clut;
+    tex.cpsm = static_cast<uint8_t>(cpsm);
+    tex.csa = static_cast<uint8_t>(csa);
+    state.textureWidth = static_cast<uint16_t>(1u << tw);
+    state.textureHeight = static_cast<uint16_t>(1u << th);
+    state.texa.ta0 = 0x40u;
+    state.texa.ta1 = 0x80u;
+    return state;
+}
+
+// A w x h sprite at (x,y) reading texels from (u,v), sampled at their centres.
+void rectSprite(Harness &harness, const GSDrawState &state, uint32_t x, uint32_t y, uint32_t w,
+                uint32_t h, uint32_t color, uint32_t u = 0u, uint32_t v = 0u) {
+    GSPrimitiveBatch batch = spriteBatch(state, float(x), float(y), float(x + w), float(y + h), color);
+    batch.vertices[0].u = static_cast<uint16_t>(u * 16u + 8u);
+    batch.vertices[0].v = static_cast<uint16_t>(v * 16u + 8u);
+    batch.vertices[1].u = static_cast<uint16_t>((u + w) * 16u + 8u);
+    batch.vertices[1].v = static_cast<uint16_t>((v + h) * 16u + 8u);
+    harness.submit(batch);
+}
+
+// A host write sent `chunk` bytes at a time. `between` runs once, after half of it.
+void chunkedWrite(Harness &harness, uint32_t psm, uint32_t block, uint32_t bw, uint32_t x, uint32_t y,
+                  uint32_t width, uint32_t height, uint32_t chunk,
+                  const std::function<void()> &between = {}) {
+    GSTransferCommand command{};
+    command.direction = 0u;
+    command.bitbltbuf.dbp = block;
+    command.bitbltbuf.dbw = static_cast<uint8_t>(bw);
+    command.bitbltbuf.dpsm = static_cast<uint8_t>(psm);
+    command.trxpos.dsax = static_cast<uint16_t>(x);
+    command.trxpos.dsay = static_cast<uint16_t>(y);
+    command.trxreg.rrw = static_cast<uint16_t>(width);
+    command.trxreg.rrh = static_cast<uint16_t>(height);
+    const uint32_t bits = psm == GS_PSM_CT32 ? 32u : psm == GS_PSM_CT24 ? 24u
+        : (psm == GS_PSM_T8 || psm == GS_PSM_T8H) ? 8u : 4u;
+    std::vector<uint8_t> payload((size_t(width) * height * bits + 7u) / 8u);
+    for (size_t i = 0u; i < payload.size(); ++i)
+        payload[i] = static_cast<uint8_t>(17u + i * 29u);
+    harness.gpu->BeginTransfer(command);
+    harness.cpu.BeginTransfer(command);
+    bool ran = false;
+    for (size_t offset = 0u; offset < payload.size();) {
+        const size_t count = std::min<size_t>(chunk, payload.size() - offset);
+        harness.gpu->UploadImage(payload.data() + offset, static_cast<uint32_t>(count));
+        harness.cpu.UploadImage(payload.data() + offset, static_cast<uint32_t>(count));
+        offset += count;
+        if (!ran && between && offset * 2u >= payload.size()) {
+            ran = true;
+            between();
+        }
+    }
+}
+
+// A surface recreated at a larger size while draws built for the smaller one are still queued.
+bool grownSurfaceQueuedDrawCase(Harness &harness) {
+    return sameAfter(harness, "queued draw across surface growth", [&] {
+        rectSprite(harness, frameState(33u, 2u, 32u), 34u, 6u, 92u, 26u, 0xff2040c0u);
+        rectSprite(harness, frameState(33u, 2u, 96u), 57u, 6u, 48u, 71u, 0x8040c020u);
+    });
+}
+
+// A host write whose pages' bounding box covers the whole drawn rectangle, while pages
+// inside that box were not written and are still only on the GPU.
+bool hostWriteKeepsOwnedPagesCase(Harness &harness) {
+    return sameAfter(harness, "host write beside owned pages", [&] {
+        rectSprite(harness, frameState(32u, 2u, 64u), 0u, 0u, 128u, 64u, 0x80c08040u);
+        const uint32_t block = 33u << 5u;
+        if (harness.gpu->ReadVram(GS_PSM_CT32, block, 2u, 0u, 0u) !=
+            harness.cpu.ReadVram(GS_PSM_CT32, block, 2u, 0u, 0u))
+            std::fprintf(stderr, "FAIL: host write beside owned pages: ReadVram differs\n");
+        harness.gpu->WriteVram(GS_PSM_CT32, block, 2u, 100u, 10u, 0x11223344u);
+        harness.cpu.WriteVram(GS_PSM_CT32, block, 2u, 100u, 10u, 0x11223344u);
+    });
+}
+
+// Triangles merged into one batch: the last pair lies inside the bounding box of the first
+// two but on a page neither of them touched.
+bool mergedTrianglesMarkPagesCase(Harness &harness) {
+    return sameAfter(harness, "merged triangles on a new page", [&] {
+        const GSDrawState state = frameState(32u, 2u, 64u);
+        const uint32_t color = 0x80c08040u;
+        // Each square is two triangles that share its diagonal, so no edge is sloped.
+        const auto square = [&](float x, float y) {
+            harness.submit(triangleBatch(state, x, y, x + 8.0f, y, x, y + 8.0f, color));
+            harness.submit(triangleBatch(state, x + 8.0f, y, x + 8.0f, y + 8.0f, x, y + 8.0f, color));
+        };
+        square(0.0f, 0.0f);
+        square(96.0f, 40.0f);
+        square(96.0f, 8.0f);
+    });
+}
+
+// Building an 8-bit texture from two targets gathers pages into one of them, including a
+// page of the target being drawn into.
+bool indexedSampleKeepsTargetPagesCase(Harness &harness) {
+    return sameAfter(harness, "indexed sample takes target pages", [&] {
+        rectSprite(harness, frameState(34u, 2u, 96u), 80u, 56u, 32u, 32u, 0xffd19395u);
+        rectSprite(harness, frameState(33u, 2u, 128u), 2u, 31u, 118u, 14u, 0x80a698d0u);
+        rectSprite(harness, sampling(frameState(34u, 2u, 32u), 33u << 5u, 2u, GS_PSM_T8, 4u, 7u, 1688u),
+                   0u, 0u, 16u, 32u, 0x29def98du);
+    });
+}
+
+// Refreshing the sampled target gathers all of its pages, one of which a draw still queued
+// on another target is about to write.
+bool refreshWaitsForQueuedDrawCase(Harness &harness) {
+    return sameAfter(harness, "sample refresh with queued draw", [&] {
+        rectSprite(harness, frameState(34u, 4u, 96u, GS_PSM_CT32, 55u), 10u, 65u, 44u, 27u, 0x802877b3u);
+        rectSprite(harness, frameState(37u, 2u, 64u), 0u, 0u, 128u, 64u, 0x80774108u);
+        rectSprite(harness, frameState(34u, 2u, 128u, GS_PSM_CT32, 119u), 24u, 8u, 48u, 56u, 0x001d66d6u);
+        rectSprite(harness, frameState(34u, 4u, 55u), 80u, 24u, 24u, 24u, 0x80fb77c2u, 0u, 16u);
+        rectSprite(harness, sampling(frameState(33u, 2u, 32u), 37u << 5u, 2u, GS_PSM_CT32, 4u, 4u),
+                   0u, 0u, 16u, 16u, 0xc88e9be2u);
+    });
+}
+
+// A target that ends partway down a page row does not hold the whole page a texture reads.
+bool partialPageRowTextureCase(Harness &harness) {
+    return sameAfter(harness, "texture on a partial page row", [&] {
+        const GSDrawState state = sampling(frameState(32u, 1u, 66u), 34u << 5u, 2u, GS_PSM_T4, 5u, 7u,
+                                           1664u, GS_PSM_CT32, 7u);
+        rectSprite(harness, state, 8u, 16u, 32u, 48u, 0xff3b4406u, 0u, 13u);
+        rectSprite(harness, state, 11u, 23u, 3u, 27u, 0xff3b4406u, 24u, 72u);
+    });
+}
+
+// An 8-bit texture one unit wide: the CPU reader gives every page row the same page.
+bool narrowIndexedTextureCase(Harness &harness) {
+    return sameAfter(harness, "8-bit texture one unit wide", [&] {
+        rectSprite(harness, frameState(38u, 4u, 64u), 49u, 4u, 23u, 45u, 0x8026bdebu);
+        rectSprite(harness, sampling(frameState(34u, 2u, 128u), 43u << 5u, 1u, GS_PSM_T8, 4u, 7u, 1680u),
+                   0u, 8u, 8u, 88u, 0xff4a6d6bu, 0u, 16u);
+    });
+}
+
+// A draw between the payloads of a CT24 write, over pages the write as a whole covers.
+bool drawInsideCt24WriteCase(Harness &harness) {
+    return sameAfter(harness, "draw inside a CT24 write", [&] {
+        chunkedWrite(harness, GS_PSM_CT24, 38u << 5u, 4u, 0u, 0u, 216u, 50u, 16u, [&] {
+            rectSprite(harness, frameState(38u, 1u, 64u), 9u, 39u, 12u, 19u, 0x80c08040u);
+        });
+    });
+}
+
+// A draw between the payloads of a T8H write, over pages the write covers only in part.
+bool drawInsideT8HWriteCase(Harness &harness) {
+    return sameAfter(harness, "draw inside a T8H write", [&] {
+        chunkedWrite(harness, GS_PSM_T8H, 37u << 5u, 1u, 0u, 0u, 64u, 38u, 1024u, [&] {
+            rectSprite(harness, frameState(36u, 2u, 64u), 24u, 0u, 96u, 64u, 0x80c08040u);
+        });
+    });
+}
+
+// A draw between the payloads of a block-aligned T8 write, which is patched by 16-row bands.
+bool drawInsideT8PatchCase(Harness &harness) {
+    return sameAfter(harness, "draw inside a T8 band write", [&] {
+        chunkedWrite(harness, GS_PSM_T8, 38u << 5u, 2u, 0u, 40u, 32u, 48u, 16u, [&] {
+            rectSprite(harness, frameState(37u, 2u, 64u, GS_PSM_CT32, 41u), 0u, 32u, 32u, 24u, 0x80c08040u);
+        });
+    });
+}
+
+// A draw over the destination in the middle of a T8 write onto pages a target owns.
+bool drawOverIndexedWriteCase(Harness &harness) {
+    return sameAfter(harness, "draw over an open T8 write", [&] {
+        rectSprite(harness, frameState(38u, 2u, 32u, GS_PSM_CT32, 107u), 8u, 0u, 72u, 16u, 0xff6899c0u);
+        chunkedWrite(harness, GS_PSM_T8, 39u << 5u, 2u, 0u, 0u, 128u, 64u, 1024u, [&] {
+            rectSprite(harness, frameState(36u, 4u, 64u), 0u, 0u, 256u, 64u, 0x808b7dc5u);
+        });
+    });
+}
+
+// A draw in the middle of a T8 band write leaves a band half sent: its texels are in local
+// memory only, while a target still owns their page.
+bool drawAcrossT8BandWriteCase(Harness &harness) {
+    return sameAfter(harness, "draw across a T8 band write", [&] {
+        rectSprite(harness, frameState(34u, 2u, 128u), 0u, 48u, 128u, 48u, 0xffe305eau);
+        chunkedWrite(harness, GS_PSM_T8, 38u << 5u, 2u, 0u, 32u, 128u, 48u, 1024u, [&] {
+            rectSprite(harness, frameState(33u, 2u, 64u), 0u, 0u, 128u, 64u, 0x80d7fc0fu);
+        });
+    });
+}
+
+// ClearFramebuffer over a scissor smaller than the surface, and with a frame mask.
+bool scissoredClearCase(Harness &harness) {
+    const uint32_t color = 0x00197731u;
+    for (uint32_t mask : {0u, 0x0000ff00u}) {
+        if (!sameAfter(harness, "scissored clear", [&] {
+                rectSprite(harness, frameState(32u, 2u, 128u), 54u, 83u, 30u, 23u, 0x80735836u);
+                GSDrawState state = frameState(32u, 2u, 64u);
+                state.context.frame.fbmsk = mask;
+                harness.gpu->ClearFramebuffer(state.context, color);
+                harness.cpu.ClearFramebuffer(state.context, color);
+            }))
+            return false;
+    }
+    return true;
+}
+
+// A CT32 draw samples a CT16 view of other pages of the same buffer it draws into.
+bool sixteenBitViewOfDrawnBufferCase(Harness &harness) {
+    return sameAfter(harness, "16-bit view of the drawn buffer", [&] {
+        rectSprite(harness, frameState(40u, 2u, 128u, GS_PSM_CT16), 6u, 21u, 103u, 93u, 0x8008de8cu);
+        rectSprite(harness, sampling(frameState(40u, 2u, 64u), 40u << 5u, 2u, GS_PSM_CT16, 7u, 5u),
+                   3u, 41u, 28u, 17u, 0xfff2ef01u, 64u, 8u);
+    });
+}
 
 int main() {
     std::string error;
@@ -9285,8 +11344,17 @@ int main() {
         !preparedPresentationSlotsCase(harness) ||
         !preparedPresentationCancellationCase() ||
         !drawThenTransferPresentCase(harness) || !aliasedColorTargetsCase(harness) ||
+        !ct24HighByteCase(harness) || !ct24DestinationAlphaCase(harness) ||
+        !ct24ClearCase(harness) || !ct24RefreshCase(harness) ||
+        !ct24CrossViewCase(harness) || !ct24MixedViewsCase(harness) ||
+        !ct24HostWriteCase(harness) || !fullPageHostWriteCase(harness) ||
+        !ct24AlphaHostWriteCase(harness) || !thirdOwnerStalePagesCase(harness) ||
+        !localCopyMergedOwnersCase(harness) || !localCopyThirdOwnerCase(harness) ||
+        !mergedCopyRefreshCase(harness) || !mergedCopyHeldSampleCase(harness) ||
+        !ct24RgbReadCase(harness) ||
         !bilinearTexelCenterCase(harness) || !smallDrawReadbackCase(harness) ||
         !feedbackSnapshotCase(harness) || !liveTargetTexaCase(harness) ||
+        !liveTargetTexaScaledCase(harness) ||
         !blendAlphaStorageCase(harness) || !feedbackEdgeSamplesCase(harness) ||
         !programmableBlendCase(harness) || !disabledDepthWriteCase(harness) ||
         !inactiveDepthAttachmentCase(harness) ||
@@ -9328,7 +11396,10 @@ int main() {
         !hdTexEvictFlushCase(harness) || !hdTexDecodeBudgetCase(harness) ||
         !hdTexDropPendingCase(harness) || !hdTexNoTileHashCase(harness) ||
         !hdTexOffsetRegionCase(harness) || !hdTexPartialSpriteCase(harness) ||
-        !hdTexPartialIndexedCase(harness) || !hdTexPartialMirroredCase(harness) ||
+        !hdTexPartialIndexedCase(harness) || !hdTexLeftoverSheetCase(harness) ||
+        !hdTexLeftoverArtCase(harness) || !hdTexLeftoverRetryCase(harness) ||
+        !hdTexLocalCopyArtCase(harness) ||
+        !hdTexPartialMirroredCase(harness) ||
         !hdTexPartialStretchedCase(harness) ||
         !hdTexWholeBeatsPartialCase(harness) || !hdTexWholeOrderCase(harness) ||
         !hdTexUnalignedCellCase(harness) ||
@@ -9341,7 +11412,21 @@ int main() {
         !hdTexManyTargetRegionsCase(harness) || !spriteFarEdgeCoverageCase(harness) ||
         !spriteFarEdgeTexelGridCase(harness) || !fusedBlurPassCountCase(harness) ||
         !runAnisoCases(harness) ||
-        !edgeBorderWindowCase())
+        !t4FromTargetCases(harness) || !edgeBorderWindowCase() ||
+        !grownSurfaceQueuedDrawCase(harness) ||
+        !hostWriteKeepsOwnedPagesCase(harness) ||
+        !mergedTrianglesMarkPagesCase(harness) ||
+        !indexedSampleKeepsTargetPagesCase(harness) ||
+        !refreshWaitsForQueuedDrawCase(harness) ||
+        !partialPageRowTextureCase(harness) ||
+        !narrowIndexedTextureCase(harness) ||
+        !drawInsideCt24WriteCase(harness) ||
+        !drawInsideT8HWriteCase(harness) ||
+        !drawInsideT8PatchCase(harness) ||
+        !drawOverIndexedWriteCase(harness) ||
+        !drawAcrossT8BandWriteCase(harness) ||
+        !scissoredClearCase(harness) ||
+        !sixteenBitViewOfDrawnBufferCase(harness))
         return 1;
 
     const dq8::gfx::SdlGpuStats stats = harness.gpu->stats();

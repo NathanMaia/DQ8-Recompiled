@@ -79,6 +79,17 @@ struct SdlGpuStats {
     uint64_t hdTextureReads = 0u;
     uint64_t hdTextureUploads = 0u;
     uint64_t hdTextureCaptures = 0u;
+    // Regions the GPU owns texels of, keyed without reading them back first (hdTexRegionKey).
+    // Shortcuts: keyed from local memory, with no replacement for that key, so no read at all.
+    // Provisional reads: the local key was looked up. Precheck reads: it had a replacement, and
+    // the texels were read for real. Local-copy reads: a GPU local copy wrote the region, so it
+    // is read for real. Checks and check mismatches: DQ8_GFX_CHECK_HD_KEYS, see hdTexRegionKey.
+    uint64_t hdTextureKeyShortcuts = 0u;
+    uint64_t hdTextureKeyProvisionalReads = 0u;
+    uint64_t hdTextureKeyPrecheckReads = 0u;
+    uint64_t hdTextureKeyLocalCopyReads = 0u;
+    uint64_t hdTextureKeyChecks = 0u;
+    uint64_t hdTextureKeyCheckMismatches = 0u;
     // HD button icons (sdlgpu_hdicons.h): sprites over an icon cell drawn from its HD icon.
     uint64_t hdIconDraws = 0u;
     // Replacement textures freed to make room for another, and PNGs refused for their size
@@ -112,6 +123,8 @@ struct SdlGpuStats {
     uint64_t texturePartialUpdates = 0u;
     uint64_t texelsUpdated = 0u;
     uint64_t texturesFromRenderTargets = 0u;
+    // Of those, the indexed textures built on the GPU from their target.
+    uint64_t texturesExpandedFromTargets = 0u;
     // Textured draws that bound a live render target instead of rebuilding a
     // native-resolution copy of it.
     uint64_t texturesFromLiveTargets = 0u;

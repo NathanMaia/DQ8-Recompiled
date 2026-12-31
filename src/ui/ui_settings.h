@@ -5,6 +5,7 @@
 #include "gfx/backends/sdlgpu/sdlgpu_window.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace dq8::ui {
@@ -51,6 +52,7 @@ struct Settings {
     bool pauseInBackground = false;
     bool hideIdleCursor = true;
     bool debugHotkeys = false;
+    bool debugSavestates = false; // offered with debugHotkeys: see wantsSavestates
     ButtonIcons buttonIcons = ButtonIcons::Auto;
 
     // Game
@@ -74,5 +76,13 @@ bool saveSettings(const std::string &path, const Settings &settings);
 // One line for the session log: the settings that shape the picture and the window, and the HD
 // art switches, as key=value pairs in a fixed order. Folders and controller identifiers are left out.
 std::string describeSettings(const Settings &settings);
+// The savestate option is offered only when the debug hotkeys and debug_savestates are both on.
+bool wantsSavestates(const Settings &settings);
+// Whether savestates run this session. A command-line choice (--enable/--disable-savestates, --load-state)
+// decides when it was given; without one, wantsSavestates does.
+bool resolveSavestates(std::optional<bool> commandLine, const Settings &settings);
+// The restart warning: the savestates in effect differ from `startedWith`, the value the session started with.
+// A command-line choice holds for the whole run, so changing the menu's option then asks for no restart.
+bool savestatesRestartNeeded(std::optional<bool> commandLine, const Settings &settings, bool startedWith);
 
 } // namespace dq8::ui

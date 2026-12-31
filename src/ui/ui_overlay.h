@@ -72,6 +72,9 @@ struct HostServices {
     std::function<bool(std::string &)> loadState;
     std::function<void()> captureTrace;
     std::function<void()> requestRestart;
+    // The command line's savestate choice (--enable/--disable-savestates, --load-state), when it gave one:
+    // the menu shows the option as set there, and a change of the option asks for no restart.
+    std::optional<bool> savestatesCommandLine;
 #endif
 };
 
@@ -278,7 +281,7 @@ private:
 
     bool m_closePopups = false;
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
-    bool m_initialDebugHotkeys = false;
+    bool m_initialSavestates = false; // resolveSavestates when the menu was made: a change of it needs a restart
     bool m_restartPromptOpen = false;
 #endif
     std::vector<ScriptStep> m_script;

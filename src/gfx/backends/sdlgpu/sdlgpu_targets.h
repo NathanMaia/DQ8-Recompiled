@@ -71,6 +71,14 @@ struct GsRegion {
     }
 };
 
+// A region local memory supplies to the texture. An `rgbOnly` patch writes the colour
+// bytes of each pixel and keeps the GPU's high byte (alpha): a CT24 host write leaves
+// the high byte of its page to the GPU when that byte was written on the GPU alone.
+struct GsPatch {
+    GsRegion region{};
+    bool rgbOnly = false;
+};
+
 struct GsSurface {
     // Identity, as the FRAME or ZBUF register names it.
     uint32_t base = 0u;         // 256-byte block address (fbp << 5)
@@ -89,8 +97,12 @@ struct GsSurface {
     GsRegion gpuDirty;
     // Where local memory holds pixels the texture does not.
     GsRegion needsUpload;
+    // Pages only another surface owns on the GPU. This texture holds nothing current
+    // there: a refresh skips them, and nothing may read them from here. They join
+    // needsUpload once no surface owns them any more. Never this surface's own pages.
+    GsPageSet heldPages;
     // Exact CPU writes may coexist with GPU-owned neighbours in the same page.
-    std::vector<GsRegion> cpuPatches;
+    std::vector<GsPatch> cpuPatches;
     // Nothing has been drawn or uploaded yet, so a load can be discarded.
     bool undefined = true;
 
@@ -129,6 +141,33 @@ enum class ResolveCaller : uint8_t {
     FeedbackTail = 4u,
 };
 
+// DQ8_GFX_TRACE_RESOLVES: one line per resolve that reads surfaces back, with
+// who asked for it, and the submit-ring counters. Read once; nothing is traced
+// or timed while it is unset.
+bool resolveTraceEnabled();
+
+// Who a texture-side resolve was for. The texture cache fills it only while
+// resolveTraceEnabled() is set, and the target cache reads it for the trace.
+struct GsResolveTag {
+    // acquire-clut, update, update-tiles, build, clut-target, check, hd-font,
+    // hd-hud, hd-pack.
+    const char *origin = nullptr;
+    uint32_t tbp0 = 0u;
+    uint32_t tbw = 0u;
+    uint32_t psm = 0u;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    uint32_t cbp = 0u;
+    uint32_t cpsm = 0u;
+    // Texels asked for; empty for a palette-only read.
+    GsRegion sampled{};
+    // The texel pages hold nothing the GPU owns: only palette pages do.
+    bool clutOnly = false;
+    // expandFromTarget can build this texture from its target: T8 at a
+    // word-aligned base. Otherwise the texels have to come back to local memory.
+    bool fromTargetPossible = false;
+};
+
 class GsTargetCache {
 public:
     GsTargetCache(SdlGpuDevice &device, GsVram &vram);
@@ -159,15 +198,26 @@ public:
 
     // Makes local memory current for every surface overlapping `pages`.
     bool resolve(const GsPageSet &pages, std::string &error,
-                 ResolveCaller caller = ResolveCaller::Other);
+                 ResolveCaller caller = ResolveCaller::Other,
+                 const GsResolveTag *tag = nullptr);
     // Before a host write to `pages`: brings back what the GPU owns there
     // and the write will not replace. `covered` are pages it writes whole.
     bool resolveForHostWrite(const GsPageSet &pages, std::string &error,
                              const GsPageSet &covered = {});
     bool resolveAll(std::string &error);
 
-    // Records that local memory changed under `pages`.
-    void invalidate(const GsPageSet &pages, bool preserveOwned = false);
+    // Records that local memory changed under `pages`. `rgbOnlyPages` are GPU-owned pages
+    // (see gpuAlphaPages) that a CT24 write changed in colour only: they stay GPU-owned and
+    // get rgb-only patches, not a whole-page refresh that would drop their alpha.
+    void invalidate(const GsPageSet &pages, bool preserveOwned = false,
+                    const GsPageSet &rgbOnlyPages = {});
+    // Pages owned by the GPU whose high byte a draw, clear or local copy may have written,
+    // so that local memory does not hold it yet. A local copy's destination counts too: the
+    // GPU holds its texels, copied from elsewhere in local memory, and local memory does not.
+    GsPageSet gpuAlphaPages() const;
+    // GPU-owned pages whose colour (not alpha) local memory already holds current: what a
+    // CT24 read or presentation needs. See m_cpuRgbPages.
+    GsPageSet cpuRgbPages() const { return m_cpuRgbPages; }
 
     // CT32 uploads can patch resident native targets across pitch changes.
     bool canPatchHostWrite(const GsPageSet &pages) const;
@@ -189,6 +239,10 @@ public:
     // Add only pages whose requested CT32 words are not already CPU-current.
     void markReadPagesCt32(GsPageSet &pages, uint32_t base, uint32_t bw,
                            const GsRegion &region) const;
+    // CT24 reads need only colour: add the pages that markReadPagesCt32 would, minus those whose
+    // colour local memory already holds (m_cpuRgbPages).
+    void markReadPagesCt24(GsPageSet &pages, uint32_t base, uint32_t bw,
+                           const GsRegion &region) const;
     // Add only pages whose requested T8/T4 blocks are not already CPU-current.
     void markReadPagesIndexed(GsPageSet &pages, uint32_t base, uint32_t bw,
                               uint32_t psm, const GsRegion &region) const;
@@ -199,6 +253,12 @@ public:
     // does not, i.e. reading those pages would need a resolve first.
     bool ownsAny(const GsPageSet &pages) const;
     bool ownsPage(uint32_t page) const;
+    // A GPU local copy wrote these pages: the texels the GPU holds there were copied from
+    // elsewhere in local memory, so local memory does not hold their content while the GPU
+    // owns them. Cleared once no surface owns a page any more (see pruneLocalCopies).
+    void markLocalCopy(const GsPageSet &pages) { m_localCopyPages |= pages; }
+    // True when a page of `pages` that some surface owns was written by a local copy.
+    bool ownsLocalCopy(const GsPageSet &pages) const;
     // If a native whole-page CT32 surface with matching `requiredScale` owns `page`,
     // returns it and writes the page's GS-space top-left pixel coordinates in that surface.
     GsSurface *findOwnedCt32Page(uint32_t page, uint32_t requiredScale,
@@ -244,7 +304,10 @@ public:
     // Not const: a surface whose local memory moved on underneath is brought up
     // to date here rather than being rejected, since a partial upload beats
     // resolving it and rebuilding a texture from the result.
-    GsSurface *findSampleSource(uint32_t base, uint32_t psm, uint32_t bufferWidth);
+    // `heldSampled` are the pages the reader will sample; a candidate that holds any of them
+    // as heldPages is brought up to date too, since its own pages are what is read.
+    GsSurface *findSampleSource(uint32_t base, uint32_t psm, uint32_t bufferWidth,
+                                const GsPageSet &heldSampled);
 
     // The first surface findSampleSource would consider, without bringing it
     // up to date. With no CPU patches or pending upload, it is what that
@@ -261,6 +324,9 @@ public:
     void setBeforeStandaloneSubmit(std::function<bool(std::string &)> hook) {
         m_beforeStandaloneSubmit = std::move(hook);
     }
+    // Called before a surface is recreated at a larger size: draws still queued into the
+    // old texture were built for its extent, so they have to be recorded first.
+    void setBeforeGrow(std::function<bool(std::string &)> hook) { m_beforeGrow = std::move(hook); }
 
 private:
     struct ResolveItem {
@@ -271,13 +337,22 @@ private:
         bool markNeedsUpload = false;
     };
 
+    // `tag` and `pages` only feed the trace; they change nothing when it is off.
     bool resolveItems(const std::vector<ResolveItem> &items,
                       ResolveCaller caller,
-                      std::string &error);
+                      std::string &error,
+                      const GsResolveTag *tag = nullptr,
+                      const GsPageSet *pages = nullptr);
+    bool resolveItemsWork(const std::vector<ResolveItem> &items,
+                          ResolveCaller caller,
+                          std::string &error);
     bool recordUploadPlan(const std::vector<GsSurface *> &surfaces,
                           SDL_GPUCommandBuffer *commands,
                           bool includeNeedsUpload,
                           std::string &error);
+    // Applies a surface's rgb-only patches (and removes them) by a masked local copy from
+    // local memory's words; the alpha in the texture is kept.
+    bool recordRgbPatches(GsSurface &surface, SDL_GPUCommandBuffer *commands, std::string &error);
     bool resolveSurfaces(const std::vector<GsSurface *> &surfaces, std::string &error);
     bool ensureDownloadBuffer(size_t bytes, std::string &error);
     bool ensureUploadBuffer(size_t bytes, std::string &error);
@@ -304,15 +379,39 @@ private:
         return !m_beforeStandaloneSubmit || m_beforeStandaloneSubmit(error);
     }
 
+    // The pages owned by the colour surfaces that ownsAny() counts.
+    GsPageSet gpuOwnedPages() const;
+    // Drops the local-copy marks of pages no surface owns: those are back in local memory.
+    void pruneLocalCopies();
+    // The pages of `surface` that `region` touches and another surface owns on the GPU.
+    // Only whole-page CT32 surfaces track them; any other surface gets none.
+    GsPageSet heldElsewhere(const GsSurface &surface, const GsRegion &region) const;
+    // Ends an upload of `surface`: the pages its region has held elsewhere become heldPages,
+    // and the region is current.
+    void finishUpload(GsSurface &surface);
+    // Moves the heldPages that no surface owns any more into the surface's upload.
+    void settleHeldPages();
+
     SdlGpuDevice &m_device;
     GsVram &m_vram;
     uint32_t m_scale = 1u;
     bool m_timingEnabled = false;
     std::function<bool(std::string &)> m_beforeStandaloneSubmit;
+    std::function<bool(std::string &)> m_beforeGrow;
     std::vector<std::unique_ptr<GsSurface>> m_surfaces;
     std::vector<uint8_t> m_staging;
     struct CpuWords { uint64_t generation = 0u; uint64_t mask = 0u; };
     std::array<uint64_t, kGsPageCount> m_pageGeneration{};
+    // Pages a local copy wrote. Every owned page a local copy wrote is in it; a page no surface
+    // owns any more may linger until pruneLocalCopies, which only costs a read.
+    GsPageSet m_localCopyPages{};
+    // Pages a draw, clear or local copy wrote to a CT32 target, so their high byte may be on
+    // the GPU alone. Pruned to the GPU-owned pages after each resolve or invalidation.
+    GsPageSet m_gpuAlphaPages{};
+    // GPU-owned pages whose colour local memory holds current while the GPU keeps their alpha:
+    // a CT24 host write covered them whole and kept the alpha (see invalidate). A draw over a
+    // page clears it, and it is pruned to the GPU-owned pages like the others.
+    GsPageSet m_cpuRgbPages{};
     std::array<CpuWords, kGsVramBytes / 256u> m_cpuWords{};
     SDL_GPUTransferBuffer *m_upload = nullptr;
     uint32_t m_uploadCapacity = 0u;
@@ -325,6 +424,13 @@ private:
     SDL_GPUTexture *m_refreshStaging = nullptr;
     uint32_t m_refreshStagingWidth = 0u;
     uint32_t m_refreshStagingHeight = 0u;
+    // Local memory's words for an rgb-only patch, at native size, and the upload they come by.
+    SDL_GPUTexture *m_rgbSource = nullptr;
+    uint32_t m_rgbSourceWidth = 0u;
+    uint32_t m_rgbSourceHeight = 0u;
+    SDL_GPUTransferBuffer *m_rgbUpload = nullptr;
+    uint32_t m_rgbUploadCapacity = 0u;
+    uint32_t m_rgbUploadCursor = 0u;
     std::vector<uint32_t> m_patchRow;
     std::vector<uint32_t> m_patchWide;
     const GsSurface *m_lastCleanColorView = nullptr;

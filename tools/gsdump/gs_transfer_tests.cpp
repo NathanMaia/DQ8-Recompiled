@@ -260,6 +260,29 @@ bool ct24CarryCase() {
     return true;
 }
 
+// GSCpuBackend takes a CT24 image in two payloads, the first 112 bytes: 37 whole
+// pixels and one byte of the 38th. The second payload opens with that pixel's
+// tail, which must be carried across the boundary as the engine does, not
+// dropped and read as the start of the next pixel.
+bool cpuSplitUploadCase() {
+    constexpr uint32_t kWidth = 128u;
+    constexpr uint32_t kHeight = 128u;
+    constexpr size_t kPayloadBytes = (static_cast<size_t>(kWidth) * kHeight * 24u) / 8u;
+    constexpr size_t kFirstSlice = 112u;
+
+    Harness harness(0x88u);
+    harness.begin(makeTransfer(0u, 112u << 5u, 2u, GS_PSM_CT24, 0u, 0u, kWidth, kHeight));
+    const std::vector<uint8_t> payload = makePayload(kPayloadBytes, 0x88u);
+    const size_t slices[] = {kFirstSlice, kPayloadBytes - kFirstSlice};
+    size_t offset = 0u;
+    for (size_t count : slices) {
+        harness.cpu.UploadImage(payload.data() + offset, static_cast<uint32_t>(count));
+        harness.engine.upload(payload.data() + offset, static_cast<uint32_t>(count));
+        offset += count;
+    }
+    return harness.compare("CT24 split upload 112+49040");
+}
+
 bool localToLocalCase() {
     uint32_t salt = 0x22u;
     // All four TRXPOS.DIR scan orders, over rectangles that overlap.
@@ -427,8 +450,8 @@ bool offsetPageMarkingCase() {
 
 int main() {
     if (!hostToLocalCase() || !hostToLocalChunkedCase() || !payloadCarryCase() ||
-        !ct24CarryCase() || !localToLocalCase() || !localToHostCase() ||
-        !pageMarkingCase() || !offsetPageMarkingCase())
+        !ct24CarryCase() || !cpuSplitUploadCase() || !localToLocalCase() ||
+        !localToHostCase() || !pageMarkingCase() || !offsetPageMarkingCase())
         return 1;
     std::printf("PASS: GS transfer engine matches the CPU oracle\n");
     return 0;

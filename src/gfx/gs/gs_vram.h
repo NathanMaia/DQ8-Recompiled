@@ -55,7 +55,10 @@ void gsMarkPages(GsPageSet &pages,
 
 // The pages a rectangle writes completely, so none of their old contents
 // survive it. A subset of gsMarkPages; empty where page cells do not tile the
-// buffer exactly.
+// buffer exactly. Never marks anything for the excluded PSMs T8H, T4HL, T4HH and
+// Z24, which write only part of each word (T8H the high byte, T4HL and T4HH
+// their four index bits, Z24 the low 24 bits), so the rest of a page keeps its
+// old contents.
 void gsMarkCoveredPages(GsPageSet &pages,
                         uint32_t baseBlock,
                         uint32_t bufferWidth,

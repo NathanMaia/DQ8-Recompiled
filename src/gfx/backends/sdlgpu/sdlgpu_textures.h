@@ -80,7 +80,8 @@ struct GsTextureCacheStats {
     // Textures sourced from a region a render target owns. Correct, but the
     // resolve costs the extra detail a scaled target holds.
     uint64_t renderTargetSources = 0u;
-    // Of those, 8-bit indexed ones built on the GPU from the target itself.
+    // Of those, indexed ones (8-bit, or 4-bit where the CPU would read back)
+    // built on the GPU from the target itself.
     uint64_t expandedFromTargets = 0u;
     uint64_t hashCacheHits = 0u;
     uint64_t expandNanos = 0u;
@@ -192,6 +193,16 @@ public:
     bool readRgbaRegion(const GSDrawState &state, const GsRegion &rect,
                         std::vector<uint8_t> &rgba, std::string &error);
 
+    // For the HD texture pack: true when `rect` of the T8 or T4 texture the draw state reads
+    // has texels the GPU owns, which a resolve would bring back to local memory. `localCopied`
+    // says whether one of those pages was written by a GPU local copy. False for other formats.
+    bool gpuOwnsTexels(const GSDrawState &state, const GsRegion &rect, bool &localCopied);
+    // For the HD texture pack: readRgbaRegion without the resolve of the texels. Only the
+    // palette is resolved; the texels are expanded as local memory holds them. For a region the
+    // GPU owns, that is the content before its draws, so the key taken from it is provisional.
+    bool readRgbaRegionLocal(const GSDrawState &state, const GsRegion &rect,
+                             std::vector<uint8_t> &rgba, std::string &error);
+
     // For the HD texture pack: the tile hashes (see Entry::tiles) of the 16-aligned
     // `rect` of the texture the draw state reads, in row order, as the texture the last
     // acquire() returned holds them. Known fills `hashes`; Unknown means the texture has
@@ -261,11 +272,15 @@ private:
                              GsRegion &outDeferred) const;
     // Pages a palette read needs current in local memory.
     void markClutReads(const GsTextureKey &key, GsPageSet &pages) const;
-    // An 8-bit indexed texture whose texels a native CT32 target holds is
-    // built on the GPU from that target rather than read back; `handled`
-    // stays false when the texture is not one of those.
-    bool expandFromTarget(const GsTextureKey &key, Entry &entry, GsRegion region, bool &handled,
-                          std::string &error);
+    // An indexed texture whose texels a native CT32 target holds is built on
+    // the GPU from that target rather than read back; `handled` stays false
+    // when the texture is not one of those. A 4-bit texture takes that route
+    // only where the CPU path for `region` would read the target back.
+    bool expandFromTarget(const GsTextureKey &key, Entry &entry, GsRegion region,
+                          const GsRegion *sampledRegion, bool &handled, std::string &error);
+    // Whether the CPU path for `region` would read owned pages back from a target.
+    bool cpuPathResolves(const GsTextureKey &key, const GsRegion &region,
+                         const GsRegion *sampledRegion) const;
     // Fills m_clutRgba with the texture's palette as final RGBA.
     void buildPalette(const GsTextureKey &key);
     void checkAgainstCpu(const GsTextureKey &key, Entry &entry, const GsRegion &region);
@@ -385,6 +400,8 @@ private:
     uint32_t m_batchUploadCursor = 0u;
     bool m_deferredUploads = false;
     bool m_timingEnabled = false;
+    // What the resolves being made now are for, under DQ8_GFX_TRACE_RESOLVES.
+    const char *m_traceOrigin = nullptr;
 
     std::array<std::vector<Entry *>, kGsPageCount> m_texelPageEntries;
     std::array<std::vector<Entry *>, kGsPageCount> m_clutPageEntries;

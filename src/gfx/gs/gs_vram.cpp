@@ -177,6 +177,13 @@ void gsMarkCoveredPages(GsPageSet &pages,
                         uint32_t height,
                         uint32_t x,
                         uint32_t y) {
+    // T8H, T4HL and T4HH write only the bits of each word that their index
+    // occupies, and Z24 only its low 24 bits. The rest of a page keeps its old
+    // contents, so none of these covers a page whole: a GPU-owned colour page
+    // under such an upload must still be resolved, not handed over unseen.
+    const uint32_t p = psm & 0x3fu;
+    if (p == GS_PSM_T8H || p == GS_PSM_T4HL || p == GS_PSM_T4HH || p == GS_PSM_Z24)
+        return;
     const GsPageExtent extent = gsPageExtent(psm);
     const uint32_t pixelsPerRow = std::max<uint32_t>(bufferWidth, 1u) * 64u;
     // Only where page cells tile the buffer exactly; anything else covers

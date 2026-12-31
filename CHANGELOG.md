@@ -4,6 +4,18 @@ Changes to this fork, in plain language. [Português abaixo](#português).
 
 This project is a modified fork of [Sinan-Karakaya/DQ8-Recompiled](https://github.com/Sinan-Karakaya/DQ8-Recompiled), which did the original work of running the game natively on a computer. It is free and non-commercial, contains nothing from the game, and is not affiliated with Square Enix or Level-5.
 
+## 2026-12-31
+
+After updating, press **Build again** in the launcher. It takes about as long as the first build.
+
+### Smoother
+- A boss fight no longer slows down during some character attacks at high resolution.
+- The game pauses less often to prepare textures and HD art.
+- Some cutscenes now take less work to draw.
+
+### Fixed
+- Several rare picture errors, where part of the screen could show an outdated image, lose something that had been drawn or show the wrong texture. Most were found by automated tests rather than during play.
+
 ## 2026-12-30
 
 After updating, press **Build again** in the launcher. It takes about as long as the first build.
@@ -40,6 +52,18 @@ After updating, press **Build again** in the launcher. It takes about as long as
 ## Português
 
 Este projeto é um fork modificado de [Sinan-Karakaya/DQ8-Recompiled](https://github.com/Sinan-Karakaya/DQ8-Recompiled), autor do trabalho original de rodar o jogo nativamente no computador. É gratuito, sem fins lucrativos, não contém nada do jogo e não tem vínculo com a Square Enix ou a Level-5.
+
+### 2026-12-31
+
+Depois de atualizar, aperte **Build again** no launcher. Leva mais ou menos o mesmo tempo da primeira compilação.
+
+**Mais fluidez**
+- Uma luta contra chefe não fica mais lenta durante alguns ataques dos personagens em resolução alta.
+- O jogo faz menos pausas para preparar texturas e a arte HD.
+- Algumas cutscenes agora dão menos trabalho para desenhar.
+
+**Correções**
+- Vários erros raros de imagem, em que parte da tela podia mostrar uma imagem antiga, perder algo que já tinha sido desenhado ou exibir a textura errada. A maioria foi encontrada por testes automáticos, e não durante o jogo.
 
 ### 2026-12-30
 

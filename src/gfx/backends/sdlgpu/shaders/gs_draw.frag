@@ -102,6 +102,29 @@ int wrapAxis(int texel, uint mode, int size, int regionMin, int regionMax) {
 // plane separate. Negative when unused.
 vec2 g_plane = vec2(-1.0);
 
+// TEXA expansion of a live CT24/CT16 render target (misc.z: 1 = CT24, 2 = CT16;
+// misc.w = TA0 | TA1 << 8 | AEM << 16). Texture-cache textures are expanded on the
+// CPU already, so only the texels of a live target come through here.
+vec4 expandLiveTexel(vec4 color) {
+    const uint format = uint(params.misc.z);
+    uvec4 raw = uvec4(round(color * 255.0));
+    const uint texa = uint(params.misc.w);
+    const bool alphaBit = format == 2u && raw.a >= 128u;
+    if (format == 2u)
+        raw.rgb = (raw.rgb >> 3u) << 3u;
+    const bool transparent = !alphaBit && (texa & 65536u) != 0u &&
+                             all(equal(raw.rgb, uvec3(0u)));
+    raw.a = transparent ? 0u : alphaBit ? ((texa >> 8u) & 255u) : (texa & 255u);
+    return vec4(raw) / 255.0;
+}
+
+// One physical texel of the bound texture, clamped to `bound` (its physical extent),
+// after the live-target expansion when misc.z is set.
+vec4 fetchPhysicalTexel(ivec2 physical, ivec2 bound) {
+    const vec4 color = texelFetch(gsTexture, clamp(physical, ivec2(0), bound), 0);
+    return uint(params.misc.z) != 0u ? expandLiveTexel(color) : color;
+}
+
 vec4 fetchTexelAt(ivec2 texel, vec2 subTexel, ivec2 texDim) {
     const ivec2 size = ivec2(params.textureSize.xy);
     const uint wrapU = params.control.w & 3u;
@@ -120,20 +143,7 @@ vec4 fetchTexelAt(ivec2 texel, vec2 subTexel, ivec2 texDim) {
     // GS's last sample may reach a texel beyond the target, which the CPU
     // side does not pad when the GS itself never reads it.
     const ivec2 bound = min(size * scale, texDim) - 1;
-    vec4 color = texelFetch(gsTexture, clamp(physical, ivec2(0), bound), 0);
-    const uint format = uint(params.misc.z);
-    if (format != 0u) {
-        uvec4 raw = uvec4(round(color * 255.0));
-        const uint texa = uint(params.misc.w);
-        const bool alphaBit = format == 2u && raw.a >= 128u;
-        if (format == 2u)
-            raw.rgb = (raw.rgb >> 3u) << 3u;
-        const bool transparent = !alphaBit && (texa & 65536u) != 0u &&
-                                 all(equal(raw.rgb, uvec3(0u)));
-        raw.a = transparent ? 0u : alphaBit ? ((texa >> 8u) & 255u) : (texa & 255u);
-        color = vec4(raw) / 255.0;
-    }
-    return color;
+    return fetchPhysicalTexel(physical, bound);
 }
 
 vec4 fetchTexel(ivec2 texel, ivec2 texDim) {
@@ -751,14 +761,18 @@ vec4 sampleTexture() {
         const ivec2 first = ivec2(floor(physical));
         const vec2 weight = physical - vec2(first);
         const ivec2 scaledSize = ivec2(params.textureSize.xy) * sourceScale;
-        if (uint(params.misc.z) == 0u && (params.control.x & FLAG_HD_HUD_CLAMP) == 0u &&
+        // Fast taps: the four physical texels lie inside the texture and the wrap is
+        // REPEAT or CLAMP (the region modes stay on the general path). Each tap goes
+        // through fetchPhysicalTexel, so a live CT24/CT16 target is expanded per tap,
+        // as the general path does.
+        if ((params.control.x & FLAG_HD_HUD_CLAMP) == 0u &&
             ((params.control.w & 2u) == 0u) && ((params.control.w & 8u) == 0u) &&
             all(greaterThanEqual(first, ivec2(0))) && all(lessThan(first + 1, scaledSize))) {
             const ivec2 bound = min(scaledSize, texDim) - 1;
-            const vec4 c00 = texelFetch(gsTexture, clamp(first, ivec2(0), bound), 0);
-            const vec4 c10 = texelFetch(gsTexture, clamp(first + ivec2(1, 0), ivec2(0), bound), 0);
-            const vec4 c01 = texelFetch(gsTexture, clamp(first + ivec2(0, 1), ivec2(0), bound), 0);
-            const vec4 c11 = texelFetch(gsTexture, clamp(first + ivec2(1, 1), ivec2(0), bound), 0);
+            const vec4 c00 = fetchPhysicalTexel(first, bound);
+            const vec4 c10 = fetchPhysicalTexel(first + ivec2(1, 0), bound);
+            const vec4 c01 = fetchPhysicalTexel(first + ivec2(0, 1), bound);
+            const vec4 c11 = fetchPhysicalTexel(first + ivec2(1, 1), bound);
             return mix(mix(c00, c10, weight.x), mix(c01, c11, weight.x), weight.y);
         }
         // HD HUD sprite: a tap past its texel rectangle takes the edge HD texel,

@@ -125,6 +125,11 @@ public:
     bool find(const GsTexturePackCell &cell, uint64_t key, SDL_GPUTexture *&texture,
               uint32_t &scale, std::string &error);
 
+    // True unless find() would certainly return null for `cell` with `key` for want of a PNG:
+    // a PNG is there, or is not looked at yet, or was refused. It makes the record find() makes,
+    // and decodes and uploads nothing. False also with no index or no folder.
+    bool hasReplacement(const GsTexturePackCell &cell, uint64_t key);
+
     // Writes the RGBA8 texels of a declared region (cell.rect, alpha on the GS scale) as
     // <captureFolder>/<group>/<key>_<w>x<h>.png, once per key and never over an existing
     // file. False with `error` set when the write fails.
@@ -199,6 +204,8 @@ private:
     // Sizes the record's PNG from its header: the bytes a decode reserves, in `reserved`.
     // False, with the record Failed and counted, when the PNG is not a size the region
     // takes, or its texels would not fit the cache or the decode budget.
+    // Looks for the PNG of a record that has not been looked at: Wanted when it is there, else Missing.
+    void classify(Record &record, const GsTexturePackCell &cell, uint64_t key);
     bool admit(Record &record, uint64_t &reserved);
     void loaderMain();
     void startLoader();

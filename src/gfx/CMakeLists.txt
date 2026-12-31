@@ -183,6 +183,9 @@ if(DQ8_GFX_SDL_TARGET)
         SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_index8.frag"
         STAGE frag SYMBOL kGsIndex8FragSpirv)
     dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING
+        SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_index4.frag"
+        STAGE frag SYMBOL kGsIndex4FragSpirv)
+    dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING
         SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_local_copy.frag"
         STAGE frag SYMBOL kGsLocalCopyFragSpirv)
     dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING

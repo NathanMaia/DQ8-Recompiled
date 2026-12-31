@@ -12,6 +12,7 @@
 #include <fstream>
 #include <filesystem>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -106,6 +107,7 @@ void settingsRoundTrip() {
     settings.pauseInBackground = true;
     settings.hideIdleCursor = false;
     settings.debugHotkeys = true;
+    settings.debugSavestates = true;
     settings.fastForwardSpeed = 0.0f;
 
     const std::string text = ui::serializeSettings(settings);
@@ -376,6 +378,74 @@ void hideEdgeBorderSetting() {
     require(parsed.display.hideEdgeBorder, "an unreadable hide_edge_border keeps the value it had");
     ui::parseSettings("[display]\nhide_edge_border = 0\n", parsed);
     require(!parsed.display.hideEdgeBorder, "hide_edge_border = 0 turns it off");
+}
+
+// The savestate option is off by default and written as debug_savestates = 1 only when on. It survives a save and
+// a load, a value that cannot be read keeps the one it had, and 0 turns it off. It is offered only with the debug
+// hotkeys, so wantsSavestates needs both.
+void debugSavestatesSetting() {
+    const ui::Settings defaults;
+    require(!defaults.debugSavestates, "debug_savestates defaults to off");
+    require(ui::serializeSettings(defaults).find("debug_savestates") == std::string::npos,
+            "debug_savestates is not written while it is off");
+    const auto folder = std::filesystem::temp_directory_path() / "dq8-ui-tests";
+    const std::string path = (folder / "settings.ini").string();
+    ui::Settings settings;
+    settings.debugSavestates = true;
+    const std::string text = ui::serializeSettings(settings);
+    require(text.find("\ndebug_savestates = 1\n") != std::string::npos, "debug_savestates is written as 1: " + text);
+    require(ui::saveSettings(path, settings), "settings save with debug_savestates");
+    ui::Settings loaded;
+    require(ui::loadSettings(path, loaded) && loaded.debugSavestates,
+            "debug_savestates = 1 survives a save and a load");
+    std::error_code error;
+    std::filesystem::remove_all(folder, error);
+
+    // Each readable value starts from the opposite of the value it should give, so a read that does nothing fails.
+    // An unreadable value starts from the value it should keep, so it fails if the read changes that value.
+    ui::Settings parsed;
+    ui::parseSettings("[interface]\ndebug_savestates = 1\n", parsed);
+    require(parsed.debugSavestates, "debug_savestates = 1 is read from [interface]");
+    ui::parseSettings("[interface]\ndebug_savestates = sideways\n", parsed);
+    require(parsed.debugSavestates, "an unreadable debug_savestates keeps the value it had when on");
+    ui::parseSettings("[interface]\ndebug_savestates = 0\n", parsed);
+    require(!parsed.debugSavestates, "debug_savestates = 0 turns it off");
+    ui::parseSettings("[interface]\ndebug_savestates = sideways\n", parsed);
+    require(!parsed.debugSavestates, "an unreadable debug_savestates keeps the value it had when off");
+
+    ui::Settings both;
+    both.debugHotkeys = true;
+    both.debugSavestates = true;
+    require(ui::wantsSavestates(both), "the savestate option is offered with the debug hotkeys on");
+    ui::Settings hotkeysOnly;
+    hotkeysOnly.debugHotkeys = true;
+    require(!ui::wantsSavestates(hotkeysOnly), "no savestate option without debug_savestates");
+    ui::Settings savestatesOnly;
+    savestatesOnly.debugSavestates = true;
+    require(!ui::wantsSavestates(savestatesOnly), "no savestate option without the debug hotkeys");
+    require(!ui::wantsSavestates(defaults), "no savestate option by default");
+}
+
+// A command-line choice (--enable/--disable-savestates, --load-state) decides savestates whatever the menu's option
+// says, and without one the option decides. The restart warning follows the savestates in effect: a command-line
+// choice holds for the whole run, so changing the option under it asks for no restart.
+void savestateChoice() {
+    ui::Settings off;
+    ui::Settings on;
+    on.debugHotkeys = true;
+    on.debugSavestates = true;
+    require(!ui::resolveSavestates(std::nullopt, off), "without a command line the option decides: off");
+    require(ui::resolveSavestates(std::nullopt, on), "without a command line the option decides: on");
+    require(ui::resolveSavestates(true, off), "--enable-savestates wins over an option that is off");
+    require(!ui::resolveSavestates(false, on), "--disable-savestates wins over an option that is on");
+
+    // A session that started with savestates off asks for a restart only when the option turns them on.
+    require(ui::savestatesRestartNeeded(std::nullopt, on, false), "the menu turning savestates on asks for a restart");
+    require(!ui::savestatesRestartNeeded(std::nullopt, off, false), "an unchanged option asks for no restart");
+    require(ui::savestatesRestartNeeded(std::nullopt, off, true), "the menu turning savestates off asks for a restart");
+    // The command line set the value the session started with, so the option changing under it asks for nothing.
+    require(!ui::savestatesRestartNeeded(true, off, true), "--enable-savestates: the option changing asks no restart");
+    require(!ui::savestatesRestartNeeded(false, on, false), "--disable-savestates: the option changing asks no restart");
 }
 
 // The button art is saved and read with the other settings. Each name is written
@@ -1811,6 +1881,8 @@ int main(int argc, char **argv) try {
     hdFontSetting();
     hdTexturesSetting();
     hideEdgeBorderSetting();
+    debugSavestatesSetting();
+    savestateChoice();
     buttonIcons();
     buttonIconChoice();
     controllerUse();

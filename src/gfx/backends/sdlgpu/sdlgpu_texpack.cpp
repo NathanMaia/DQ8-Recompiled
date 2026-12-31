@@ -145,16 +145,8 @@ bool SdlGpuTexturePack::find(const GsTexturePackCell &cell, uint64_t key, SDL_GP
         return true;
     const std::string name = recordName(cell.group, key);
     Record &record = m_records[name];
-    if (record.state == State::Unknown) {
-        record.group = cell.group;
-        record.key = key;
-        record.path = gsTexturePackPngPath(m_folder, cell.group, key);
-        record.regionWidth = cell.rect.width();
-        record.regionHeight = cell.rect.height();
-        std::error_code ec;
-        const bool present = std::filesystem::is_regular_file(record.path, ec);
-        record.state = present ? State::Wanted : State::Missing;
-    }
+    if (record.state == State::Unknown)
+        classify(record, cell, key);
     if (record.state == State::Wanted) {
         uint64_t reserved = 0u;
         // A refused record is Failed here, and the original stays.
@@ -180,6 +172,27 @@ bool SdlGpuTexturePack::find(const GsTexturePackCell &cell, uint64_t key, SDL_GP
         scale = record.scale;
     }
     return true;
+}
+
+void SdlGpuTexturePack::classify(Record &record, const GsTexturePackCell &cell, uint64_t key) {
+    record.group = cell.group;
+    record.key = key;
+    record.path = gsTexturePackPngPath(m_folder, cell.group, key);
+    record.regionWidth = cell.rect.width();
+    record.regionHeight = cell.rect.height();
+    std::error_code ec;
+    const bool present = std::filesystem::is_regular_file(record.path, ec);
+    record.state = present ? State::Wanted : State::Missing;
+}
+
+bool SdlGpuTexturePack::hasReplacement(const GsTexturePackCell &cell, uint64_t key) {
+    if (!m_indexLoaded || m_folder.empty())
+        return false;
+    Record &record = m_records[recordName(cell.group, key)];
+    if (record.state == State::Unknown)
+        classify(record, cell, key);
+    // Missing is the only state with no PNG behind it; a refused, queued or ready one is kept.
+    return record.state != State::Missing;
 }
 
 bool SdlGpuTexturePack::admit(Record &record, uint64_t &reserved) {

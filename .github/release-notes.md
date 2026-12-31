@@ -2,10 +2,8 @@ Built from @COMMIT@ on `main`.
 
 ## What's New
 
-- **Faster on Windows:** the game now uses AVX2 when your processor has it. A heavy scene went from 21–25 to about 30 fps on a test PC.
-- **Fixed** characters vanishing in some cutscenes.
-- **Fixed** a rare gap in the background of the game's windows.
-- **Better bug reports:** `dq8.log` now records hardware and performance. It stays on your computer.
+- **Smoother:** a boss fight no longer slows down during some attacks at high resolution, with fewer pauses for textures and HD art.
+- **Fixed** several rare picture errors, such as parts of the screen showing an outdated image or the wrong texture.
 - **Updating:** open the new launcher and press **Build again**. It takes about as long as the first build.
 - **No Mac download:** use release `aa84ff2` or `4c101fc` (Intel only), or build from source.
 

@@ -5,6 +5,7 @@
 #include "gs_draw.frag.aniso.spv.h"
 #include "gs_draw.vert.spv.h"
 #include "gs_feedback_blur.frag.spv.h"
+#include "gs_index4.frag.spv.h"
 #include "gs_index8.frag.spv.h"
 #include "gs_local_copy.frag.spv.h"
 #include "gs_reinterpret.frag.spv.h"
@@ -16,12 +17,14 @@
 #include "gs_draw.frag.fetch.msl.h"
 #include "gs_draw.vert.msl.h"
 #include "gs_feedback_blur.frag.msl.h"
+#include "gs_index4.frag.msl.h"
 #include "gs_index8.frag.msl.h"
 #include "gs_local_copy.frag.msl.h"
 #include "gs_reinterpret.frag.msl.h"
 #include "gs_reinterpret.vert.msl.h"
 #endif
 #include "runtime/gs/ps2_gs_psmct32.h"
+#include "runtime/gs/ps2_gs_psmt4.h"
 #include "runtime/gs/ps2_gs_psmt8.h"
 
 #include <algorithm>
@@ -897,6 +900,10 @@ bool SdlGpuDevice::createIndex8(std::string &error) {
     fragmentInfo.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
     fragmentInfo.num_samplers = 3u;
     fragmentInfo.num_uniform_buffers = 1u;
+    // The PSMT4 fragment shader differs from the PSMT8 one only in its code.
+    SDL_GPUShaderCreateInfo fourBitFragmentInfo = fragmentInfo;
+    fourBitFragmentInfo.code = reinterpret_cast<const uint8_t *>(kGsIndex4FragSpirv);
+    fourBitFragmentInfo.code_size = sizeof(kGsIndex4FragSpirv);
 #ifdef DQ8_GFX_HAS_MSL
     if ((SDL_GetGPUShaderFormats(m_device) & SDL_GPU_SHADERFORMAT_MSL) != 0) {
         vertexInfo.code = reinterpret_cast<const uint8_t *>(kGsReinterpretVertSpirvMsl);
@@ -907,6 +914,10 @@ bool SdlGpuDevice::createIndex8(std::string &error) {
         fragmentInfo.code_size = sizeof(kGsIndex8FragSpirvMsl);
         fragmentInfo.entrypoint = "main0";
         fragmentInfo.format = SDL_GPU_SHADERFORMAT_MSL;
+        fourBitFragmentInfo.code = reinterpret_cast<const uint8_t *>(kGsIndex4FragSpirvMsl);
+        fourBitFragmentInfo.code_size = sizeof(kGsIndex4FragSpirvMsl);
+        fourBitFragmentInfo.entrypoint = "main0";
+        fourBitFragmentInfo.format = SDL_GPU_SHADERFORMAT_MSL;
     }
 #endif
     SDL_GPUShader *vertex = SDL_CreateGPUShader(m_device, &vertexInfo);
@@ -917,6 +928,13 @@ bool SdlGpuDevice::createIndex8(std::string &error) {
     SDL_GPUShader *fragment = SDL_CreateGPUShader(m_device, &fragmentInfo);
     if (!fragment) {
         error = std::string("SDL_CreateGPUShader(index8 fragment): ") + SDL_GetError();
+        SDL_ReleaseGPUShader(m_device, vertex);
+        return false;
+    }
+    SDL_GPUShader *fourBitFragment = SDL_CreateGPUShader(m_device, &fourBitFragmentInfo);
+    if (!fourBitFragment) {
+        error = std::string("SDL_CreateGPUShader(index4 fragment): ") + SDL_GetError();
+        SDL_ReleaseGPUShader(m_device, fragment);
         SDL_ReleaseGPUShader(m_device, vertex);
         return false;
     }
@@ -932,6 +950,9 @@ bool SdlGpuDevice::createIndex8(std::string &error) {
     info.target_info.color_target_descriptions = &colorTarget;
     info.target_info.num_color_targets = 1u;
     m_index8Pipeline = SDL_CreateGPUGraphicsPipeline(m_device, &info);
+    info.fragment_shader = fourBitFragment;
+    m_index4Pipeline = SDL_CreateGPUGraphicsPipeline(m_device, &info);
+    SDL_ReleaseGPUShader(m_device, fourBitFragment);
     SDL_ReleaseGPUShader(m_device, fragment);
     SDL_ReleaseGPUShader(m_device, vertex);
     // Failing part-way leaves nothing behind, so the next texture tries again.
@@ -942,6 +963,11 @@ bool SdlGpuDevice::createIndex8(std::string &error) {
     };
     if (!m_index8Pipeline)
         return fail("SDL_CreateGPUGraphicsPipeline(index8)");
+    if (!m_index4Pipeline)
+        return fail("SDL_CreateGPUGraphicsPipeline(index4)");
+    // The PSMT8 placement is 128x64 texels and the PSMT4 one 128x128, 4 bytes each.
+    constexpr uint32_t kIndex8PlacementBytes = 128u * 64u * 4u;
+    constexpr uint32_t kIndex4PlacementBytes = 128u * 128u * 4u;
 
     SDL_GPUTextureCreateInfo texture{};
     texture.type = SDL_GPU_TEXTURETYPE_2D;
@@ -956,11 +982,14 @@ bool SdlGpuDevice::createIndex8(std::string &error) {
     texture.width = 128u;
     texture.height = 64u;
     m_index8Placement = SDL_CreateGPUTexture(m_device, &texture);
+    texture.height = 128u;
+    m_index4Placement = SDL_CreateGPUTexture(m_device, &texture);
+    // Both placements are staged in one upload: PSMT8 first, PSMT4 after it.
     SDL_GPUTransferBufferCreateInfo buffer{};
     buffer.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    buffer.size = 128u * 64u * 4u;
+    buffer.size = kIndex8PlacementBytes + kIndex4PlacementBytes;
     m_index8Upload = SDL_CreateGPUTransferBuffer(m_device, &buffer);
-    if (!m_index8Palette || !m_index8Placement || !m_index8Upload)
+    if (!m_index8Palette || !m_index8Placement || !m_index4Placement || !m_index8Upload)
         return fail("SDL_CreateGPU*(index8 resources)");
     m_index8UploadCapacity = buffer.size;
     m_index8UploadCursor = 0u;
@@ -985,6 +1014,21 @@ bool SdlGpuDevice::createIndex8(std::string &error) {
             out[3] = 0u;
         }
     }
+    // A PSMT4 texel is a nibble: nibble address n is byte n / 2, low nibble
+    // first, and the word is n / 8, so the pixel is the word's and the byte is
+    // (n / 2) & 3. B holds byte * 2 + nibble, which expands to the index.
+    uint8_t *mapped4 = mapped + kIndex8PlacementBytes;
+    for (uint32_t y = 0u; y < 128u; ++y) {
+        for (uint32_t x = 0u; x < 128u; ++x) {
+            const uint32_t nibble = GSPSMT4::addrPSMT4(0u, 2u, x, y);
+            const uint16_t pixel = wordPixel[nibble >> 3u];
+            uint8_t *out = mapped4 + (y * 128u + x) * 4u;
+            out[0] = static_cast<uint8_t>(pixel & 0xffu);
+            out[1] = static_cast<uint8_t>(pixel >> 8u);
+            out[2] = static_cast<uint8_t>((((nibble >> 1u) & 3u) << 1u) | (nibble & 1u));
+            out[3] = 0u;
+        }
+    }
     SDL_UnmapGPUTransferBuffer(m_device, m_index8Upload);
     SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(m_device);
     if (!commands)
@@ -1001,6 +1045,13 @@ bool SdlGpuDevice::createIndex8(std::string &error) {
     to.h = 64u;
     to.d = 1u;
     SDL_UploadToGPUTexture(copy, &from, &to, false);
+    const SDL_GPUTextureTransferInfo from4{m_index8Upload, kIndex8PlacementBytes, 128u, 128u};
+    SDL_GPUTextureRegion to4{};
+    to4.texture = m_index4Placement;
+    to4.w = 128u;
+    to4.h = 128u;
+    to4.d = 1u;
+    SDL_UploadToGPUTexture(copy, &from4, &to4, false);
     SDL_EndGPUCopyPass(copy);
     if (!SDL_SubmitGPUCommandBuffer(commands))
         return fail("SDL_SubmitGPUCommandBuffer(index8 placement)");
@@ -1010,14 +1061,19 @@ bool SdlGpuDevice::createIndex8(std::string &error) {
 void SdlGpuDevice::releaseIndex8() {
     if (m_index8Pipeline)
         SDL_ReleaseGPUGraphicsPipeline(m_device, m_index8Pipeline);
+    if (m_index4Pipeline)
+        SDL_ReleaseGPUGraphicsPipeline(m_device, m_index4Pipeline);
     if (m_index8Palette)
         SDL_ReleaseGPUTexture(m_device, m_index8Palette);
     if (m_index8Placement)
         SDL_ReleaseGPUTexture(m_device, m_index8Placement);
+    if (m_index4Placement)
+        SDL_ReleaseGPUTexture(m_device, m_index4Placement);
     if (m_index8Upload)
         SDL_ReleaseGPUTransferBuffer(m_device, m_index8Upload);
     m_index8Pipeline = nullptr;
-    m_index8Palette = m_index8Placement = nullptr;
+    m_index4Pipeline = nullptr;
+    m_index8Palette = m_index8Placement = m_index4Placement = nullptr;
     m_index8Upload = nullptr;
     m_index8UploadCapacity = 0u;
     m_index8UploadCursor = 0u;
@@ -1100,12 +1156,13 @@ bool SdlGpuDevice::recordExpandIndexed8Batch(SDL_GPUCommandBuffer *commands, con
             error = std::string("SDL_BeginGPURenderPass(index8): ") + SDL_GetError();
             return false;
         }
-        SDL_BindGPUGraphicsPipeline(pass, m_index8Pipeline);
+        SDL_BindGPUGraphicsPipeline(pass, item.fourBit ? m_index4Pipeline : m_index8Pipeline);
         const SDL_GPUViewport viewport{0.0f, 0.0f, float(item.width), float(item.height), 0.0f, 1.0f};
         SDL_SetGPUViewport(pass, &viewport);
         SDL_SetGPUScissor(pass, &item.region);
+        SDL_GPUTexture *placement = item.fourBit ? m_index4Placement : m_index8Placement;
         const SDL_GPUTextureSamplerBinding bindings[3] = {
-            {item.target, m_sampler}, {m_index8Palette, m_sampler}, {m_index8Placement, m_sampler}};
+            {item.target, m_sampler}, {m_index8Palette, m_sampler}, {placement, m_sampler}};
         SDL_BindGPUFragmentSamplers(pass, 0u, bindings, 3u);
         SDL_PushGPUFragmentUniformData(commands, 0u, item.pages.data(), sizeof(uint32_t) * item.pages.size());
         SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
@@ -1114,10 +1171,10 @@ bool SdlGpuDevice::recordExpandIndexed8Batch(SDL_GPUCommandBuffer *commands, con
     return true;
 }
 
-bool SdlGpuDevice::expandIndexed8(SDL_GPUTexture *target, const uint32_t *palette,
+bool SdlGpuDevice::expandIndexed8(SDL_GPUTexture *target, const uint32_t *palette, size_t paletteEntries,
                                   SDL_GPUTexture *destination, uint32_t width, uint32_t height,
                                   const SDL_Rect &region, const std::array<uint32_t, 4> &pages,
-                                  std::string &error) {
+                                  bool fourBit, std::string &error) {
     Index8Expand item{};
     item.target = target;
     item.destination = destination;
@@ -1125,7 +1182,10 @@ bool SdlGpuDevice::expandIndexed8(SDL_GPUTexture *target, const uint32_t *palett
     item.height = height;
     item.region = region;
     item.pages = pages;
-    std::memcpy(item.palette.data(), palette, sizeof(item.palette));
+    item.fourBit = fourBit;
+    // A 4-bit palette has 16 entries; the rest stays zero, never read.
+    std::memcpy(item.palette.data(), palette,
+                std::min(paletteEntries, item.palette.size()) * sizeof(uint32_t));
 
     SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(m_device);
     if (!commands) {
