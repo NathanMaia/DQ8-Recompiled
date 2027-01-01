@@ -10878,6 +10878,13 @@ bool anisoRenderTargetAlphaCase(Harness &harness) {
 
 // Runs every anisotropy case, so one failing case does not hide the others.
 bool runAnisoCases(Harness &harness) {
+#if defined(__aarch64__)
+    // The framebuffer-fetch path has no anisotropic shader, so there is nothing to test.
+    if (harness.gpu->driverName() == "metal" && !std::getenv("DQ8_GFX_DISABLE_FRAMEBUFFER_FETCH")) {
+        std::printf("anisotropic: skipped (framebuffer fetch)\n");
+        return true;
+    }
+#endif
     using Case = bool (*)(Harness &);
     const Case cases[] = {anisoGrazingCase, anisoScaleCase, anisoFrontalCase, anisoFstCase,
                           anisoTileCase, anisoWrapCase, anisoAlphaCase, anisoMidBatchCase,
