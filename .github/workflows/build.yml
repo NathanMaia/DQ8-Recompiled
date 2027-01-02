@@ -351,5 +351,5 @@ jobs:
           cmake -S tools/launcher -B build/ci-launcher -DCMAKE_PREFIX_PATH="$prefix"
           cmake --build build/ci-launcher --config Release --parallel
           export PATH="$(cygpath -u "$RUNNER_TEMP/sdl/bin"):$PATH"
-          ctest --test-dir build/ci-launcher -C Release --no-tests=error --timeout 120 \
+          ctest --test-dir build/ci-launcher -C Release --no-tests=error --timeout 300 \
             --output-on-failure

@@ -23,12 +23,12 @@ for folder in ("hdmovies", "hdtex", "mvi"):
 import chave  # noqa: E402
 import mvi_decrypt  # noqa: E402
 import pasta_filmes  # noqa: E402
-import trabalho  # noqa: E402
 
 try:
     import blocos  # noqa: E402
     import gerar_filmes  # noqa: E402
     import hdtex_upscale as hu  # noqa: E402
+    import trabalho  # noqa: E402
     HAVE_PILLOW = True
 except ImportError:  # Pillow missing: the block and generator tests are skipped
     HAVE_PILLOW = False
@@ -295,6 +295,7 @@ class CreditTests(unittest.TestCase):
             trab.finish("done")
 
 
+@unittest.skipUnless(HAVE_PILLOW, "Pillow is needed for the generator")
 class ArtStatusTests(unittest.TestCase):
     """The package generator's status and disk message must not change."""
 
@@ -656,6 +657,7 @@ class StopTests(FakeToolsCase):
         self.assertEqual(stuck, [])
 
 
+@unittest.skipUnless(HAVE_PILLOW, "Pillow is needed for the generator")
 class DiskTests(unittest.TestCase):
     def test_a_short_disk_is_seen_again_after_a_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -667,6 +669,7 @@ class DiskTests(unittest.TestCase):
             self.assertTrue(trab.disk_problem)
 
 
+@unittest.skipUnless(HAVE_PILLOW, "Pillow is needed for the generator")
 class InfoFileTests(unittest.TestCase):
     def test_an_info_file_that_is_not_text_is_ignored(self):
         with tempfile.TemporaryDirectory() as tmp:

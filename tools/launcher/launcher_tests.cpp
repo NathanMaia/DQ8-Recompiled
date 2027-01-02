@@ -3388,6 +3388,11 @@ int configureProbe(const std::string &repoText, const std::string &buildText) {
 void launcherLayoutTests();
 
 int main(int argc, char **argv) try {
+#if defined(_WIN32)
+    // Some tests start a stand-in game that is no program. Windows would show a dialog for it and wait for a
+    // click; this process and those it starts get the error instead.
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+#endif
     if (argc > 4 && std::strcmp(argv[1], "--pack-probe") == 0)
         return packProbe(argc, argv);
 #if defined(_WIN32)
