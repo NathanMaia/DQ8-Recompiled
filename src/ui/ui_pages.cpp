@@ -483,6 +483,68 @@ void Overlay::drawDisplayPage() {
         }
         endSettings();
     }
+
+    sectionHeader("CRT filter");
+    if (beginSettings("crt")) {
+        static constexpr const char *kCrtNames[] = {"Off", "Scanlines", "Mattias", "Hyllian", "NewPixie", "CRT-Consumer"};
+        static constexpr const char *kCrtHelp[] = {
+            "The PS2's own picture, with no CRT look.",
+            "Plain dark lines between the rows of pixels.",
+            "Glow, blur, colour fringes and scan lines, like an old TV.",
+            "Thin scan lines that keep the picture sharp.",
+            "Soft glow and scan lines.",
+            "A home TV: glow, a colour mask and scan lines."};
+        static_assert(std::size(kCrtHelp) == std::size(kCrtNames));
+        const int crtFilter = static_cast<int>(m_settings.display.crt.filter);
+        settingRow("Filter", kCrtHelp[crtFilter]);
+        if (ImGui::BeginCombo("##crtfilter", kCrtNames[crtFilter])) {
+            for (int index = 0; index < static_cast<int>(std::size(kCrtNames)); ++index)
+                if (ImGui::Selectable(kCrtNames[index], index == crtFilter)) {
+                    m_settings.display.crt.filter = static_cast<gfx::SdlGpuCrtFilter>(index);
+                    m_backend.setDisplayOptions(m_settings.display);
+                    markDirty();
+                }
+            ImGui::EndCombo();
+        }
+
+        // The rest only shows with a filter on.
+        if (m_settings.display.crt.filter != gfx::SdlGpuCrtFilter::Off) {
+            settingRow("Scanline strength", "How dark the lines are. 100% is the filter's own depth.");
+            if (ImGui::SliderInt("##crtscanlines", &m_settings.display.crt.scanlines, 0, 200, "%d%%",
+                                 ImGuiSliderFlags_AlwaysClamp)) {
+                m_backend.setDisplayOptions(m_settings.display);
+                markDirty();
+            }
+
+            settingRow("Brightness", "Overall brightness of the picture.");
+            if (ImGui::SliderInt("##crtbrightness", &m_settings.display.crt.brightness, 50, 150, "%d%%",
+                                 ImGuiSliderFlags_AlwaysClamp)) {
+                m_backend.setDisplayOptions(m_settings.display);
+                markDirty();
+            }
+
+            settingRow("Curvature", "Bends the picture like an old tube. 0% is flat.");
+            if (ImGui::SliderInt("##crtcurvature", &m_settings.display.crt.curvature, 0, 100, "%d%%",
+                                 ImGuiSliderFlags_AlwaysClamp)) {
+                m_backend.setDisplayOptions(m_settings.display);
+                markDirty();
+            }
+
+            settingRow("Lines", "Scan lines in the picture. More than the screen has room for fade out.");
+            if (ImGui::SliderInt("##crtlines", &m_settings.display.crt.lines, 144, 480, "%d",
+                                 ImGuiSliderFlags_AlwaysClamp)) {
+                m_backend.setDisplayOptions(m_settings.display);
+                markDirty();
+            }
+
+            settingRow("Animation", "Moving lines, noise and flicker. Only Scanlines, Mattias and NewPixie use it.");
+            if (toggle("crtanimation", &m_settings.display.crt.animation)) {
+                m_backend.setDisplayOptions(m_settings.display);
+                markDirty();
+            }
+        }
+        endSettings();
+    }
 }
 
 void Overlay::drawEnhancementsPage() {

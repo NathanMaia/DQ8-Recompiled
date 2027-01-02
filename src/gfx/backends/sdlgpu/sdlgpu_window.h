@@ -52,6 +52,26 @@ enum class SdlGpuAnisotropy : uint8_t {
     X16,
 };
 
+// The CRT look drawn over the picture; see sdlgpu_crt.h.
+enum class SdlGpuCrtFilter : uint8_t {
+    Off,
+    Scanlines,
+    Mattias,
+    Hyllian,
+    NewPixie,
+    Consumer,
+};
+
+struct SdlGpuCrtOptions {
+    SdlGpuCrtFilter filter = SdlGpuCrtFilter::Off;
+    int scanlines = 100;  // percent, 0..200; 100 is the filter's own depth
+    int brightness = 100; // percent, 50..150, in linear light
+    int curvature = 50;   // percent, 0..100; 50 is the original's preset, 0 is flat
+    int lines = 224;      // 144..480; the picture's virtual line count
+    bool animation = false;
+    bool operator==(const SdlGpuCrtOptions &) const = default;
+};
+
 struct SdlGpuDisplayOptions {
     SdlGpuAspect aspect = SdlGpuAspect::Auto;
     SdlGpuFilter filter = SdlGpuFilter::Sharp;
@@ -79,6 +99,8 @@ struct SdlGpuDisplayOptions {
     // Cuts the game's one-pixel black frame from each side of the picture (at the internal
     // scale) and stretches the rest over the same rectangle. Off is the PS2's own picture.
     bool hideEdgeBorder = false;
+    // The CRT look over the scaled picture. Off is the PS2's own picture.
+    SdlGpuCrtOptions crt;
     bool operator==(const SdlGpuDisplayOptions &) const = default;
 };
 

@@ -126,6 +126,7 @@ if(DQ8_GFX_SDL_TARGET)
 
     add_library(dq8_gfx_sdlgpu STATIC
         backends/sdlgpu/sdlgpu_backend.cpp
+        backends/sdlgpu/sdlgpu_crt.cpp
         backends/sdlgpu/sdlgpu_device.cpp
         backends/sdlgpu/sdlgpu_display.cpp
         backends/sdlgpu/sdlgpu_input.cpp
@@ -194,6 +195,31 @@ if(DQ8_GFX_SDL_TARGET)
     dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING
         SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_scalefx.frag"
         STAGE frag SYMBOL kGsScaleFxFragSpirv)
+    # The CRT filters share crt_common.glsl, which DEPENDS makes rebuild them.
+    dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING
+        DEPENDS "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/crt_common.glsl"
+        SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_crt_scanlines.frag"
+        STAGE frag SYMBOL kGsCrtScanlinesFragSpirv)
+    dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING
+        DEPENDS "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/crt_common.glsl"
+        SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_crt_blur.frag"
+        STAGE frag SYMBOL kGsCrtBlurFragSpirv)
+    dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING
+        DEPENDS "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/crt_common.glsl"
+        SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_crt_mattias.frag"
+        STAGE frag SYMBOL kGsCrtMattiasFragSpirv)
+    dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING
+        DEPENDS "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/crt_common.glsl"
+        SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_crt_hyllian.frag"
+        STAGE frag SYMBOL kGsCrtHyllianFragSpirv)
+    dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING
+        DEPENDS "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/crt_common.glsl"
+        SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_crt_newpixie.frag"
+        STAGE frag SYMBOL kGsCrtNewPixieFragSpirv)
+    dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING
+        DEPENDS "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/crt_common.glsl"
+        SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_crt_consumer.frag"
+        STAGE frag SYMBOL kGsCrtConsumerFragSpirv)
     if(APPLE)
         dq8_add_shader(dq8_gfx_sdlgpu FRAMEBUFFER_FETCH
             SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_draw.frag"

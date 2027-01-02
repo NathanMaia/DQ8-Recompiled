@@ -72,6 +72,33 @@ GPU-composed and CPU-composed frames alike, before the filters. A window capture
 overlay copies that same picture rectangle, so it shows the cut too. The menu overlay, VRAM,
 and the headless replay and memory frames are not cut. Off by default.
 
+## CRT filters
+
+`crt_filter` in `[display]` (F1 menu, Display, "CRT filter", or `crt <name>` in a `DQ8_UI_SCRIPT`)
+draws the picture as a CRT would show it: `off`, `scanlines`, `mattias`, `hyllian`, `newpixie` or
+`consumer`. Off by default; off takes the same path as before and holds no textures.
+
+The filter is the last step before the overlay: the picture is scaled to its rectangle as usual,
+then `SdlGpuCrt` (`sdlgpu_crt.h`) writes the filtered one. The menu is never filtered, and a window
+capture shows the filter. The number of scan lines is a setting, not a property of the screen or
+of the internal scale. Mattias' blur and the mask are sized from the picture's height against 1080,
+Consumer's glow and NewPixie's blur from the line count, so the look is the same at any resolution. Below 3 pixels per line the lines fade, and at 2 they are
+gone, since they could only show as moire. The HD picture is kept under the lines.
+
+| Key | Script | Range | Default |
+| --- | --- | --- | --- |
+| `crt_scanlines` | `crtscanlines` | 0 to 200 % | 100 |
+| `crt_brightness` | `crtbrightness` | 50 to 150 % | 100 |
+| `crt_curvature` | `crtcurvature` | 0 to 100 % | 50 |
+| `crt_lines` | `crtlines` | 144 to 480 | 224 |
+| `crt_animation` | `crtanimation on\|off` | | off |
+
+Animation runs on the clock, not on frames, and only Scanlines, Mattias and NewPixie use it. When a
+filter cannot be made, the plain picture is shown and stderr says so once.
+
+`dq8-crt-tests <filter>` counts the lines and compares the look across resolutions.
+`dq8-crt-preview` writes PNGs of a filter over a picture, and times it with `--bench`.
+
 ## HD interface art
 
 `hd_textures` (F1 menu, "HD interface art", or `hdtextures on|off` in a `DQ8_UI_SCRIPT`)

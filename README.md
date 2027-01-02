@@ -117,6 +117,19 @@ are Square Enix's art, enlarged.
 Making it from the in-game menu while the game is running can cause stutters.
 For smooth play, make it from the launcher with the game closed.
 
+## HD movies (optional)
+
+On Windows, on a processor with AVX2, the **HD movies** page of the launcher and of
+the **F1** menu remakes the game's videos in high definition, on your own computer and
+from your own disc. Choose the screen shape and the groups of movies, then press
+**Make HD movies**. You can stop and continue later. More in
+[mods/movies/README.md](mods/movies/README.md).
+
+## Old TV look (optional)
+
+**F1** > **Settings** > **Display** > **CRT filter** draws the picture as an old tube TV
+would, in one of five styles that adjust to your screen size. It is off by default.
+
 ## Build from source
 
 This repository provides tools, runtime code, and configuration; it does not
@@ -198,6 +211,10 @@ Documentation is maintained in the
   [Anime4K](https://github.com/bloc97/Anime4K), by bloc97. Both models are kept in
   `thirdparty/` so the project does not depend on their sites staying online.
 - The HD text on Linux uses [Liberation Sans and Liberation Serif](https://github.com/liberationfonts/liberation-fonts), by Red Hat, Inc. and contributors, under the SIL Open Font License 1.1.
+- The optional CRT filters, apart from Scanlines, are adapted from
+  [libretro's slang-shaders](https://github.com/libretro/slang-shaders): Mattias, by
+  [Mattias](https://www.shadertoy.com/view/lsB3DV), Hyllian, by Hyllian, NewPixie, by
+  Mattias Gustavsson, and CRT-Consumer.
 - Scalers, filters and other libraries are credited in [NOTICE](NOTICE).
 
 This is a non-commercial fan project.
@@ -208,6 +225,8 @@ Project code is available under [GNU GPL version 3](LICENSE). Dependencies retai
 their own licenses; see [NOTICE](NOTICE). The 4x-FSMangaV2 model in
 `thirdparty/fsmangav2` is not under the GPL: it is licensed CC BY-NC-SA 4.0, so it
 may be used only non-commercially, and a commercial distribution must remove it.
+The Mattias CRT filter is not under the GPL either: its source states no license, and
+[NOTICE](NOTICE) says what is assumed.
 
 This is an independent project, unaffiliated with Square Enix, Level-5, or Sony.
 Dragon Quest and PlayStation names belong to their respective owners. The project

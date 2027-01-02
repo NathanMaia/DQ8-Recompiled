@@ -1,6 +1,7 @@
 #include "gfx/backends/sdlgpu/sdlgpu_backend.h"
 
 #include "diag/redact.h"
+#include "gfx/backends/sdlgpu/sdlgpu_crt.h"
 #include "gfx/backends/sdlgpu/sdlgpu_device.h"
 #include "gfx/backends/sdlgpu/sdlgpu_input.h"
 #include "gfx/backends/sdlgpu/sdlgpu_hdfont.h"
@@ -2043,6 +2044,19 @@ struct SdlGpuBackend::Impl {
     // The picture without its edge border, for hideEdgeBorder.
     ScratchTexture borderTexture;
     bool borderFailureReported = false;
+    // The CRT filter (displayOptions.crt): the picture is drawn into pictureTexture, and the
+    // filter writes crtTexture. After a failure the plain picture is shown until the
+    // filter changes, or the picture's size when it was the textures that failed.
+    ScratchTexture pictureTexture, crtTexture;
+    SdlGpuCrt crt{device};
+    const std::chrono::steady_clock::time_point crtClockStart = std::chrono::steady_clock::now();
+    bool crtFailed = false;
+    SdlGpuCrtFilter crtFailedFilter = SdlGpuCrtFilter::Off;
+    uint32_t crtFailedWidth = 0u, crtFailedHeight = 0u; // size whose textures failed; 0 otherwise
+    bool crtTextureFailureForTests = false;
+    std::atomic<uint64_t> crtFrames{0u};
+    std::atomic<uint64_t> crtFallbacks{0u};
+    std::atomic<uint64_t> crtWarnings{0u};
     SDL_GPUTexture *ct16TailCt32 = nullptr;
     uint32_t ct16TailCt32W = 0u, ct16TailCt32H = 0u;
     SDL_GPUTexture *ct16TailCt16 = nullptr;
@@ -5886,8 +5900,8 @@ struct SdlGpuBackend::Impl {
 
     // The game picture into `target` at `rect`. CLEAR, not LOAD: the bars
     // around it have to be painted, and swapchain images are recycled.
-    void drawPicture(SDL_GPUCommandBuffer *commands, const PresentationSlot &slot,
-                     SDL_GPUTexture *target, SdlGpuRect rect) {
+    void drawScaledPicture(SDL_GPUCommandBuffer *commands, const PresentationSlot &slot,
+                           SDL_GPUTexture *target, SdlGpuRect rect) {
         SDL_GPUTexture *source = slot.texture;
         uint32_t width = slot.width;
         uint32_t height = slot.height;
@@ -5956,6 +5970,73 @@ struct SdlGpuBackend::Impl {
             }
         }
         blitRegion(commands, source, {0u, 0u, width, height}, target, rect, filter,
+                   SDL_GPU_LOADOP_CLEAR);
+    }
+
+    // The game picture into `target` at `rect`, with the CRT filter over it when one is chosen.
+    // With the filter off this is drawScaledPicture alone. Otherwise the picture is drawn at the
+    // origin of pictureTexture, the filter writes crtTexture, and that is blitted over `rect`.
+    void drawPicture(SDL_GPUCommandBuffer *commands, const PresentationSlot &slot,
+                     SDL_GPUTexture *target, SdlGpuRect rect) {
+        const SdlGpuCrtOptions &crtOptions = displayOptions.crt;
+        // A newly chosen filter gets its own attempt. So does a new picture size when it was the
+        // textures that failed.
+        const bool resized = crtFailedWidth != 0u && rect.width != 0u && rect.height != 0u &&
+                             (rect.width != crtFailedWidth || rect.height != crtFailedHeight);
+        if (crtFailed && (crtOptions.filter != crtFailedFilter || resized)) {
+            crt.release();
+            crtFailed = false;
+            crtFailedWidth = crtFailedHeight = 0u;
+        }
+        // Switching the filter off frees what it held. SDL keeps a released object alive until the
+        // commands using it finish; with nothing held this is two pointer tests.
+        if (crtOptions.filter == SdlGpuCrtFilter::Off && (pictureTexture.texture || crtTexture.texture)) {
+            releaseScratch(pictureTexture);
+            releaseScratch(crtTexture);
+            crt.release();
+        }
+        if (crtOptions.filter == SdlGpuCrtFilter::Off || rect.width == 0u || rect.height == 0u) {
+            drawScaledPicture(commands, slot, target, rect);
+            return;
+        }
+        // Shows this frame plain, and warns once for the failure.
+        const auto fail = [&](const std::string &reason) {
+            crtFailed = true;
+            crtFailedFilter = crtOptions.filter;
+            crtFallbacks.fetch_add(1u, std::memory_order_relaxed);
+            crtWarnings.fetch_add(1u, std::memory_order_relaxed);
+            std::fprintf(stderr, "[gfx] CRT filter unavailable, showing the picture without it: %s\n",
+                         reason.c_str());
+        };
+        if (crtFailed) {
+            crtFallbacks.fetch_add(1u, std::memory_order_relaxed);
+            drawScaledPicture(commands, slot, target, rect);
+            return;
+        }
+        if (crtTextureFailureForTests ||
+            !ensureScratch(pictureTexture, rect.width, rect.height, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM) ||
+            !ensureScratch(crtTexture, rect.width, rect.height, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM)) {
+            fail(std::string("the textures could not be made: ") + SDL_GetError());
+            crtFailedWidth = rect.width;
+            crtFailedHeight = rect.height;
+            drawScaledPicture(commands, slot, target, rect);
+            return;
+        }
+        const SdlGpuRect whole{0u, 0u, rect.width, rect.height};
+        drawScaledPicture(commands, slot, pictureTexture.texture, whole);
+        // Wall-clock seconds, so the animation does not depend on the frame count.
+        const double seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - crtClockStart).count();
+        std::string error;
+        if (!crt.render(commands, pictureTexture.texture, crtTexture.texture, rect.width, rect.height,
+                        crtOptions, seconds, error)) {
+            fail(error);
+            blitRegion(commands, pictureTexture.texture, whole, target, rect, SDL_GPU_FILTER_NEAREST,
+                       SDL_GPU_LOADOP_CLEAR);
+            return;
+        }
+        crtFrames.fetch_add(1u, std::memory_order_relaxed);
+        blitRegion(commands, crtTexture.texture, whole, target, rect, SDL_GPU_FILTER_NEAREST,
                    SDL_GPU_LOADOP_CLEAR);
     }
 
@@ -6689,6 +6770,7 @@ SdlGpuBackend::~SdlGpuBackend() {
             m_impl->videoEnhancer->release();
         if (m_impl->scaleFx)
             m_impl->scaleFx->release();
+        m_impl->crt.release();
         if (m_impl->hdFont)
             m_impl->hdFont->release();
         if (m_impl->hdHud)
@@ -6720,7 +6802,7 @@ SdlGpuBackend::~SdlGpuBackend() {
             SDL_ReleaseGPUTexture(m_impl->device.handle(), feedback.texture);
         if (m_impl->presentUpload)
             SDL_ReleaseGPUTexture(m_impl->device.handle(), m_impl->presentUpload);
-        for (auto *scratch : {&m_impl->sharpTexture, &m_impl->resampleTexture, &m_impl->borderTexture, &m_impl->compositeTexture, &m_impl->captureTexture})
+        for (auto *scratch : {&m_impl->sharpTexture, &m_impl->resampleTexture, &m_impl->borderTexture, &m_impl->compositeTexture, &m_impl->captureTexture, &m_impl->pictureTexture, &m_impl->crtTexture})
             m_impl->releaseScratch(*scratch);
         if (m_impl->cpuLocalSource)
             SDL_ReleaseGPUTexture(m_impl->device.handle(), m_impl->cpuLocalSource);
@@ -7454,6 +7536,16 @@ const SdlGpuDisplayOptions &SdlGpuBackend::displayOptions() const {
     return m_impl->displayOptions;
 }
 
+void SdlGpuBackend::setCrtFailureForTests(bool fail) {
+    m_impl->crt.setFailureForTests(fail);
+}
+
+void SdlGpuBackend::setCrtTextureFailureForTests(bool fail) { m_impl->crtTextureFailureForTests = fail; }
+
+bool SdlGpuBackend::crtResourcesHeldForTests() const {
+    return m_impl->pictureTexture.texture || m_impl->crtTexture.texture || m_impl->crt.resourcesHeldForTests();
+}
+
 bool SdlGpuBackend::supportsPresentMode(SDL_GPUPresentMode mode) const {
     return m_impl->window &&
            SDL_WindowSupportsGPUPresentMode(m_impl->device.handle(), m_impl->window, mode);
@@ -7637,6 +7729,9 @@ SdlGpuStats SdlGpuBackend::stats() const {
         result.hdTextureEvictions = m_impl->hdTexPack->stats().evictions;
         result.hdTextureDecodeFailures = m_impl->hdTexPack->stats().decodeFailures;
     }
+    result.crtFrames = m_impl->crtFrames.load(std::memory_order_relaxed);
+    result.crtFallbacks = m_impl->crtFallbacks.load(std::memory_order_relaxed);
+    result.crtWarnings = m_impl->crtWarnings.load(std::memory_order_relaxed);
     result.pipelinesCreated = m_impl->device.pipelineCount();
     return result;
 }
@@ -7644,6 +7739,9 @@ SdlGpuStats SdlGpuBackend::stats() const {
 void SdlGpuBackend::resetStats() {
     std::lock_guard lock(m_impl->mutex);
     m_impl->stats = {};
+    m_impl->crtFrames.store(0u, std::memory_order_relaxed);
+    m_impl->crtFallbacks.store(0u, std::memory_order_relaxed);
+    m_impl->crtWarnings.store(0u, std::memory_order_relaxed);
     if (m_impl->targets)
         m_impl->targets->resetStats();
     if (m_impl->textures)

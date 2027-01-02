@@ -32,6 +32,17 @@ bool pick(const std::string &name, const char *const (&names)[N], const T (&valu
     return false;
 }
 
+// A whole number the script gives, clamped to [low, high] as the settings file's numbers are.
+// False when the text is not a number.
+bool scriptNumber(const std::string &text, int low, int high, int &out) {
+    char *end = nullptr;
+    const long value = std::strtol(text.c_str(), &end, 10);
+    if (text.empty() || *end != '\0')
+        return false;
+    out = static_cast<int>(std::clamp(value, static_cast<long>(low), static_cast<long>(high)));
+    return true;
+}
+
 // A page as a script names it: its menu name in lower case without spaces, so "HD art" is "hdart".
 bool settingsPageNamed(const std::string &name, SettingsPage &page) {
     for (size_t index = 0; index < static_cast<size_t>(SettingsPage::Count); ++index) {
@@ -113,9 +124,13 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
     static constexpr gfx::SdlGpuAnisotropy kAnisotropyValues[] = {
         gfx::SdlGpuAnisotropy::Off, gfx::SdlGpuAnisotropy::X2, gfx::SdlGpuAnisotropy::X4,
         gfx::SdlGpuAnisotropy::X8, gfx::SdlGpuAnisotropy::X16};
+    static constexpr const char *kCrtNames[] = {"off", "scanlines", "mattias", "hyllian", "newpixie", "consumer"};
+    static constexpr gfx::SdlGpuCrtFilter kCrtValues[] = {
+        gfx::SdlGpuCrtFilter::Off, gfx::SdlGpuCrtFilter::Scanlines, gfx::SdlGpuCrtFilter::Mattias,
+        gfx::SdlGpuCrtFilter::Hyllian, gfx::SdlGpuCrtFilter::NewPixie, gfx::SdlGpuCrtFilter::Consumer};
     SettingsPage page{};
     // Settings the script changes are saved as the menu's own changes are.
-    static constexpr const char *kSaved[] = {"aspect", "filter", "anisotropic", "integer", "supersample", "edgeborder", "smooth2d", "hdfont", "hdtextures", "videoenhance", "videoquality", "hdmovies", "scale", "fps", "speed", "buttonicons"};
+    static constexpr const char *kSaved[] = {"aspect", "filter", "anisotropic", "integer", "supersample", "edgeborder", "smooth2d", "hdfont", "hdtextures", "videoenhance", "videoquality", "hdmovies", "scale", "fps", "speed", "buttonicons", "crt", "crtscanlines", "crtbrightness", "crtcurvature", "crtlines", "crtanimation"};
     if (std::find(std::begin(kSaved), std::end(kSaved), command) != std::end(kSaved))
         markDirty();
     if (command == "menu") {
@@ -190,6 +205,19 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
         m_backend.setDisplayOptions(m_settings.display);
         if (m_host.setHdMoviesEnabled)
             m_host.setHdMoviesEnabled(on);
+    } else if (command == "crt" && pick(first, kCrtNames, kCrtValues, m_settings.display.crt.filter)) {
+        m_backend.setDisplayOptions(m_settings.display);
+    } else if (command == "crtscanlines" && scriptNumber(first, 0, 200, m_settings.display.crt.scanlines)) {
+        m_backend.setDisplayOptions(m_settings.display);
+    } else if (command == "crtbrightness" && scriptNumber(first, 50, 150, m_settings.display.crt.brightness)) {
+        m_backend.setDisplayOptions(m_settings.display);
+    } else if (command == "crtcurvature" && scriptNumber(first, 0, 100, m_settings.display.crt.curvature)) {
+        m_backend.setDisplayOptions(m_settings.display);
+    } else if (command == "crtlines" && scriptNumber(first, 144, 480, m_settings.display.crt.lines)) {
+        m_backend.setDisplayOptions(m_settings.display);
+    } else if (command == "crtanimation") {
+        m_settings.display.crt.animation = on;
+        m_backend.setDisplayOptions(m_settings.display);
     } else if (command == "scale") {
         requestScale(static_cast<uint32_t>(std::clamp(std::atoi(first.c_str()), 1, 8)));
     } else if (command == "fps") {

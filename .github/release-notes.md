@@ -2,9 +2,11 @@ Built from @COMMIT@ on `main`.
 
 ## What's New
 
-- **Smoother:** a boss fight no longer slows down during some attacks at high resolution, with fewer pauses for textures and HD art.
-- **Fixed** several rare picture errors, such as parts of the screen showing an outdated image or the wrong texture.
-- **Updating:** open the new launcher and press **Build again**. It takes about as long as the first build.
+- **HD movies** (optional, Windows): remake the game's videos in high definition on your own computer, from your own disc.
+- **Old TV look:** five CRT filters that adjust to your screen, in F1 > Settings > Display > **CRT filter**.
+- **More HD art:** about 100 new images, and controller help screens for PlayStation, Xbox and Nintendo. Press **Update HD art** to add them.
+- **Smaller game folder:** about 2 GB less on Windows after building, with the logs in one place.
+- **Updating:** open the new launcher and press **Build again**. It takes about as long as the first build. Your saves, settings and HD art stay.
 - **No Mac download:** use release `aa84ff2` or `4c101fc` (Intel only), or build from source.
 
 Full list in [CHANGELOG.md](https://github.com/NathanMaia/DQ8-Recompiled/blob/main/CHANGELOG.md).

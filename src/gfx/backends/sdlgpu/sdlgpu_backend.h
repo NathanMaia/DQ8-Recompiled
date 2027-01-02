@@ -63,6 +63,11 @@ struct SdlGpuStats {
     uint64_t anisotropicDraws = 0u;
     // ScaleFX results rewritten (their passes recorded), not cache hits.
     uint64_t scaleFxRenders = 0u;
+    // CRT filter (sdlgpu_crt.h): pictures filtered, pictures shown plain because the filter
+    // failed, and the failure warnings printed (one per failed attempt, not per frame).
+    uint64_t crtFrames = 0u;
+    uint64_t crtFallbacks = 0u;
+    uint64_t crtWarnings = 0u;
     // HD text font textures built: each is a full re-render of a text atlas
     // (sdlgpu_hdfont.h). Lookups that find one already built do not count.
     uint64_t hdFontBuilds = 0u;
@@ -249,6 +254,13 @@ public:
     void setOverlay(SdlGpuOverlay *overlay);
     void setDisplayOptions(const SdlGpuDisplayOptions &options);
     const SdlGpuDisplayOptions &displayOptions() const;
+    // Tests only: makes the CRT filter fail on every frame, for the fallback tests. Called from
+    // the thread that owns the window, as setDisplayOptions is.
+    void setCrtFailureForTests(bool fail);
+    // Tests only: makes the CRT textures fail to be made, for the fallback tests.
+    void setCrtTextureFailureForTests(bool fail);
+    // Tests only: whether the CRT filter holds any textures.
+    bool crtResourcesHeldForTests() const;
     // HD texture pack (sdlgpu_texpack.h). The folder holds regioes.txt and the replacement
     // PNGs; the capture folder receives each declared region the game draws, as RGBA8.
     // Changing either, or the loading mode, drops the pack's textures first.

@@ -132,7 +132,7 @@ void settingsDescription() {
     const std::string defaults =
         "scale=1 present=vsync fullscreen=0 window=auto aspect=auto filter=sharp aniso=off integer_scale=0 "
         "remove_line_blend=1 area_downscale=1 hide_edge_border=0 smooth_2d=sharp hd_font=0 hd_textures=0 "
-        "video_quality=high hd_movies=1";
+        "video_quality=high hd_movies=1 crt=off";
     const std::string defaultLine = ui::describeSettings(ui::Settings{});
     require(defaultLine == defaults, "the default settings line: " + defaultLine);
 
@@ -154,13 +154,14 @@ void settingsDescription() {
     changed.display.hdTextures = true;
     changed.display.videoQuality = gfx::SdlGpuVideoQuality::Off;
     changed.display.hdMovies = false;
+    changed.display.crt.filter = gfx::SdlGpuCrtFilter::Mattias;
     changed.hdMoviesDir = "D:/mods/movies";
     changed.hdTexturesDir = "C:/custom/textures";
     changed.pad.controllerSerial = "a0:ab:51:12:34:56";
     const std::string line = ui::describeSettings(changed);
     require(line == "scale=3 present=mailbox fullscreen=1 window=1600x1200 aspect=native filter=nearest "
                     "aniso=8x integer_scale=1 remove_line_blend=0 area_downscale=0 hide_edge_border=1 "
-                    "smooth_2d=mmpx hd_font=1 hd_textures=1 video_quality=off hd_movies=0",
+                    "smooth_2d=mmpx hd_font=1 hd_textures=1 video_quality=off hd_movies=0 crt=mattias",
             "the changed settings line: " + line);
     require(line.find("hd_textures_dir") == std::string::npos && line.find("C:/custom") == std::string::npos,
             "the HD textures folder is not in the settings line: " + line);
@@ -383,6 +384,69 @@ void hideEdgeBorderSetting() {
     require(parsed.display.hideEdgeBorder, "an unreadable hide_edge_border keeps the value it had");
     ui::parseSettings("[display]\nhide_edge_border = 0\n", parsed);
     require(!parsed.display.hideEdgeBorder, "hide_edge_border = 0 turns it off");
+}
+
+// The CRT filter is off by default and written by name, with its strength, brightness, curvature, lines and
+// animation. All of them survive a save and a load. A number out of range is clamped, as the other numbers are,
+// and a value that cannot be read keeps the one it had. A file from before these keys reads as off.
+void crtSettings() {
+    const ui::Settings defaults;
+    require(defaults.display.crt.filter == gfx::SdlGpuCrtFilter::Off, "crt_filter defaults to off");
+    require(defaults.display.crt.scanlines == 100 && defaults.display.crt.brightness == 100 &&
+                defaults.display.crt.curvature == 50 && defaults.display.crt.lines == 224 &&
+                !defaults.display.crt.animation,
+            "the CRT strength, brightness, curvature and lines start at 100, 100, 50 and 224, with no animation");
+    const std::pair<gfx::SdlGpuCrtFilter, const char *> filters[] = {
+        {gfx::SdlGpuCrtFilter::Off, "off"}, {gfx::SdlGpuCrtFilter::Scanlines, "scanlines"},
+        {gfx::SdlGpuCrtFilter::Mattias, "mattias"}, {gfx::SdlGpuCrtFilter::Hyllian, "hyllian"},
+        {gfx::SdlGpuCrtFilter::NewPixie, "newpixie"}, {gfx::SdlGpuCrtFilter::Consumer, "consumer"}};
+    const auto folder = std::filesystem::temp_directory_path() / "dq8-ui-tests";
+    const std::string path = (folder / "settings.ini").string();
+    for (const auto &[filter, name] : filters) {
+        ui::Settings settings;
+        settings.display.crt = {.filter = filter, .scanlines = 150, .brightness = 80, .curvature = 0,
+                                .lines = 300, .animation = true};
+        const std::string text = ui::serializeSettings(settings);
+        require(text.find(std::string("\ncrt_filter = ") + name + "\n") != std::string::npos,
+                "crt_filter is written by name: " + text);
+        require(ui::saveSettings(path, settings), "settings save with the CRT filter");
+        ui::Settings loaded;
+        require(ui::loadSettings(path, loaded) && loaded.display.crt == settings.display.crt,
+                std::string("crt_filter = ") + name + " survives a save and a load");
+    }
+    std::error_code error;
+    std::filesystem::remove_all(folder, error);
+
+    // Each read starts from a value that differs from the one it should give.
+    ui::Settings parsed;
+    ui::parseSettings("[display]\ncrt_filter = hyllian\ncrt_scanlines = 150\ncrt_brightness = 80\n"
+                      "crt_curvature = 30\ncrt_lines = 300\ncrt_animation = 1\n",
+                      parsed);
+    const gfx::SdlGpuCrtOptions expected{.filter = gfx::SdlGpuCrtFilter::Hyllian, .scanlines = 150,
+                                         .brightness = 80, .curvature = 30, .lines = 300, .animation = true};
+    require(parsed.display.crt == expected, "the CRT keys are read from [display]");
+    ui::parseSettings("[display]\ncrt_filter = sideways\ncrt_scanlines = loud\ncrt_brightness = nan\n"
+                      "crt_curvature = ?\ncrt_lines = many\ncrt_animation = sideways\n",
+                      parsed);
+    require(parsed.display.crt == expected, "unreadable CRT values keep the ones they had");
+    ui::parseSettings("[display]\ncrt_scanlines = 999\ncrt_brightness = 500\ncrt_curvature = 101\n"
+                      "crt_lines = 1000\n",
+                      parsed);
+    require(parsed.display.crt.scanlines == 200 && parsed.display.crt.brightness == 150 &&
+                parsed.display.crt.curvature == 100 && parsed.display.crt.lines == 480,
+            "numbers above their range are clamped to the top");
+    ui::parseSettings("[display]\ncrt_scanlines = -5\ncrt_brightness = 10\ncrt_curvature = -1\n"
+                      "crt_lines = 100\ncrt_animation = 0\n",
+                      parsed);
+    require(parsed.display.crt.scanlines == 0 && parsed.display.crt.brightness == 50 &&
+                parsed.display.crt.curvature == 0 && parsed.display.crt.lines == 144 && !parsed.display.crt.animation,
+            "numbers below their range are clamped to the bottom");
+    ui::parseSettings("[display]\ncrt_filter = off\n", parsed);
+    require(parsed.display.crt.filter == gfx::SdlGpuCrtFilter::Off, "crt_filter = off turns the filter off");
+
+    ui::Settings old;
+    ui::parseSettings("[display]\nscale = 1\nfilter = sharp\npresent = vsync\nhd_movies = 1\n", old);
+    require(old.display.crt == gfx::SdlGpuCrtOptions{}, "a file without the CRT keys reads as the defaults, off");
 }
 
 // The savestate option is off by default and written as debug_savestates = 1 only when on. It survives a save and
@@ -2642,6 +2706,7 @@ int main(int argc, char **argv) try {
     hdFontSetting();
     hdTexturesSetting();
     hideEdgeBorderSetting();
+    crtSettings();
     debugSavestatesSetting();
     savestateChoice();
     buttonIcons();

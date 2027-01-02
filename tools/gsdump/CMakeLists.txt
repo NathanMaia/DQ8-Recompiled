@@ -198,6 +198,19 @@ if(TARGET dq8_gfx_sdlgpu)
         set_tests_properties(sdlgpu-raster movie-upload resample video-enhance scalefx PROPERTIES
             ENVIRONMENT "SDL_VIDEODRIVER=offscreen")
     endif()
+    # The CRT filters: one test per filter, picked by argument (crt_tests.cpp).
+    add_executable(dq8-crt-tests crt_tests.cpp)
+    target_link_libraries(dq8-crt-tests PRIVATE dq8_gfx_sdlgpu)
+    foreach(crt_filter IN ITEMS scanlines mattias hyllian newpixie consumer)
+        add_test(NAME crt-${crt_filter} COMMAND dq8-crt-tests ${crt_filter})
+        set_tests_properties(crt-${crt_filter} PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+        if(NOT APPLE)
+            set_tests_properties(crt-${crt_filter} PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen")
+        endif()
+    endforeach()
+    # Offline previews of the filters (crt_preview.cpp). Not a test.
+    add_executable(dq8-crt-preview crt_preview.cpp "${DQ8_ROOT}/src/gfx/gsdump/gs_frame_image.cpp")
+    target_link_libraries(dq8-crt-preview PRIVATE dq8_gfx_sdlgpu)
 endif()
 
 if(TARGET dq8_ui)
@@ -233,6 +246,12 @@ if(TARGET dq8_ui)
     set_tests_properties(ui-preview PROPERTIES SKIP_RETURN_CODE 77)
     if(NOT APPLE)
         set_tests_properties(ui-preview PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen")
+    endif()
+    # The same menu with the Mattias filter on, as the ui-preview test above.
+    add_test(NAME ui-preview-crt COMMAND dq8-ui-preview --smoke --crt mattias)
+    set_tests_properties(ui-preview-crt PROPERTIES SKIP_RETURN_CODE 77)
+    if(NOT APPLE)
+        set_tests_properties(ui-preview-crt PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen")
     endif()
 endif()
 

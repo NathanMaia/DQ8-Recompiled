@@ -1,4 +1,4 @@
-// dq8-ui-preview --out DIR [--width W --height H] [--hidpi] | --smoke
+// dq8-ui-preview --out DIR [--width W --height H] [--hidpi] [--crt NAME] | --smoke
 // Draws the in-game menu off screen over a painted backdrop and saves each
 // view as a PNG; nothing of the game is in them, so they can go where game
 // captures cannot. --smoke only checks that every view draws.
@@ -157,6 +157,7 @@ int main(int argc, char **argv) {
     bool smoke = false;
     bool hidpi = false;
     int width = 1280, height = 960;
+    std::string crt; // the CRT filter's name as the settings file writes it, for the menu's CRT section
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--out" && i + 1 < argc)
@@ -169,9 +170,11 @@ int main(int argc, char **argv) {
             width = std::atoi(argv[++i]);
         else if (arg == "--height" && i + 1 < argc)
             height = std::atoi(argv[++i]);
+        else if (arg == "--crt" && i + 1 < argc)
+            crt = argv[++i];
     }
     if (out.empty() && !smoke) {
-        std::fprintf(stderr, "usage: dq8-ui-preview --out DIR [--width W --height H] [--hidpi] | --smoke\n");
+        std::fprintf(stderr, "usage: dq8-ui-preview --out DIR [--width W --height H] [--hidpi] [--crt NAME] | --smoke\n");
         return 2;
     }
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
@@ -224,6 +227,14 @@ int main(int argc, char **argv) {
     settings.showFps = true;
     // The game's Screen Size is known as 4:3, as after an earlier start; the HD movies page reads it.
     settings.gameScreenSize = 0;
+    // --crt NAME (off, scanlines, mattias, hyllian, newpixie, consumer) shows the menu with that filter on.
+    if (!crt.empty()) {
+        ui::parseSettings("[display]\ncrt_filter = " + crt + "\n", settings);
+        if (settings.display.crt.filter == gfx::SdlGpuCrtFilter::Off && crt != "off") {
+            std::fprintf(stderr, "FAIL: unknown --crt filter '%s'\n", crt.c_str());
+            return 1;
+        }
+    }
     ui::HostServices host;
     host.version = "preview";
     host.setVolume = [](float) {};
@@ -340,10 +351,31 @@ int main(int argc, char **argv) {
     settle(30);
     shoot("game-menu");
 
+    // A mouse wheel over the page's content, moving it by the notches given (negative is down).
+    const auto wheelAt = [&](float x, float y, float notches) {
+        SDL_Event motion{};
+        motion.type = SDL_EVENT_MOUSE_MOTION;
+        motion.motion.windowID = SDL_GetWindowID(window);
+        motion.motion.x = x;
+        motion.motion.y = y;
+        SDL_PushEvent(&motion);
+        SDL_Event wheel{};
+        wheel.type = SDL_EVENT_MOUSE_WHEEL;
+        wheel.wheel.windowID = SDL_GetWindowID(window);
+        wheel.wheel.y = notches;
+        wheel.wheel.mouse_x = x;
+        wheel.wheel.mouse_y = y;
+        SDL_PushEvent(&wheel);
+    };
+
     overlay.setMenuOpen(false);
     overlay.openSettings(ui::SettingsPage::Display);
     settle(30);
     shoot("settings-display");
+    // The CRT section is below the Picture rows, so the page is scrolled to its end.
+    wheelAt(800.0f, 520.0f, -60.0f);
+    settle(30);
+    shoot("settings-display-scrolled");
     overlay.openSettings(ui::SettingsPage::Enhancements);
     settle(30);
     shoot("settings-enhancements");
@@ -530,21 +562,6 @@ int main(int argc, char **argv) {
         *hdReading = reading;
         overlay.showHdArt();
         settle(20);
-        const auto wheelAt = [&](float x, float y, float notches) {
-            SDL_Event motion{};
-            motion.type = SDL_EVENT_MOUSE_MOTION;
-            motion.motion.windowID = SDL_GetWindowID(window);
-            motion.motion.x = x;
-            motion.motion.y = y;
-            SDL_PushEvent(&motion);
-            SDL_Event wheel{};
-            wheel.type = SDL_EVENT_MOUSE_WHEEL;
-            wheel.wheel.windowID = SDL_GetWindowID(window);
-            wheel.wheel.y = notches;
-            wheel.wheel.mouse_x = x;
-            wheel.wheel.mouse_y = y;
-            SDL_PushEvent(&wheel);
-        };
         wheelAt(800.0f, 520.0f, -20.0f);
         settle(30);
         shoot("hdart-scrolled");

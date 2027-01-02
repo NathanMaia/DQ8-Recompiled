@@ -244,7 +244,7 @@ jobs:
             dq8-gs-threaded-tests dq8-gs-transfer-tests dq8-sdlgpu-input-tests \
             dq8-sdlgpu-raster-tests dq8-movie-upload-tests dq8-resample-tests \
             dq8-ui-tests dq8-ui-preview dq8-gs-2d-tests dq8-video-enhance-tests dq8-scalefx-tests \
-            dq8-hd-font-tests dq8-texture-pack-tests
+            dq8-hd-font-tests dq8-texture-pack-tests dq8-crt-tests
 
       - name: Run graphics tests
         run: |
@@ -285,7 +285,8 @@ jobs:
           if report.exists():
               cases = {t.attrib['name']: t for t in ET.parse(report).iter('testcase')}
               lines = []
-              for name in ('sdlgpu-input', 'sdlgpu-raster', 'movie-upload', 'resample', 'video-enhance', 'scalefx'):
+              for name in ('sdlgpu-input', 'sdlgpu-raster', 'movie-upload', 'resample', 'video-enhance', 'scalefx',
+                           'crt-scanlines', 'crt-mattias', 'crt-hyllian', 'crt-newpixie', 'crt-consumer'):
                   case = cases.get(name)
                   if case is None:
                       status = 'not run'

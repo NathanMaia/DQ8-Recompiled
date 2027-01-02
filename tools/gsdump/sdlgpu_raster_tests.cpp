@@ -10360,6 +10360,309 @@ bool edgeBorderWindowCase() {
     return true;
 }
 
+// The CRT filter (SdlGpuDisplayOptions::crt) runs over the window's picture. With it off, the picture
+// is the plain one: a frame captured twice gives the same bytes, and no CRT step runs. With it on, the
+// picture changes and its rectangle does not; a failure shows the plain picture and warns once. The
+// hashes depend on the GPU, so they are printed, not compared with fixed values.
+bool crtWindowCase() {
+    using dq8::gfx::SdlGpuAspect;
+    using dq8::gfx::SdlGpuCapture;
+    using dq8::gfx::SdlGpuCrtFilter;
+    using dq8::gfx::SdlGpuDisplayOptions;
+    using dq8::gfx::SdlGpuFilter;
+    using dq8::gfx::SdlGpuRect;
+    std::string error;
+    auto backend = dq8::gfx::createSdlGpuBackend(error);
+    if (!backend) {
+        std::printf("crt window: skipped (%s)\n", error.c_str());
+        return true;
+    }
+    if (!backend->openWindow("DQ8 CRT test", 1024u, 768u, error)) {
+        std::printf("crt window: skipped (%s)\n", error.c_str());
+        return true;
+    }
+    // A 512x256 frame (FBW 8). At 4x it is 2048x1024, larger than the 16:9 picture in the window,
+    // so that scenario takes the area downscale.
+    constexpr uint32_t kWidth = 512u;
+    constexpr uint32_t kHeight = 256u;
+    constexpr uint32_t kWidthBlocks = 8u;
+    const auto frameState = []() {
+        GSDrawState state{};
+        state.context.frame = {kFramePage, kWidthBlocks, GS_PSM_CT32, 0u};
+        state.context.zbuf = {kDepthPage, GS_PSM_Z32, true};
+        state.context.scissor = {0u, static_cast<uint16_t>(kWidth - 1u), 0u,
+                                 static_cast<uint16_t>(kHeight - 1u)};
+        state.context.test = kDepthAlways;
+        state.colclamp = 1u;
+        return state;
+    };
+    const auto frameBuffer = [](uint32_t page, uint32_t widthBlocks) {
+        return uint64_t(page) | (uint64_t(widthBlocks) << 9u) | (uint64_t(GS_PSM_CT32) << 15u);
+    };
+    const auto display = [](uint32_t width, uint32_t height) {
+        return (uint64_t(width - 1u) << 32u) | (uint64_t(height - 1u) << 44u);
+    };
+    const auto request = [&]() {
+        GSPresentationRequest r{};
+        r.pmode = 1u;
+        r.smode2 = 0u;
+        r.bgcolor = rgba(0u, 0u, 0u, 0u);
+        r.dispfb1 = frameBuffer(kFramePage, kWidthBlocks);
+        r.display1 = display(kWidth, kHeight);
+        r.dispfb2 = r.dispfb1;
+        r.display2 = r.display1;
+        return r;
+    };
+
+    std::vector<uint8_t> vram(kVramBytes);
+    backend->Initialize(vram.data(), kVramBytes);
+    const uint32_t interior = rgba(200u, 120u, 40u, 255u);
+    const auto drawFrame = [&]() {
+        const GSDrawState state = frameState();
+        // The edges are not multiples of the scale factors, so each filter leaves its own mark.
+        backend->Submit(spriteBatch(state, 0.0f, 0.0f, 512.0f, 256.0f, interior));
+        backend->Submit(spriteBatch(state, 67.0f, 45.0f, 199.0f, 163.0f, rgba(40u, 160u, 220u, 255u)));
+        backend->Submit(spriteBatch(state, 251.0f, 29.0f, 443.0f, 221.0f, rgba(230u, 230u, 60u, 255u)));
+        backend->Submit(spriteBatch(state, 317.0f, 93.0f, 389.0f, 157.0f, rgba(20u, 20u, 20u, 255u)));
+        backend->Submit(spriteBatch(state, 130.0f, 0.0f, 133.0f, 256.0f, rgba(255u, 255u, 255u, 255u)));
+    };
+    // One presented frame: the picture as shown, its rectangle, and the CRT steps it took.
+    struct Shown {
+        SdlGpuCapture shot;
+        SdlGpuRect rect{};
+        uint64_t crtFrames = 0u;
+        uint64_t crtFallbacks = 0u;
+    };
+    const auto show = [&](Shown &out) {
+        const dq8::gfx::SdlGpuStats before = backend->stats();
+        drawFrame();
+        bool captured = false;
+        backend->requestCapture(false, [&](SdlGpuCapture c) {
+            out.shot = std::move(c);
+            captured = true;
+        });
+        backend->Present(request());
+        const dq8::gfx::SdlGpuStats after = backend->stats();
+        out.rect = backend->displayRect();
+        out.crtFrames = after.crtFrames - before.crtFrames;
+        out.crtFallbacks = after.crtFallbacks - before.crtFallbacks;
+        return captured && backend->lastError().empty() && !out.shot.rgba.empty();
+    };
+    const auto same = [](const Shown &a, const Shown &b) {
+        return a.shot.width == b.shot.width && a.shot.height == b.shot.height &&
+               a.shot.rgba == b.shot.rgba && a.rect == b.rect;
+    };
+    // RGB within one step. Alpha is left out: the filter writes 1.
+    const auto closeTo = [](const Shown &a, const Shown &b) {
+        if (a.shot.width != b.shot.width || a.shot.height != b.shot.height ||
+            a.shot.rgba.size() != b.shot.rgba.size())
+            return false;
+        for (size_t i = 0; i < a.shot.rgba.size(); ++i)
+            if (i % 4u != 3u && std::abs(int(a.shot.rgba[i]) - int(b.shot.rgba[i])) > 1)
+                return false;
+        return true;
+    };
+    uint32_t failures = 0u;
+    const auto check = [&](bool ok, const char *name, const char *what) {
+        if (!ok) {
+            std::fprintf(stderr, "FAIL: crt %s: %s\n", name, what);
+            ++failures;
+        }
+        return ok;
+    };
+    const auto fnv1a = [](const std::vector<uint8_t> &bytes) {
+        uint64_t hash = 1469598103934665603ull;
+        for (uint8_t byte : bytes) {
+            hash ^= byte;
+            hash *= 1099511628211ull;
+        }
+        return hash;
+    };
+
+    struct Scenario {
+        const char *name;
+        uint32_t scale;
+        SdlGpuFilter filter;
+        bool area;
+    };
+    const Scenario scenarios[] = {
+        {"sharp", 1u, SdlGpuFilter::Sharp, false},
+        {"smooth", 1u, SdlGpuFilter::Smooth, false},
+        {"nearest", 1u, SdlGpuFilter::Nearest, false},
+        {"area 4x", 4u, SdlGpuFilter::Smooth, true},
+    };
+    for (const Scenario &scenario : scenarios) {
+        backend->setResolutionScale(scenario.scale);
+        // The first presentation applies the scale; it draws nothing.
+        backend->Present(request());
+        SdlGpuDisplayOptions options;
+        options.aspect = SdlGpuAspect::Wide;
+        options.filter = scenario.filter;
+        options.areaDownscale = scenario.area;
+        backend->setDisplayOptions(options);
+        Shown off;
+        Shown offAgain;
+        if (!check(show(off) && show(offAgain), scenario.name, "no picture was captured"))
+            continue;
+        check(off.crtFrames == 0u && off.crtFallbacks == 0u && offAgain.crtFrames == 0u &&
+                  offAgain.crtFallbacks == 0u,
+              scenario.name, "the filter off took a CRT step");
+        check(same(off, offAgain), scenario.name, "two captures of the same frame differ");
+        std::printf("crt off hash %s: %016llx %ux%u\n", scenario.name,
+                    static_cast<unsigned long long>(fnv1a(off.shot.rgba)), off.shot.width, off.shot.height);
+
+        options.crt.filter = SdlGpuCrtFilter::Scanlines;
+        backend->setDisplayOptions(options);
+        Shown on;
+        check(show(on), scenario.name, "no picture was captured with the filter on");
+        check(on.crtFrames != 0u && on.crtFallbacks == 0u, scenario.name, "the filter on did not run");
+        check(on.rect == off.rect, scenario.name, "the picture rectangle changed with the filter on");
+        check(on.shot.rgba != off.shot.rgba, scenario.name, "the filter on left the picture unchanged");
+        check(backend->crtResourcesHeldForTests(), scenario.name, "the filter on holds no textures");
+        // No lines and no curvature leave the picture as it is, so a shift or a rescale shows.
+        options.crt.scanlines = 0;
+        options.crt.curvature = 0;
+        backend->setDisplayOptions(options);
+        Shown neutral;
+        check(show(neutral) && neutral.crtFrames != 0u && neutral.rect == off.rect && closeTo(neutral, off),
+              scenario.name, "the filter with no lines and no curvature is not the plain picture");
+
+        options.crt.filter = SdlGpuCrtFilter::Off;
+        backend->setDisplayOptions(options);
+        Shown back;
+        check(show(back) && back.crtFrames == 0u && same(back, off), scenario.name,
+              "the filter off again is not the first picture");
+        check(!backend->crtResourcesHeldForTests(), scenario.name, "the filter off kept its textures");
+    }
+    backend->setResolutionScale(1u);
+
+    // A failing filter shows the plain picture and warns once. A filter chosen after it gets its own attempt.
+    {
+        SdlGpuDisplayOptions options;
+        options.aspect = SdlGpuAspect::Wide;
+        options.filter = SdlGpuFilter::Sharp;
+        backend->Present(request());
+        backend->setDisplayOptions(options);
+        Shown plain;
+        check(show(plain), "failure", "no plain picture was captured");
+
+        backend->setCrtFailureForTests(true);
+        options.crt.filter = SdlGpuCrtFilter::Scanlines;
+        backend->setDisplayOptions(options);
+        const uint64_t warningsBefore = backend->stats().crtWarnings;
+        Shown failed[3];
+        bool shown = true;
+        for (Shown &frame : failed)
+            shown = show(frame) && shown;
+        check(shown, "failure", "no picture was captured with the filter forced to fail");
+        check(backend->stats().crtWarnings == warningsBefore + 1u, "failure",
+              "the failure did not warn exactly once");
+        for (const Shown &frame : failed)
+            check(frame.crtFrames == 0u && frame.crtFallbacks == 1u && same(frame, plain), "failure",
+                  "a failed frame is not the plain picture");
+
+        backend->setCrtFailureForTests(false);
+        options.crt.filter = SdlGpuCrtFilter::Off;
+        backend->setDisplayOptions(options);
+        Shown offAfter;
+        check(show(offAfter) && offAfter.crtFrames == 0u && same(offAfter, plain), "failure",
+              "the filter off after the failure is not the plain picture");
+        options.crt.filter = SdlGpuCrtFilter::Scanlines;
+        backend->setDisplayOptions(options);
+        Shown retried;
+        check(show(retried) && retried.crtFrames != 0u && retried.crtFallbacks == 0u &&
+                  retried.shot.rgba != plain.shot.rgba,
+              "failure", "the filter did not get a new attempt when it was chosen again");
+        check(backend->stats().crtWarnings == warningsBefore + 1u, "failure",
+              "the new attempt warned again");
+
+        // From a failed filter straight to another one.
+        backend->setCrtFailureForTests(true);
+        options.crt.filter = SdlGpuCrtFilter::Mattias;
+        backend->setDisplayOptions(options);
+        Shown other;
+        check(show(other) && other.crtFallbacks == 1u && same(other, plain) &&
+                  backend->stats().crtWarnings == warningsBefore + 2u,
+              "failure", "the second failed filter did not warn on its own");
+        backend->setCrtFailureForTests(false);
+        options.crt.filter = SdlGpuCrtFilter::Scanlines;
+        backend->setDisplayOptions(options);
+        Shown direct;
+        check(show(direct) && direct.crtFrames != 0u && direct.crtFallbacks == 0u &&
+                  direct.shot.rgba != plain.shot.rgba,
+              "failure", "a filter chosen straight after a failed one did not run");
+
+        // Textures that fail are tried again at a new picture size, not before.
+        backend->setCrtTextureFailureForTests(true);
+        Shown noTextures;
+        check(show(noTextures) && noTextures.crtFallbacks == 1u && same(noTextures, plain) &&
+                  backend->stats().crtWarnings == warningsBefore + 3u,
+              "failure", "a texture failure did not show the plain picture and warn");
+        backend->setCrtTextureFailureForTests(false);
+        Shown sameSize;
+        check(show(sameSize) && sameSize.crtFrames == 0u && sameSize.crtFallbacks == 1u &&
+                  backend->stats().crtWarnings == warningsBefore + 3u,
+              "failure", "the textures were retried at the same size");
+        options.aspect = SdlGpuAspect::Standard;
+        backend->setDisplayOptions(options);
+        Shown newSize;
+        check(show(newSize) && newSize.crtFrames != 0u && newSize.crtFallbacks == 0u, "failure",
+              "the textures were not retried at a new size");
+    }
+
+    // A window wider than 4:3 keeps the picture at 4:3 and leaves the bars beside it black, with the
+    // filter on. A second backend, since a window keeps the size it opened with.
+    backend.reset();
+    backend = dq8::gfx::createSdlGpuBackend(error);
+    if (!backend || !backend->openWindow("DQ8 CRT bars test", 1280u, 480u, error)) {
+        std::fprintf(stderr, "FAIL: crt bars: no window: %s\n", error.c_str());
+        return false;
+    }
+    backend->Initialize(vram.data(), kVramBytes);
+    backend->Present(request());
+    SdlGpuDisplayOptions bars;
+    bars.aspect = SdlGpuAspect::Standard;
+    bars.crt.filter = SdlGpuCrtFilter::Scanlines;
+    backend->setDisplayOptions(bars);
+    drawFrame();
+    SdlGpuCapture window;
+    bool captured = false;
+    backend->requestCapture(true, [&](SdlGpuCapture c) {
+        window = std::move(c);
+        captured = true;
+    });
+    backend->Present(request());
+    const SdlGpuRect rect = backend->displayRect();
+    const dq8::gfx::SdlGpuStats barStats = backend->stats();
+    check(barStats.crtFrames != 0u && barStats.crtFallbacks == 0u, "bars", "the filter did not run");
+    const bool whole = captured && window.width == 1280u && window.height == 480u &&
+                       window.rgba.size() == size_t(1280u) * 480u * 4u;
+    const auto rgbAt = [](const SdlGpuCapture &c, uint32_t x, uint32_t y) {
+        const uint8_t *p = c.rgba.data() + (size_t(y) * c.width + x) * 4u;
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8u) | (uint32_t(p[2]) << 16u);
+    };
+    const uint32_t left = rect.x;
+    const uint32_t right = rect.x + rect.width;
+    check(whole && left > 0u && right < window.width && rect.height == window.height &&
+              rect.width * 3u == rect.height * 4u,
+          "bars", "the picture is not a 4:3 rectangle inside the wide window");
+    bool black = whole;
+    for (uint32_t y : {0u, 240u, 479u})
+        for (uint32_t x = 0u; whole && x < window.width; ++x)
+            if ((x < left || x >= right) && rgbAt(window, x, y) != 0u)
+                black = false;
+    check(black, "bars", "a bar beside the picture is not black");
+    check(whole && rgbAt(window, left + rect.width / 2u, 240u) != 0u, "bars",
+          "the picture in the wide window is black");
+
+    if (failures != 0u) {
+        std::fprintf(stderr, "FAIL: crt window: %u checks failed\n", failures);
+        return false;
+    }
+    std::printf("crt window: ok\n");
+    return true;
+}
+
 // --- Anisotropic filter (gs_anisotropy.h, DQ8_ENABLE_ANISO) ---------------------
 //
 // The reference is a supersampled average: a pixel takes the mean of bilinear texel
@@ -11935,7 +12238,7 @@ int main() {
         !spriteFarEdgeTexelGridCase(harness) || !fusedBlurPassCountCase(harness) ||
         !runAnisoCases(harness) ||
         !t4FromTargetCases(harness) || !edgeBorderWindowCase() ||
-        !grownSurfaceQueuedDrawCase(harness) ||
+        !crtWindowCase() || !grownSurfaceQueuedDrawCase(harness) ||
         !hostWriteKeepsOwnedPagesCase(harness) ||
         !mergedTrianglesMarkPagesCase(harness) ||
         !indexedSampleKeepsTargetPagesCase(harness) ||

@@ -8,6 +8,22 @@ This project is a modified fork of [Sinan-Karakaya/DQ8-Recompiled](https://githu
 
 After updating, press **Build again** in the launcher. It takes about as long as the first build. Your saves, settings, HD art and movies stay where they are.
 
+### HD movies (optional; Windows, on a processor with AVX2)
+- The game's videos can now be remade in high definition on your own computer, from your own disc. Open **HD movies** in the launcher or in F1 > Settings, choose the screen shape (4:3 or 16:9) and the groups you want, and press **Make HD movies**.
+- It can take from minutes to hours, depending on your graphics card and on how much you choose. The page shows the time left, and you can stop and continue later.
+- Movies already made play in HD right away. The others keep using the movie filter.
+
+### Old TV look (CRT filters)
+- The picture can look as it did on an old tube TV, with its fine dark lines, soft glow and curved glass. Choose one of five styles in F1 > Settings > Display > **CRT filter**. Off by default.
+- **Scanlines** is the simplest. **Mattias** and **NewPixie** have the most glow and color fringing. **Hyllian** is the cleanest, and **CRT-Consumer** looks like a home TV.
+- The effect adjusts to your screen size, and the high definition picture is kept under it.
+- You can change the strength of the lines, the brightness, the curvature and more while you play.
+
+### More HD art
+- About 100 new images: full screens, the Battle Records backgrounds, monster portraits and more.
+- The controller help screens were redrawn, and show a PlayStation, Xbox or Nintendo controller to match your button icons.
+- Already have HD art? Press **Update HD art** on its page. Only what is missing is made.
+
 ### Smaller and tidier game folder
 - After building, the launcher deletes the files only needed to compile the game, about 2 GB on Windows. On a Mac they are kept.
 - Logs are now together in a `logs` folder.
@@ -67,6 +83,22 @@ Este projeto é um fork modificado de [Sinan-Karakaya/DQ8-Recompiled](https://gi
 ### 2027-01-02
 
 Depois de atualizar, aperte **Build again** no launcher. Leva mais ou menos o mesmo tempo da primeira compilação. Seus saves, opções, arte HD e vídeos ficam onde estão.
+
+**Vídeos em HD (opcional; Windows, em processador com AVX2)**
+- Os vídeos do jogo agora podem ser refeitos em alta definição no seu computador, a partir do seu disco. Abra **HD movies** no launcher ou em F1 > Settings, escolha o formato da tela (4:3 ou 16:9) e os grupos que quiser, e aperte **Make HD movies**.
+- Pode levar de minutos a horas, conforme a placa de vídeo e a quantidade escolhida. A página mostra o tempo restante, e dá para parar e continuar depois.
+- Os vídeos prontos já passam em HD. Os outros continuam usando o filtro de vídeo.
+
+**Visual de TV antiga (filtros CRT)**
+- A imagem pode ficar como nas TVs de tubo, com as linhas escuras finas, o brilho suave e o vidro curvo. Escolha um dos cinco estilos em F1 > Settings > Display > **CRT filter**. Vem desligado.
+- **Scanlines** é o mais simples. **Mattias** e **NewPixie** têm mais brilho e bordas coloridas. **Hyllian** é o mais limpo, e **CRT-Consumer** lembra uma TV doméstica.
+- O efeito se ajusta ao tamanho da sua tela, e a imagem em alta definição é mantida por baixo dele.
+- A força das linhas, o brilho, a curvatura e outros ajustes podem ser mudados durante o jogo.
+
+**Mais arte HD**
+- Cerca de 100 imagens novas: telas cheias, os fundos do Battle Records, retratos de monstros e outras.
+- As telas de ajuda dos controles foram redesenhadas e mostram um controle de PlayStation, Xbox ou Nintendo, de acordo com os ícones de botões escolhidos.
+- Já tem a arte HD? Aperte **Update HD art** na página dela. Só o que falta é feito.
 
 **Pasta do jogo menor e mais organizada**
 - Depois de compilar, o launcher apaga os arquivos que só servem para compilar o jogo, cerca de 2 GB no Windows. No Mac eles são mantidos.

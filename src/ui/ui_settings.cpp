@@ -15,6 +15,7 @@ using gfx::ControllerSelection;
 using gfx::PadInput;
 using gfx::SdlGpuAnisotropy;
 using gfx::SdlGpuAspect;
+using gfx::SdlGpuCrtFilter;
 using gfx::SdlGpuFilter;
 using gfx::SdlGpuSmooth2d;
 using gfx::SdlGpuVideoQuality;
@@ -39,6 +40,10 @@ constexpr Named<SdlGpuVideoQuality> kVideoQualities[] = {
     {SdlGpuVideoQuality::Off, "off"}, {SdlGpuVideoQuality::Low, "low"},
     {SdlGpuVideoQuality::Medium, "medium"}, {SdlGpuVideoQuality::High, "high"},
     {SdlGpuVideoQuality::Ultra, "ultra"}};
+constexpr Named<SdlGpuCrtFilter> kCrtFilters[] = {
+    {SdlGpuCrtFilter::Off, "off"}, {SdlGpuCrtFilter::Scanlines, "scanlines"},
+    {SdlGpuCrtFilter::Mattias, "mattias"}, {SdlGpuCrtFilter::Hyllian, "hyllian"},
+    {SdlGpuCrtFilter::NewPixie, "newpixie"}, {SdlGpuCrtFilter::Consumer, "consumer"}};
 constexpr Named<SDL_GPUPresentMode> kPresentModes[] = {
     {SDL_GPU_PRESENTMODE_VSYNC, "vsync"}, {SDL_GPU_PRESENTMODE_MAILBOX, "mailbox"},
     {SDL_GPU_PRESENTMODE_IMMEDIATE, "immediate"}};
@@ -172,6 +177,12 @@ void apply(Settings &s, const std::string &section, const std::string &key, cons
         else if (key == "hd_textures_dir") s.hdTexturesDir = value;
         else if (key == "hd_textures_capture") parseBool(value, s.hdTexturesCapture);
         else if (key == "present") parseNamed(kPresentModes, value, s.display.presentMode);
+        else if (key == "crt_filter") parseNamed(kCrtFilters, value, s.display.crt.filter);
+        else if (key == "crt_scanlines") parseNumber(value, s.display.crt.scanlines, 0, 200);
+        else if (key == "crt_brightness") parseNumber(value, s.display.crt.brightness, 50, 150);
+        else if (key == "crt_curvature") parseNumber(value, s.display.crt.curvature, 0, 100);
+        else if (key == "crt_lines") parseNumber(value, s.display.crt.lines, 144, 480);
+        else if (key == "crt_animation") parseBool(value, s.display.crt.animation);
     } else if (section == "sound") {
         if (key == "volume") parseNumber(value, s.volume, 0, 100);
         else if (key == "muted") parseBool(value, s.muted);
@@ -237,7 +248,12 @@ std::string serializeSettings(const Settings &s) {
     if (!s.hdTexturesDir.empty())
         out << "\nhd_textures_dir = " << s.hdTexturesDir;
     out << "\nhd_textures_capture = " << flag(s.hdTexturesCapture);
-    out << "\npresent = " << nameOf(kPresentModes, s.display.presentMode) << "\n\n"
+    out << "\npresent = " << nameOf(kPresentModes, s.display.presentMode)
+        << "\ncrt_filter = " << nameOf(kCrtFilters, s.display.crt.filter)
+        << "\ncrt_scanlines = " << s.display.crt.scanlines
+        << "\ncrt_brightness = " << s.display.crt.brightness
+        << "\ncrt_curvature = " << s.display.crt.curvature << "\ncrt_lines = " << s.display.crt.lines
+        << "\ncrt_animation = " << flag(s.display.crt.animation) << "\n\n"
         << "[sound]\nvolume = " << s.volume << "\nmuted = " << flag(s.muted)
         << "\nmute_in_background = " << flag(s.muteInBackground) << "\n\n"
         << "[controls]\nkeyboard = " << flag(s.pad.keyboardEnabled)
@@ -292,7 +308,7 @@ std::string describeSettings(const Settings &s) {
         << " hd_font=" << flag(s.display.hdFont)
         << " hd_textures=" << flag(s.display.hdTextures)
         << " video_quality=" << nameOf(kVideoQualities, s.display.videoQuality)
-        << " hd_movies=" << flag(s.display.hdMovies);
+        << " hd_movies=" << flag(s.display.hdMovies) << " crt=" << nameOf(kCrtFilters, s.display.crt.filter);
     return out.str();
 }
 

@@ -68,13 +68,15 @@ function(dq8_find_shader_compiler)
     set_property(GLOBAL PROPERTY DQ8_SHADER_COMPILER_TARGET glslang-standalone)
 endfunction()
 
-# dq8_add_shader(<target> SOURCE <file> STAGE <vert|frag|comp> SYMBOL <c-identifier>)
+# dq8_add_shader(<target> SOURCE <file> STAGE <vert|frag|comp> SYMBOL <c-identifier>
+#                [DEPENDS <file>...])
 #
 # Compiles one GLSL file to SPIR-V and embeds it as a constexpr byte array in a
 # generated header, which <target> can then #include. Embedding rather than
-# loading at runtime keeps a backend a single self-contained object.
+# loading at runtime keeps a backend a single self-contained object. glslang
+# writes no depfile, so every file the shader #includes goes in DEPENDS.
 function(dq8_add_shader TARGET)
-    cmake_parse_arguments(ARG "FRAMEBUFFER_FETCH;SMOOTH_2D;ANISOTROPIC;MSL_DECORATION_BINDING" "SOURCE;STAGE;SYMBOL" "" ${ARGN})
+    cmake_parse_arguments(ARG "FRAMEBUFFER_FETCH;SMOOTH_2D;ANISOTROPIC;MSL_DECORATION_BINDING" "SOURCE;STAGE;SYMBOL" "DEPENDS" ${ARGN})
     if(NOT ARG_SOURCE OR NOT ARG_STAGE OR NOT ARG_SYMBOL)
         message(FATAL_ERROR "dq8_add_shader: SOURCE, STAGE and SYMBOL are required")
     endif()
@@ -134,7 +136,7 @@ function(dq8_add_shader TARGET)
         OUTPUT "${SPIRV}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${GENERATED_DIR}"
         COMMAND ${COMPILE_COMMAND}
-        DEPENDS "${ARG_SOURCE}" ${COMPILER_DEPENDENCY}
+        DEPENDS "${ARG_SOURCE}" ${ARG_DEPENDS} ${COMPILER_DEPENDENCY}
         ${DEPFILE_ARG}
         COMMENT "Compiling shader ${STEM}"
         VERBATIM COMMAND_EXPAND_LISTS)

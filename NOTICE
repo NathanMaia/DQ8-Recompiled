@@ -5,7 +5,8 @@ Project source is licensed under GNU GPL version 3; see LICENSE. This license
 does not cover the original game, disc contents, BIOS, or other third-party
 material used locally to build and test the project. Nor does it cover the
 4x-FSMangaV2 model in thirdparty/fsmangav2, which is under CC BY-NC-SA 4.0 and may
-be used only non-commercially; see Image upscaling.
+be used only non-commercially; see Image upscaling. Nor does it cover the Mattias CRT
+filter; see CRT filters.
 
 DQ8Recomp is independent of Square Enix, Level-5, and Sony. Product names and
 trademarks remain the property of their respective owners. No affiliation or
@@ -70,6 +71,30 @@ vcomp140.dll, the OpenMP runtime the upscaler uses, in the Windows download: by
   may be used only non-commercially, with attribution, and any adaptation must
   keep this license. A commercial distribution must remove thirdparty/fsmangav2
   first.
+
+CRT filters
+-----------
+
+The optional CRT filters in src/gfx/backends/sdlgpu/shaders, apart from Scanlines, which
+is this project's own, are adapted from https://github.com/libretro/slang-shaders. Each
+shader header lists what was changed.
+
+CRT Mattias, gs_crt_mattias.frag, and its test reference, tools/gsdump/crt_reference.h:
+  by Mattias, https://www.shadertoy.com/view/lsB3DV. The source states no license.
+  Shadertoy's default is CC BY-NC-SA 3.0, which is assumed here and not confirmed with
+  the author. These two files are not covered by this project's GPL 3: use them only
+  non-commercially, with attribution, and keep that license on any adaptation. The GPL
+  does not allow that restriction, so anyone who needs a build wholly under the GPL, or a
+  commercial one, must remove them first.
+CRT Hyllian, gs_crt_hyllian.frag: Copyright (C) 2011-2024 Hyllian -
+  sergiogdb@gmail.com (MIT). The notice is kept in the shader header. Its mask comes from
+  subpixel_masks.h, by hunterk, public domain.
+NewPixie CRT, gs_crt_newpixie.frag and gs_crt_blur.frag: Copyright (c) 2016 Mattias
+  Gustavsson, adapted for slang by hunterk (MIT or public domain). The notice is kept in
+  the header of gs_crt_newpixie.frag.
+CRT-Consumer, gs_crt_consumer.frag: GNU GPL version 2 or later, with its notice kept in
+  the shader header. The source names no author; the slang-shaders history credits the
+  port to rz5 and most later changes to metallic77.
 
 Dependencies
 ------------
