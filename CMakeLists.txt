@@ -239,4 +239,20 @@ if(DQ8_BUILD_PS2RECOMP)
 endif()
 
 add_subdirectory(src)
-add_subdirectory(tools/runtime EXCLUDE_FROM_ALL)
+
+# The movie cleaner is built with the game. The launcher builds only the dq8 target, so dq8 must
+# depend on the cleaner for it to be built there too.
+if(WIN32 AND MSVC AND DQ8_LINK_GENERATED AND TARGET dq8)
+    add_subdirectory(tools/hdmovies)
+    # Beside the game, with its FFmpeg: the launcher clears the rest of the build folder.
+    set_target_properties(dq8-movie-cleaner PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/src/runtime")
+    add_dependencies(dq8 dq8-movie-cleaner)
+endif()
+# tools/runtime compiles its test executables from the ps2xTest sources, which a player's copy
+# does not carry. Without them the directory is not added; its fiber tests file is the check.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/PS2Recomp/ps2xTest/src/ee_fiber_tests.cpp")
+    add_subdirectory(tools/runtime EXCLUDE_FROM_ALL)
+else()
+    message(STATUS "DQ8Recomp: thirdparty/PS2Recomp/ps2xTest is missing; tools/runtime is not configured")
+endif()

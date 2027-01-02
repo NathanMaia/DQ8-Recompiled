@@ -220,19 +220,19 @@ jobs:
           esac
           ls -l upload
 
-      # GitHub's own source archives leave the submodules out; the payload's
-      # copy has them. The payload's copy leaves out the source archives and the
-      # upscaler, which the source release keeps. FFmpeg's source goes with its
-      # LGPL libraries.
+      # GitHub's own source archives leave the submodules out, and the payload's copy
+      # leaves some tracked files out (left_out_of_player_source in payload.py). The
+      # source release is every tracked file of the checkout, submodules included, and
+      # VERSION: the source the binaries were built from, as the GPL requires. FFmpeg's
+      # source goes with its LGPL libraries.
       - name: Add the source and FFmpeg's
         if: matrix.sources
         run: |
           stage="build/source-release/DQ8Recomp-$VERSION"
           rm -rf build/source-release
           mkdir -p "$stage"
-          cp -a build/payload/source/. "$stage/"
-          cp -a thirdparty/archives/. "$stage/thirdparty/archives/"
-          cp -a tools/upscaler "$stage/tools/upscaler"
+          git ls-files --recurse-submodules -z | tar --null --no-recursion -T - -cf - | tar -C "$stage" -xf -
+          printf '%s\n' "$VERSION" > "$stage/VERSION"
           tar -C build/source-release -czf "upload/DQ8Recomp-$VERSION-source.tar.gz" "DQ8Recomp-$VERSION"
           cp build/payload-cache/ffmpeg-*.tar.xz "upload/DQ8Recomp-$VERSION-ffmpeg-source.tar.xz"
           ls -l upload

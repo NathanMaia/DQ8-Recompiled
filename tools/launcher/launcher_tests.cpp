@@ -5,6 +5,7 @@
 #include "launcher_cli.h"
 #include "launcher_iso.h"
 #include "launcher_json.h"
+#include "launcher_layout.h"
 #include "launcher_pack.h"
 #include "launcher_payload.h"
 #include "launcher_pipeline.h"
@@ -38,6 +39,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -1698,6 +1700,17 @@ void hdArtLocator() {
                 utf8Path(tools.upscaler) == payload->upscaler && utf8Path(tools.models) == payload->models &&
                 tools.version == "v3",
             "the release's Python, script, upscaler, models and version are read back");
+#if defined(_WIN32)
+    const std::filesystem::path runtime = checkout / "build" / "game" / "src" / "runtime";
+    require(utf8Path(tools.moviesScript) == payload->source / "tools" / "hdmovies" / "gerar_filmes.py" &&
+                utf8Path(tools.ffmpeg) == runtime / "ffmpeg.exe" &&
+                utf8Path(tools.cleaner) == runtime / "dq8-movie-cleaner.exe",
+            "the movie keys are read back: the release's movie script, and ffmpeg and the cleaner beside the game "
+            "under the checkout");
+#else
+    require(tools.moviesScript.empty() && tools.ffmpeg.empty() && tools.cleaner.empty(),
+            "the movie keys are written on Windows only");
+#endif
 
     manifest("");
     payload = loadPayload(payloadDir, error);
@@ -1733,6 +1746,12 @@ void hdArtLocator() {
                     utf8Path(tools.models) == checkout / "tools" / "upscaler" / "models" &&
                     utf8Path(tools.script) == checkout / "tools" / "hdtex" / "gerar_pacote.py" && tools.version.empty(),
                 "the system's Python, and the checkout's upscaler, models and script");
+#if defined(_WIN32)
+        require(utf8Path(tools.moviesScript) == checkout / "tools" / "hdmovies" / "gerar_filmes.py" &&
+                    utf8Path(tools.ffmpeg) == checkout / "build" / "game" / "src" / "runtime" / "ffmpeg.exe" &&
+                    utf8Path(tools.cleaner) == checkout / "build" / "game" / "src" / "runtime" / "dq8-movie-cleaner.exe",
+                "the checkout's movie script, and ffmpeg and cleaner beside the game");
+#endif
     }
     std::filesystem::remove_all(root, ec);
     // The folder's parent is created with it, so the parent goes too.
@@ -1785,6 +1804,362 @@ Payload testPayload(const std::filesystem::path &root, const std::string &versio
     return *payload;
 }
 
+// Writes a file, and the folders it sits in.
+void writeFile(const std::filesystem::path &file, const std::string &text) {
+    std::error_code ec;
+    std::filesystem::create_directories(file.parent_path(), ec);
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << text;
+}
+
+// A file's text; empty when it cannot be read.
+std::string fileText(const std::filesystem::path &file) {
+    std::ifstream stream(file, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+}
+
+bool fileExists(const std::filesystem::path &file) {
+    std::error_code ec;
+    return std::filesystem::exists(file, ec);
+}
+
+// Runs the pipeline to its end, or for a minute at most.
+void finishPipeline(Pipeline &pipeline) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (pipeline.running() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(!pipeline.running(), "the pipeline finishes");
+}
+
+// The rule a moved disc's build is reused by (reusableBuild): the same release and workspace, the disc's path the only
+// change, and the game and its ELF still there. Nothing is reused on macOS, and on Windows only where the processor has
+// AVX2.
+void movedDiscBuild() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-moved-build";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path repo = root / "repo", workspace = root / "games";
+    const BuiltFrom built{workspace, "v1", root / "old" / "DQ8.iso"};
+    const BuiltFrom moved{workspace, "v1", root / "new" / "DQ8.iso"};
+    writeFile(gamePath(repo), "game");
+    writeFile(extractedDisc(workspace) / "SLUS_212.07", "elf");
+    markBuilt(repo, built);
+#if defined(__APPLE__)
+    require(!reusableBuild(repo, moved, true, true), "nothing is reused on macOS");
+#else
+    require(reusableBuild(repo, moved, true, true), "a build whose disc moved stands for the disc");
+#if defined(_WIN32)
+    require(!reusableBuild(repo, moved, true, false), "on Windows, only where the processor runs AVX2");
+#endif
+#endif
+    require(!reusableBuild(repo, built, true, true), "the same disc is built again, not reused");
+    require(!reusableBuild(repo, moved, false, true), "a checkout reuses nothing");
+    require(!reusableBuild(repo, {workspace, "v2", moved.disc}, true, true), "another release is not reused");
+    require(!reusableBuild(repo, {root / "elsewhere", "v1", moved.disc}, true, true), "nor another workspace's build");
+    // The marker holds the build's three lines, and only the disc's line may differ from this build's.
+    std::ofstream(builtMarkerPath(repo), std::ios::binary | std::ios::app) << "extra\n";
+    require(!reusableBuild(repo, moved, true, true), "a marker with another line is not reused");
+    markBuilt(repo, built);
+    std::filesystem::remove(gamePath(repo), ec);
+    require(!reusableBuild(repo, moved, true, true), "a build whose game is missing is not reused");
+    writeFile(gamePath(repo), "game");
+    std::filesystem::remove(extractedDisc(workspace) / "SLUS_212.07", ec);
+    require(!reusableBuild(repo, moved, true, true), "nor one whose extracted program is missing");
+    std::filesystem::remove_all(root, ec);
+}
+
+// A disc moved to another folder, with the same bytes, runs none of the steps after its copy: the marker then names
+// the new path, and no command starts. A disc with other bytes is refused at its check, and the marker keeps the
+// build's own disc.
+void movedDiscRun() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-moved-run";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const Payload payload = testPayload(root, "v1");
+    const std::filesystem::path repo = root / "repo", workspace = root / "games";
+    const std::filesystem::path oldDisc = root / "old" / "DQ8.iso", newDisc = root / "new" / "DQ8.iso",
+                                otherDisc = root / "other" / "DQ8.iso";
+    const std::string image = "the disc's bytes\n", different = "other bytes\n";
+    writeFile(oldDisc, image);
+    writeFile(newDisc, image);
+    writeFile(otherDisc, different);
+    // The release's hashes: the disc is checked by its hash, and no file is listed for the extraction to copy.
+    writeFile(payload.source / "config" / "SLUS_212.07" / "hashes.json",
+              R"({"iso": {"sha256": ")" + sha(image) + R"("}, "files": {}})");
+    writeFile(gamePath(repo), "game");
+    writeFile(extractedDisc(workspace) / "SLUS_212.07", "elf");
+    markBuilt(repo, {workspace, payload.version, oldDisc});
+    const BuiltFrom movedFrom{workspace, payload.version, newDisc};
+    if (!reusableBuild(repo, movedFrom, true, hostHasAvx2())) {
+        std::puts("SKIP: the moved disc's run, since this host does not reuse a build");
+        std::filesystem::remove_all(root, ec);
+        return;
+    }
+
+    const auto runTo = [&](Pipeline &pipeline, const std::filesystem::path &disc) {
+        PipelineOptions options;
+        options.repo = repo;
+        options.disc = disc;
+        options.workspace = workspace;
+        options.payload = payload;
+        pipeline.start(options, ChildEnvironment{});
+        finishPipeline(pipeline);
+    };
+    const auto statusOf = [](const Pipeline &pipeline, Stage stage) {
+        return pipeline.stages()[static_cast<size_t>(stage)].status;
+    };
+
+    Pipeline moved;
+    runTo(moved, newDisc);
+    require(moved.succeeded(), "a disc moved with the same bytes is built at once: " + moved.error());
+    for (const Stage stage : {Stage::ExtractDisc, Stage::UnpackSource, Stage::BuildRecompiler, Stage::TranslateGame,
+                              Stage::ConfigureGame, Stage::CompileGame})
+        require(statusOf(moved, stage) == StageState::Status::Skipped,
+                std::string("no step runs again: ") + stageTitle(stage));
+    for (const std::string &text : moved.log(1000))
+        require(text.rfind("$ ", 0) != 0u, "no command starts for a moved disc: " + text);
+    require(launcherBuilt(repo, movedFrom), "the marker names the moved disc");
+    require(fileExists(logsFolder(workspace, true) / "launcher.log") && !fileExists(workspace / "launcher.log"),
+            "the pipeline's log is in the logs folder");
+
+    // A file the extraction has to copy again is not there to play: when the copy fails, no marker stays, not even the
+    // one that names the older disc.
+    writeFile(payload.source / "config" / "SLUS_212.07" / "hashes.json",
+              R"({"iso": {"sha256": ")" + sha(image) + R"("}, "files": {"DATA.DAT": {"size": 9, "sha256": "00"}}})");
+    markBuilt(repo, {workspace, payload.version, oldDisc});
+    Pipeline cut;
+    runTo(cut, newDisc);
+    require(!cut.succeeded() && !fileExists(builtMarkerPath(repo)), "a copy that fails leaves nothing to play");
+    writeFile(payload.source / "config" / "SLUS_212.07" / "hashes.json",
+              R"({"iso": {"sha256": ")" + sha(image) + R"("}, "files": {}})");
+
+    // The build's own disc is back in the marker, and a disc with other bytes at its path fails the check first.
+    markBuilt(repo, {workspace, payload.version, oldDisc});
+    Pipeline wrong;
+    runTo(wrong, otherDisc);
+    require(statusOf(wrong, Stage::CheckDisc) == StageState::Status::Failed && !wrong.succeeded(),
+            "a disc with other bytes fails its check: " + wrong.error());
+    require(launcherBuilt(repo, {workspace, payload.version, oldDisc}) &&
+                !launcherBuilt(repo, {workspace, payload.version, otherDisc}),
+            "and the marker keeps the build's own disc");
+    std::filesystem::remove_all(root, ec);
+}
+
+// A checkout keeps its logs where they always were, the workspace; a payload's go to workspace/logs.
+void logFolders() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-log-folders";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path workspace = root / "games", repo = root / "repo";
+    require(logsFolder(workspace, false) == workspace, "a checkout's logs stay in the workspace");
+    require(logsFolder(workspace, true) == workspace / "logs", "a payload's logs go to workspace/logs");
+    // A checkout's pipeline, refused at its disc check, writes its launcher.log in the workspace and no logs folder.
+    writeFile(repo / "config" / "SLUS_212.07" / "hashes.json", R"({"iso": {"sha256": "00"}, "files": {}})");
+    writeFile(root / "DQ8.iso", "not the disc");
+    Pipeline pipeline;
+    PipelineOptions options;
+    options.repo = repo;
+    options.disc = root / "DQ8.iso";
+    options.workspace = workspace;
+    pipeline.start(options, ChildEnvironment{});
+    finishPipeline(pipeline);
+    require(fileExists(workspace / "launcher.log") && !fileExists(workspace / "logs"),
+            "a checkout's launcher.log stays in the workspace");
+    std::filesystem::remove_all(root, ec);
+}
+
+// An older launcher's logs in the workspace's root move into logs, and the mods folders it left go when they are empty.
+// A checkout's workspace is never touched: its repository has no owner marker.
+void oldLogsMoved() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-old-logs";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path repo = root / "repo", workspace = root / "games";
+    writeFile(repo / ".dq8recomp-unpacked", "owner");
+    writeFile(workspace / "dq8.log", "game log");
+    writeFile(workspace / "launcher.log", "launcher log");
+    writeFile(workspace / "launcher-step.bat", "step");
+    std::filesystem::create_directories(workspace / "mods" / "movies", ec);
+    const std::string summary = tidyWorkspace(workspace, repo);
+    require(!summary.empty(), "a payload's workspace is tidied");
+    require(fileText(workspace / "logs" / "dq8.log") == "game log" && !fileExists(workspace / "dq8.log") &&
+                fileText(workspace / "logs" / "launcher.log") == "launcher log" &&
+                fileExists(workspace / "logs" / "launcher-step.bat") && !fileExists(workspace / "launcher.log"),
+            "the older logs in the root move into logs: " + summary);
+    require(!fileExists(workspace / "mods"), "and the empty mods folders go");
+
+    const std::filesystem::path checkoutGames = root / "checkout-games", checkoutRepo = root / "checkout";
+    writeFile(checkoutGames / "dq8.log", "kept");
+    require(tidyWorkspace(checkoutGames, checkoutRepo).empty() && fileText(checkoutGames / "dq8.log") == "kept" &&
+                !fileExists(checkoutGames / "logs"),
+            "a checkout's workspace is never touched");
+    std::filesystem::remove_all(root, ec);
+}
+
+// Clearing a finished build keeps its launcher-built.txt and the game, so the build still plays. What a build makes
+// again goes, the stamps among it.
+void buildKeptAfterClearing() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-cleared-build";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path repo = root / "repo", workspace = root / "games";
+    const BuiltFrom from{workspace, "v1", root / "DQ8.iso"};
+    writeFile(repo / ".dq8recomp-unpacked", "owner");
+    writeFile(gamePath(repo), "game");
+    writeFile(extractedDisc(workspace) / "SLUS_212.07", "elf");
+    writeFile(repo / "build" / "game" / "CMakeCache.txt", "cache");
+    writeFile(repo / "build" / "game" / "CMakeFiles" / "dq8.dir" / "main.obj", "object");
+    writeFile(repo / "build" / "generated" / "launcher-translated.txt", "stamp");
+    writeFile(repo / "build" / "generated" / "SLUS_212.07" / "FUN_1.cpp", "code");
+    markBuilt(repo, from);
+    const CleanResult result = cleanBuild(repo);
+    require(launcherBuilt(repo, from) && fileExists(builtMarkerPath(repo)),
+            "launcher-built.txt stays after the clearing, and the build still plays");
+#if defined(__APPLE__)
+    require(fileExists(repo / "build" / "game" / "CMakeCache.txt"), "a macOS build is not cleared");
+#else
+    require(result.failures.empty() && result.files > 0u && fileExists(gamePath(repo)) &&
+                !fileExists(repo / "build" / "game" / "CMakeCache.txt") &&
+                !fileExists(repo / "build" / "generated" / "launcher-translated.txt") &&
+                !fileExists(repo / "build" / "game" / "CMakeFiles" / "dq8.dir" / "main.obj"),
+            "the stamps, the generated sources and the objects go, the game stays");
+#endif
+    std::filesystem::remove_all(root, ec);
+}
+
+// --play of a checkout writes the game's log where it always went: the workspace's dq8.log, with no logs folder. The
+// game file here is not a program, so the game does not start, but its log is made before it is started.
+void playLogsWhereTheyWere(const std::string &launcherExe) {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-play-logs";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path repo = root / "repo", workspace = root / "workspace", disc = root / "DQ8.iso";
+    writeFile(repo / "setup.py", "");
+    writeFile(repo / "config" / "SLUS_212.07" / "hashes.json", "{}");
+    writeFile(gamePath(repo), "game");
+    writeFile(extractedDisc(workspace) / "SLUS_212.07", "elf");
+    writeFile(disc, "disc");
+    markBuilt(repo, {workspace, "", disc});
+    const std::vector<std::string> command = {launcherExe, "--repo",  pathUtf8(repo), "--workspace",
+                                              pathUtf8(workspace), "--play", "--disc", pathUtf8(disc)};
+    std::string error, out;
+    const std::atomic<bool> never{false};
+    const int code = runProcess(command, ChildEnvironment{},
+                                [&](const std::string &line) { out += line + "\n"; }, never, error);
+    require(code >= 0, "the launcher runs: " + error);
+    require(fileExists(workspace / "dq8.log") && !fileExists(workspace / "logs" / "dq8.log"),
+            "a checkout's game log stays in the workspace: " + out);
+    std::filesystem::remove_all(root, ec);
+}
+
+// Every file under root with its text, by its path.
+std::map<std::string, std::string> filesUnder(const std::filesystem::path &root) {
+    std::map<std::string, std::string> files;
+    std::error_code ec;
+    for (auto it = std::filesystem::recursive_directory_iterator(root, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+        if (it->is_regular_file(ec))
+            files[pathUtf8(it->path().lexically_relative(root))] = fileText(it->path());
+    return files;
+}
+
+// A release as Quiver and RecompLauncher install it, over an older one that left the layout of its time: the launcher
+// beside its payload, and recompdata beside both. --prepare, run as often as a front end likes, clears the build, moves
+// the logs and never touches the player's files; --play writes its log in logs and clears nothing.
+void frontEndRelease(const std::string &launcherExe) {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-front-end-release";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const Payload payload = testPayload(root, "v1"); // root/payload
+    const std::filesystem::path launcher = root / utf8Path(launcherExe).filename();
+    std::filesystem::copy_file(utf8Path(launcherExe), launcher, ec);
+    require(!ec, "the launcher is copied beside its payload: " + ec.message());
+    const std::filesystem::path data = root / "recompdata", repo = unpackedSource(data), disc = root / "DQ8.iso";
+    const std::filesystem::path game = repo / "build" / "game", extracted = extractedDisc(data);
+    const std::filesystem::path object = game / "CMakeFiles" / "dq8.dir" / "main.obj";
+
+    // The player's files, and the two stray folders of saves some installs have beside the launcher.
+    writeFile(extracted / "SLUS_212.07", "elf");
+    writeFile(extracted / "mc0" / "BASLUS-21207dq8_0" / "save", "save 0");
+    writeFile(extracted / "mc1" / "BASLUS-21207dq8_0" / "save", "save 1");
+    writeFile(extracted / "mods" / "textures" / "itens" / "0123456789abcdef.png", "art");
+    writeFile(extracted / "mods" / "movies" / "P01.mp4", "movie");
+    writeFile(data / "mods" / "movies" / "MINE.mp4", "the player's own movie");
+    writeFile(data / "settings.ini", "[display]\nscale = 4\n");
+    writeFile(root / "mc0" / "save", "stray");
+    const auto players = [&] {
+        auto files = filesUnder(extracted);
+        for (const auto &[name, text] : filesUnder(data / "mods"))
+            files["older mods/" + name] = text;
+        files["settings.ini"] = fileText(data / "settings.ini");
+        files["stray save"] = fileText(root / "mc0" / "save");
+        return files;
+    };
+    const auto before = players();
+    // The older release's finished build and its logs in the root.
+    writeFile(repo / ".dq8recomp-unpacked", "owner");
+    writeFile(repo / "setup.py", "");
+    writeFile(gamePath(repo), "game");
+    writeFile(game / "CMakeCache.txt", "cache");
+    writeFile(object, "object");
+    writeFile(repo / "build" / "generated" / "SLUS_212.07" / "FUN_1.cpp", "code");
+    writeFile(data / "dq8.log", "older game log");
+    markBuilt(repo, {data, payload.version, disc});
+
+    std::string out;
+    const auto run = [&](const char *mode) {
+        std::string error;
+        const std::atomic<bool> never{false};
+        out.clear();
+        const int code = runProcess({pathUtf8(launcher), mode, "--disc=" + pathUtf8(disc),
+                                     "--workspace=" + pathUtf8(data)}, ChildEnvironment{},
+                                    [&](const std::string &line) { out += line + "\n"; }, never, error);
+        require(code >= 0, "the launcher runs: " + error);
+        return code;
+    };
+    // --play first: it opens the game's log in logs, keeps the older one beside it, and leaves the build's files.
+    run("--play");
+    require(fileExists(data / "logs" / "dq8.log") && !fileExists(data / "dq8.log") &&
+                fileText(data / "logs" / "dq8.previous.log") == "older game log",
+            "--play keeps the older log and writes its own in logs: " + out);
+    require(fileExists(object), "--play clears nothing");
+#if defined(_WIN32)
+    {
+        // A generator at work holds its folder's lock: the build's files wait for the next --prepare.
+        const std::filesystem::path lockPath = extracted / "mods" / "movies" / "_trabalho" / "trava.lock";
+        writeFile(lockPath, "x");
+        const HANDLE lock = CreateFileW(lockPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        OVERLAPPED start{};
+        require(lock != INVALID_HANDLE_VALUE &&
+                    LockFileEx(lock, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &start),
+                "the test holds the generator's lock");
+        require(run("--prepare") == 0 && fileExists(object), "nothing is cleared while movies are being made: " + out);
+        CloseHandle(lock);
+        std::filesystem::remove_all(lockPath.parent_path(), ec);
+    }
+#endif
+    std::map<std::string, std::string> settled;
+    for (int time = 1; time <= 3; ++time) {
+        require(run("--prepare") == 0 && out.find("progress 1 Already built") != std::string::npos,
+                "--prepare finds the build, time " + std::to_string(time) + ": " + out);
+        require(launcherBuilt(repo, {data, payload.version, disc}), "the front end's done file stays");
+#if !defined(__APPLE__)
+        require(!fileExists(object) && !fileExists(repo / "build" / "generated"), "the build's files are cleared");
+#endif
+        const auto now = filesUnder(repo);
+        require(time == 1 || now == settled, "and --prepare again changes nothing");
+        settled = now;
+    }
+    require(players() == before, "saves, settings, art and movies are as they were");
+    // A file where a mods folder goes does not stop the game: it starts as it did, and its log is made.
+    std::filesystem::remove_all(extracted / "mods" / "textures", ec);
+    writeFile(extracted / "mods" / "textures", "a file");
+    std::filesystem::remove(data / "logs" / "dq8.log", ec);
+    run("--play");
+    require(fileExists(data / "logs" / "dq8.log"), "a mods folder that cannot be made does not stop --play: " + out);
+    std::filesystem::remove_all(root, ec);
+}
+
 // An AppImage's release copies its HD art tools beside the unpacked source, and its locator names the copies: the
 // payload sits in the AppImage's mount, which goes away when the launcher closes. Without an AppImage nothing is
 // copied, and the locator names the payload, as before.
@@ -1815,6 +2190,11 @@ void hdArtAppImageCopies() {
     require(tools.found && utf8Path(tools.python) == payload.python && utf8Path(tools.upscaler) == payload.upscaler &&
                 utf8Path(tools.models) == payload.models,
             "and it names the payload's own Python, upscaler and models");
+#if defined(_WIN32)
+    require(utf8Path(tools.moviesScript) == payload.source / "tools" / "hdmovies" / "gerar_filmes.py" &&
+                utf8Path(tools.ffmpeg) == plainRepo / "build" / "game" / "src" / "runtime" / "ffmpeg.exe",
+            "and the payload's movie script, with ffmpeg beside the game in the unpacked source");
+#endif
 
     // An AppImage: the tools are copied beside the unpacked source, and the locator names the copies.
     SDL_setenv_unsafe("APPIMAGE", "dq8-test.AppImage", 1);
@@ -1853,6 +2233,11 @@ void hdArtAppImageCopies() {
                 utf8Path(tools.models) == copies / "upscaler" / "models" &&
                 utf8Path(tools.script) == repo / "tools" / "hdtex" / "gerar_pacote.py" && tools.version == "v4",
             "the locator names the copies, and the script in the unpacked source");
+#if defined(_WIN32)
+    require(utf8Path(tools.moviesScript) == repo / "tools" / "hdmovies" / "gerar_filmes.py" &&
+                utf8Path(tools.ffmpeg) == repo / "build" / "game" / "src" / "runtime" / "ffmpeg.exe",
+            "the movie script and ffmpeg are named in the unpacked source, not in the AppImage");
+#endif
 
     // The payload goes, as the AppImage's mount does when the launcher closes: each path the locator names stays.
     std::filesystem::remove_all(payloadDir, ec);
@@ -1937,6 +2322,41 @@ void hdArtGeneratorInUse() {
 }
 #endif
 
+#if defined(_WIN32)
+// A reader that holds the locator open for a moment, as a virus scanner or the search indexer may, does not stop the
+// locator from being replaced: the rename waits out the sharing violation, and the new locator is read back.
+void hdArtLocatorHeldByReader() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-hdart-held";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const Payload payload = testPayload(root, "v5");
+    const std::filesystem::path settings = root / "settings" / "settings.ini";
+    std::string error;
+    require(writeHdArtTools(settings, &payload, root / "checkout", error) == HdArtTools::Written,
+            "the locator is written: " + error);
+    // The reader has one of the two files of the rename open, with no share-delete: the new file, which gives a sharing
+    // violation, or the locator itself, which gives access denied. Writes are still allowed, as a scanner's reads are.
+    for (const auto &[name, version] : {std::pair{"hdart-tools.txt.tmp", "v6"}, std::pair{"hdart-tools.txt", "v7"}}) {
+        const std::filesystem::path held = root / "settings" / name;
+        const HANDLE reader = CreateFileW(held.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                          nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        require(reader != INVALID_HANDLE_VALUE, std::string("the test holds ") + name + " open");
+        std::thread release([reader] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            CloseHandle(reader);
+        });
+        Payload next = payload;
+        next.version = version;
+        const HdArtTools result = writeHdArtTools(settings, &next, root / "checkout", error);
+        release.join();
+        require(result == HdArtTools::Written, std::string("the locator is replaced with ") + name + " held: " + error);
+        const dq8::hdart::Tools tools = dq8::hdart::locateTools(pathUtf8(settings), "");
+        require(tools.found && tools.version == version, "the new locator is read back");
+    }
+    std::filesystem::remove_all(root, ec);
+}
+#endif
+
 // Items 1, 4 and 5 in the window's own code, with no window: the locator follows the folder in use, the HD art check
 // mark counts the folder with the page closed, and a built game plays without the HD art tools.
 void launcherHdArtState() {
@@ -1998,7 +2418,7 @@ void launcherHdArtState() {
         std::ofstream(otherPackage / "icons" / "0123456789abcdef.png") << "png";
         std::filesystem::create_directories(otherPackage / "_trabalho", ec);
         std::ofstream(otherPackage / "_trabalho" / "status.txt", std::ios::binary | std::ios::trunc)
-            << "version=1\nrecipe=2\nid=4\nstate=done\n";
+            << "version=1\nrecipe=3\nid=4\nstate=done\n";
         // Each frame is three seconds after the last, so the count's two-second interval never holds the change back.
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (!app.pageDone(Page::HdArt) && std::chrono::steady_clock::now() < until) {
@@ -2012,6 +2432,112 @@ void launcherHdArtState() {
     setVariable("DQ8_SETTINGS_FILE", savedSettings.value_or(""));
     setVariable("RECOMPLAUNCHER_DATA", savedData.value_or(""));
     std::filesystem::remove_all(root, ec);
+}
+
+// The HD movies page, with no window: it opens only after the build, and its check mark counts the movies of the main
+// shape in mods/movies, the player's own files included.
+void hdMoviesPage() {
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "dq8-launcher-hd-movies";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const Payload payload = testPayload(root, "v5");
+    const std::optional<std::string> savedAppImage = environmentValue("APPIMAGE"),
+                                     savedSettings = environmentValue("DQ8_SETTINGS_FILE"),
+                                     savedData = environmentValue("RECOMPLAUNCHER_DATA");
+    setVariable("APPIMAGE", "dq8-test.AppImage");
+    setVariable("DQ8_SETTINGS_FILE", pathUtf8(root / "settings.ini"));
+    setVariable("RECOMPLAUNCHER_DATA", pathUtf8(root / "data"));
+    const std::filesystem::path a = root / "a", disc = root / "DQ8.iso";
+    std::string error;
+    require(unpackPayload(payload, unpackedSource(a), {}, error) == Unpacked::Copied, "the unpack copies: " + error);
+    std::filesystem::create_directories(gamePath(unpackedSource(a)).parent_path(), ec);
+    std::filesystem::create_directories(extractedDisc(a), ec);
+    std::ofstream(gamePath(unpackedSource(a))) << "game";
+    std::ofstream(extractedDisc(a) / "SLUS_212.07") << "elf";
+    LauncherConfig overrides;
+    overrides.workspace = pathUtf8(a);
+    overrides.disc = pathUtf8(disc);
+    {
+        LauncherApp app({}, payload, nullptr, overrides);
+        require(!app.pageReachable(Page::HdMovies), "the HD movies page waits for the build");
+        markBuilt(unpackedSource(a), {a, payload.version, disc});
+        app.update(1.0);
+        require(app.pageReachable(Page::HdMovies), "the HD movies page opens once the game is built");
+
+        // The 4:3 movies without the credits: the set the page's main shape needs, all of them the player's own files.
+        const std::filesystem::path movies = extractedDisc(a) / "mods" / "movies";
+        std::vector<std::string> rels;
+        for (const dq8::hdmovies::Movie &movie : dq8::hdmovies::catalogue()) {
+            if (movie.shape == dq8::hdmovies::Shape::Standard && movie.group != dq8::hdmovies::Group::Credits)
+                rels.push_back(movie.rel);
+        }
+        require(rels.size() == 17, "the main shape has 17 movies without the credits");
+        for (const std::string &rel : rels) {
+            const std::filesystem::path file = movies / (rel + ".mp4");
+            std::filesystem::create_directories(file.parent_path(), ec);
+            std::ofstream(file, std::ios::binary) << "movie";
+        }
+        app.setPage(Page::HdMovies);
+        app.update(2.0);
+        require(app.pageDone(Page::HdMovies), "the movies in place count as made");
+        std::filesystem::remove(movies / (rels.back() + ".mp4"), ec);
+        app.setPage(Page::Play);
+        app.update(3.0);
+        app.setPage(Page::HdMovies);
+        app.update(4.0);
+        require(!app.pageDone(Page::HdMovies), "one movie missing leaves the page undone");
+
+#if defined(_WIN32)
+        // A generator holds the lock of its own folder for its whole run: the other job does not start meanwhile.
+        const std::filesystem::path art = extractedDisc(a) / "mods" / "textures";
+        const auto whileLocked = [&](const std::filesystem::path &folder, const auto &check) {
+            std::filesystem::create_directories(folder / "_trabalho", ec);
+            const HANDLE lock = CreateFileW((folder / "_trabalho" / "trava.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
+                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            OVERLAPPED start{};
+            const bool held = lock != INVALID_HANDLE_VALUE &&
+                              LockFileEx(lock, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &start);
+            const bool seen = held && check();
+            if (lock != INVALID_HANDLE_VALUE)
+                CloseHandle(lock);
+            require(held, "the test holds the generator's lock");
+            return seen;
+        };
+        require(app.hdArtClash().empty() && app.hdMoviesClash().empty() && app.buildClash().empty(),
+                "nothing is in the way while no job works");
+        require(whileLocked(art, [&] { return !app.hdMoviesClash().empty() && app.hdArtClash().empty(); }),
+                "HD movies wait while HD art is made, and HD art is not stopped by itself");
+        // The movies job also keeps the build back, which reads the job's status instead of its lock.
+        std::filesystem::create_directories(movies / "_trabalho", ec);
+        std::ofstream(movies / "_trabalho" / "status.txt", std::ios::binary | std::ios::trunc)
+            << "version=1\nrecipe=1\nid=4\nstate=running\nbeat=1\nmovies=P01\n";
+        require(whileLocked(movies, [&] {
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                    double now = 5.0;
+                    while (app.buildClash().empty() && std::chrono::steady_clock::now() < until) {
+                        app.update(now += 3.0);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                    return !app.hdArtClash().empty() && !app.buildClash().empty();
+                }),
+                "HD art and the build wait while HD movies are made");
+#endif
+    }
+    setVariable("APPIMAGE", savedAppImage.value_or(""));
+    setVariable("DQ8_SETTINGS_FILE", savedSettings.value_or(""));
+    setVariable("RECOMPLAUNCHER_DATA", savedData.value_or(""));
+    std::filesystem::remove_all(root, ec);
+}
+
+// The two HD jobs take turns: a start is refused, with the other job's sentence, while the other one is made.
+void hdJobsTakeTurns() {
+    require(hdJobClash(dq8::hdart::JobKind::Art, false).empty() && hdJobClash(dq8::hdart::JobKind::Movies, false).empty(),
+            "nothing is refused while the other job is idle");
+    require(hdJobClash(dq8::hdart::JobKind::Art, true) == "HD movies are being made. HD art can start when they end.",
+            "HD art waits for the movies");
+    require(hdJobClash(dq8::hdart::JobKind::Movies, true) == "HD art is being made. HD movies can start when it ends.",
+            "the movies wait for HD art");
 }
 
 // The launcher reads a package's status with watchPackage, as it does at start. A finished pack that the generator
@@ -2034,7 +2560,9 @@ void hdArtOutdated() {
             "a pack whose status names no recipe is outdated");
     require(outdatedFor("receita-1", "version=1\nrecipe=1\nid=3\nstate=done\n"),
             "a pack made under recipe 1 is outdated");
-    require(!outdatedFor("receita-atual", "version=1\nrecipe=2\nid=3\nstate=done\n"),
+    require(outdatedFor("receita-anterior", "version=1\nrecipe=2\nid=3\nstate=done\n"),
+            "a pack made under the previous recipe is outdated");
+    require(!outdatedFor("receita-atual", "version=1\nrecipe=3\nid=3\nstate=done\n"),
             "a pack made under the current recipe is not outdated");
     std::filesystem::remove_all(root, ec);
 }
@@ -2856,6 +3384,9 @@ int configureProbe(const std::string &repoText, const std::string &buildText) {
 #endif
 } // namespace
 
+// launcher_layout_tests.cpp: the logs, the workspace tidy and the build's clean-up.
+void launcherLayoutTests();
+
 int main(int argc, char **argv) try {
     if (argc > 4 && std::strcmp(argv[1], "--pack-probe") == 0)
         return packProbe(argc, argv);
@@ -2906,6 +3437,12 @@ int main(int argc, char **argv) try {
     childEnvironment();
     gitLongPaths();
     checkoutLibraries();
+    launcherLayoutTests();
+    movedDiscBuild();
+    movedDiscRun();
+    logFolders();
+    oldLogsMoved();
+    buildKeptAfterClearing();
 #if defined(_WIN32)
     backgroundChild();
     backgroundConsole(argv[0]);
@@ -2919,10 +3456,15 @@ int main(int argc, char **argv) try {
     hdArtLocator();
     hdArtAppImageCopies();
     hdArtCopyOptional();
+#if defined(_WIN32)
+    hdArtLocatorHeldByReader();
+#endif
 #if defined(__linux__)
     hdArtGeneratorInUse();
 #endif
     launcherHdArtState();
+    hdMoviesPage();
+    hdJobsTakeTurns();
     hdArtOutdated();
     packStatusOf();
     packCommands();
@@ -2945,6 +3487,8 @@ int main(int argc, char **argv) try {
         manifestDefaults(utf8Path(argv[1]));
         packScript(utf8Path(argv[1]));
         frontEndRuns(argv[2]);
+        playLogsWhereTheyWere(argv[2]);
+        frontEndRelease(argv[2]);
     }
     std::puts("PASS: launcher hashing, ISO reader, JSON, progress, compile costs, versions, child processes and "
               "their environment, paths under a non-ASCII folder, the HD art locator");

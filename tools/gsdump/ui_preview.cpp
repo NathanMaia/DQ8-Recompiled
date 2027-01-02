@@ -222,6 +222,8 @@ int main(int argc, char **argv) {
 
     ui::Settings settings;
     settings.showFps = true;
+    // The game's Screen Size is known as 4:3, as after an earlier start; the HD movies page reads it.
+    settings.gameScreenSize = 0;
     ui::HostServices host;
     host.version = "preview";
     host.setVolume = [](float) {};
@@ -239,6 +241,11 @@ int main(int argc, char **argv) {
     // The HD art section draws from readings made up here, not from a generator.
     auto hdReading = std::make_shared<ui::HdArtReading>();
     host.hdArtReading = [hdReading] { return *hdReading; };
+    // The HD movies page is drawn from readings made up below. Its data folder only names where the movies would be,
+    // which shows the drive in the disk-full note.
+    auto moviesReading = std::make_shared<ui::HdMoviesReading>();
+    host.moviesReading = [moviesReading] { return *moviesReading; };
+    host.hdArtDataDir = (folder / "game-data").string();
     ui::Overlay overlay(*backend, settings, settingsPath, host);
     if (!overlay.initialize(window, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, error)) {
         std::fprintf(stderr, "FAIL: %s\n", error.c_str());
@@ -465,7 +472,7 @@ int main(int argc, char **argv) {
     {
         // Complete and current: the Status counts the images in the pack.
         ui::HdArtReading reading = madeUp(hdart::State::Done);
-        reading.snapshot.detail = "853/853";
+        reading.snapshot.detail = "956/956";
         hdArtShot("hdart-ready", reading, false);
     }
     {
@@ -553,6 +560,121 @@ int main(int argc, char **argv) {
         overlay.startHdArt();
         settle(30);
         shoot("hdart-start-error");
+    }
+
+    // The HD movies page in each state, over a job and a folder made up here. The run is the mockup's: the 4:3 movies,
+    // 5 of 17 made, the third story scene at frame 482 of 1,540. showHdMovies opens the page; with the menu open the
+    // bar shows the run's status.
+    const auto moviesShot = [&](const char *name, ui::HdMoviesReading reading) {
+        *moviesReading = std::move(reading);
+        overlay.showHdMovies();
+        settle(30);
+        shoot(name);
+    };
+    const auto folderWith = [](const std::function<hdmovies::Presence(const hdmovies::Movie &)> &presence) {
+        hdmovies::Folder folder;
+        size_t place = 0;
+        for (const hdmovies::Movie &movie : hdmovies::catalogue())
+            folder.presence[place++] = presence(movie);
+        folder.msPerFrame = 173;
+        return folder;
+    };
+    const auto isStandard = [](const hdmovies::Movie &movie) {
+        return movie.shape == hdmovies::Shape::Standard && movie.group != hdmovies::Group::Credits;
+    };
+    const auto runFolder = folderWith([&](const hdmovies::Movie &movie) {
+        const bool made = movie.group == hdmovies::Group::Opening || std::strcmp(movie.rel, "1905") == 0;
+        return isStandard(movie) && made ? hdmovies::Presence::Made : hdmovies::Presence::Missing;
+    });
+    const auto failedFolder = folderWith([&](const hdmovies::Movie &movie) {
+        const bool failed = std::strcmp(movie.rel, "605") == 0 || std::strcmp(movie.rel, "A06_2") == 0;
+        return isStandard(movie) && !failed ? hdmovies::Presence::Made : hdmovies::Presence::Missing;
+    });
+    hdmovies::Folder readyFolder = folderWith([&](const hdmovies::Movie &movie) {
+        return isStandard(movie) ? hdmovies::Presence::Made : hdmovies::Presence::Missing;
+    });
+    readyFolder.bytes = 480000000;
+    readyFolder.ms = 4380000;
+    const auto runJob = [&](hdart::State state) {
+        hdart::Snapshot job;
+        job.state = state;
+        job.id = 7;
+        job.percent = 51;
+        job.detail = "5/17";
+        job.elapsedMs = 1430000;
+        job.movies.current = "602_2";
+        job.movies.frame = 482;
+        job.movies.etaMs = 183000;
+        job.movies.msPerFrame = 173;
+        job.movies.diskUsed = 245000000;
+        job.movies.diskTotal = 480000000;
+        for (const hdmovies::Movie &movie : hdmovies::catalogue()) {
+            if (!isStandard(movie))
+                continue;
+            job.movies.selected.emplace_back(movie.rel);
+            if (movie.group == hdmovies::Group::Opening || std::strcmp(movie.rel, "1905") == 0)
+                job.movies.made.emplace_back(movie.rel);
+        }
+        return job;
+    };
+    const auto readingOf = [](hdart::Snapshot job, hdmovies::Folder folder) {
+        ui::HdMoviesReading reading;
+        reading.available = true;
+        reading.snapshot = std::move(job);
+        reading.folder = std::move(folder);
+        return reading;
+    };
+    // The HD art is made, so its entry shows the check. Nothing is measured yet, so the estimate is a first one.
+    *hdReading = madeUp(hdart::State::Done);
+    hdmovies::Folder unmeasured = folderWith([](const hdmovies::Movie &) { return hdmovies::Presence::Missing; });
+    unmeasured.msPerFrame = 0;
+    moviesShot("movies-choose", readingOf(hdart::Snapshot{}, unmeasured));
+    moviesShot("movies-run", readingOf(runJob(hdart::State::Running), runFolder));
+    {
+        // Its beat has stopped while its lock is still held: the generator is not responding.
+        hdart::Snapshot job = runJob(hdart::State::Running);
+        job.interrupted = true;
+        job.alive = true;
+        moviesShot("movies-hung", readingOf(job, runFolder));
+    }
+    moviesShot("movies-stopped-player", readingOf(runJob(hdart::State::Cancelled), runFolder));
+    {
+        // The disk is almost full: the run stopped, and it needs more room to go on.
+        hdart::Snapshot job = runJob(hdart::State::Error);
+        job.movies.diskStop = true;
+        job.movies.diskFree = 120000000;
+        job.movies.diskNeeded = 600000000;
+        moviesShot("movies-stopped-disk", readingOf(job, runFolder));
+    }
+    {
+        // Two movies could not be made; the others are ready.
+        hdart::Snapshot job = runJob(hdart::State::Error);
+        job.failed = 2;
+        job.movies.failed = {"605", "A06_2"};
+        // The run went through the whole selection: every other movie of it was made.
+        job.movies.made.clear();
+        for (const std::string &rel : job.movies.selected)
+            if (rel != "605" && rel != "A06_2")
+                job.movies.made.push_back(rel);
+        moviesShot("movies-failed", readingOf(job, failedFolder));
+    }
+    {
+        // The generator ended before it named its movies: the choice, with the reason under it.
+        hdart::Snapshot job;
+        job.id = 9;
+        job.state = hdart::State::Error;
+        job.error = "The generator stopped with code 1.";
+        moviesShot("movies-start-failed", readingOf(job, unmeasured));
+    }
+    // The run is seen working and then ends, which is when the page gives its ready notice, as in the mockup.
+    *moviesReading = readingOf(runJob(hdart::State::Running), runFolder);
+    overlay.showHdMovies();
+    settle(5);
+    moviesShot("movies-ready", readingOf(hdart::Snapshot{}, readyFolder));
+    {
+        ui::HdMoviesReading reading;
+        reading.problem = "Making HD movies needs a processor with AVX2.";
+        moviesShot("movies-unavailable", reading);
     }
     overlay.setMenuOpen(false);
 

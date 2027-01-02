@@ -274,6 +274,20 @@ std::filesystem::path gsTexturePackPngPath(const std::filesystem::path &root,
            (gsTexturePackKeyName(key) + ".png");
 }
 
+std::string gsTexturePackVariantGroup(std::string_view group, GsButtonIcons style) {
+    if (group != "mapas")
+        return {};
+    switch (style) {
+    case GsButtonIcons::Xbox:
+        return "mapas_xbox";
+    case GsButtonIcons::Nintendo:
+        return "mapas_nintendo";
+    case GsButtonIcons::Original:
+        break;
+    }
+    return {};
+}
+
 uint32_t gsTexturePackScale(uint32_t regionWidth, uint32_t regionHeight,
                             uint32_t pngWidth, uint32_t pngHeight) {
     if (regionWidth == 0u || regionHeight == 0u)

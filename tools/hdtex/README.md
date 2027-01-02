@@ -48,7 +48,6 @@ error; the other items of the batch are still written.
 ## Recipe 2
 
 Recipe 2 makes the item icons and the portraits: the groups `icones` and `retratos`.
-The package's recipe number is `RECEITA_MARCA` in `receitas_comum.py`, which is 2.
 For these groups the steps differ from the ones above: no colour bleed (step 1), no
 alpha clamp (step 4) and no colour correction (step 5); the colour check limits are 33
 for FSMangaV2 and 11 for Anime4K. The upscale step also differs from step 3:
@@ -64,8 +63,21 @@ Every PNG the generator saves carries a `tEXt` chunk `hdtex-receita` with the va
 `2`. The PNGs of `icones` and `retratos`, and of the items with the key
 `cb8874eb4e6866c8` (the syscmd2 sheet, group `paineis`), need it to count as
 finished: one without the mark is made again, so a package made by recipe 1 is
-redone for those items on the next run. `status.txt` repeats the number as
-`recipe=2`.
+redone for those items on the next run. The value is
+`RECEITA_MARCA` in `receitas_comum.py`.
+
+## Recipe of the package
+
+`status.txt` holds the recipe of the package, `RECEITA_PACOTE` in `receitas_comum.py`, which
+is 3. Recipe 3 added images (the Battle Records backgrounds, the monster portraits, the 17
+full screens of `telas` and a few more) and changed no finished one, so the mark stayed at 2.
+The four control screens of `telas` (opm01, opm02, opm03, torisetsu) also carry their PS2 pad,
+composed from the PS2 layers of `controles/` by `com_ps2` (receitas_controles.py) before
+receitas_mapas saves them. They are new in recipe 3 too, so the mark stays at 2.
+The game and the launcher offer "Update HD art" for a finished package with a lower number
+(`kRecipe` in `src/ui/hdart_job.h`),
+and the run then makes only what is missing. The mark is the package recipe that last changed
+the marked art: the next time that art changes, both numbers become the same one, 4 or more.
 
 ## Models
 
@@ -150,15 +162,19 @@ Current entries:
 
 - `retratos`: 256x128 texture, the 2x2 portrait cells of 48x48 at (0,0)-(96,96),
   nearest. The other 48-px cells in that texture (the sack, the party
-  silhouettes, the panels) are not portraits, so they are left out.
-- `icones`: 256x256 texture, the full 8x8 sheet of 32x32 item icons, linear.
+  silhouettes, the panels) are not portraits, so they are left out. Also a 512x512 texture,
+  6x6 monster portraits of 48x48 in (0,0)-(288,288), nearest, parcial: the sheet is 288x288,
+  the game draws it as a 512x512 texture, and its layout data gives the portrait 44x44 texels.
+- `icones`: 256x256 texture, the full 8x8 sheet of 32x32 item icons, linear. Also the
+  same icons as loose 32x32 textures; they have the same keys, so they need no images of their own.
 - `moedas`: 256x256 texture, 2 coin cells of 16x20 in the block (80,68)-(96,108), linear.
 - `glifos`: 256x256 texture, two blocks of 22x24 glyph cells, linear: 14 cells in
   (0,112)-(154,160) and 44 cells in (0,160)-(242,256).
 - `botoes`: 256x256 texture, 4 button cells of 22x22 in the block (0,20)-(88,42), linear.
 - `mapas`: 512x512 texture, one 512x448 cell at (0,0), linear, parcial. Its part reads are
   replaced only in an indexed texture; a direct-colour (CT32) texture of that size keeps the
-  PS2 texels for them. Town maps, the world map sheets and the dungeon maps share this line.
+  PS2 texels for them. Town maps, the world map sheets, the dungeon maps and the 17 full
+  screens (`telas`, recipe 3) share this line: a 512x448 record sits in this 512x512 texture.
 - `paineis`: windows, labels, bars and backgrounds of the menu, battle, shop, church and
   alchemy screens. Window frames are cut into their 32x32 tiles and some pieces have a cell
   of their own. The lines whose cell is the whole sheet (256x128, 256x256, 256x384 of the
@@ -212,7 +228,7 @@ and renamed when done.
 - `trava.lock`: held for the whole run. A second run on the same package exits with 3
   and leaves `status.txt` untouched. The OS frees the lock when the process ends.
 - `status.txt`: UTF-8 `key=value` lines, rewritten every second and at each change of
-  state. Keys: `version`, `id`, `recipe` (2, see Recipe 2), `pid` (the process id of this python run), `state`, `stage`,
+  state. Keys: `version`, `id`, `recipe` (3, see Recipe of the package), `pid` (the process id of this python run), `state`, `stage`,
   `stage_index`, `stage_count`, `done`, `total`, `units_done`, `units_total`, `elapsed_ms`,
   `eta_ms` (once this run has made progress, see below), `beat`, `failed`, `error` (when set).
   `state` is `starting`, `running`, `cancelling`, then `done`, `error` or `cancelled`.
@@ -249,10 +265,14 @@ declares; the number is how many images of `pacote.json` it makes.
 - `receitas_basicas.py` (150): cells of botoes, moedas and glifos, and the painel cells
   of the old grid.
 - `receitas_janelas.py` (64): 32x32 window cells of the painel frames.
-- `receitas_mapas.py` (215): the mapas group, the navimark02 icons and marcador.
-- `receitas_icones.py` (363): cells of icones (359) and retratos (4), made with
+- `receitas_mapas.py` (232): the mapas group, the 17 full screens, the navimark02 icons and marcador.
+- `receitas_controles.py` (8): the Xbox Series and Switch 2 Pro variants (groups `mapas_xbox` and
+  `mapas_nintendo`) of four full screens, composed from the finished mapas pictures with the layers of
+  `controles/`. No GPU. It runs right after receitas_mapas, in the same stage. Its `com_ps2` gives the
+  PS2 pictures of the same four keys in the group mapas: receitas_mapas calls it before each save.
+- `receitas_icones.py` (434): cells of icones (359) and retratos (75), made with
   4x-FSMangaV2 and anime4k-x2-vl (Recipe 2).
-- `receitas_folhas.py` (61): whole folhas, the shop wallpaper, the mapaicones folhas
+- `receitas_folhas.py` (68): whole folhas, the repeating backgrounds, the mapaicones folhas
   and the window cells of the folhas. It runs after receitas_icones, because it pastes
   the icones and retratos cells into its sheets.
 
@@ -267,14 +287,25 @@ estimated work for progress, and an optional `DEPENDE` lists modules that run fi
 no module sets it now. Except for a full disk, an exception in a module fails only its
 own images.
 
+The `controles/` folder holds the nine PNG layers of the PS2, Xbox Series and Switch 2 Pro pads (the
+controls screen, and the face buttons of the action and flight screens), and `controles/controles.py`,
+which draws their SVG sources. The SVG files are not kept; the docstring of the script says how to
+rasterise them. A finished picture is not made again. So when a layer changes, delete the base
+(`mapas`) and the variants of its key (the same key in `mapas_xbox` and `mapas_nintendo`), then run
+the generator: both are made again.
+
 ### Manifest and sheet files
 
-- `pacote.json`: the approved list, 853 images in three stages (`etapa` 1 Icons: 368;
-  2 Text and panels: 263; 3 Maps: 222). Each entry has `grupo`, `chave`, `etapa` and
+- `pacote.json`: the package list, 956 images in three stages (`etapa` 1 Icons: 439;
+  2 Text and panels: 268; 3 Maps: 249). The last 8 are the control variants: the keys of four mapas
+  items, in the groups `mapas_xbox` and `mapas_nintendo`. Each entry has `grupo`, `chave`, `etapa` and
   `tamanho`, and `total` must equal the count. `excluidas` lists 6 images that the
-  approved package leaves out.
-- `folhas.json`: the sheet layout read by `receitas_folhas.py`: 20 `folhas`, 40
-  `celulas`, 8 `fundo` and 11 `pecas` entries.
+  approved package leaves out. In `fonte`, `entrada` is the name of an IM3 record, or `tim2`
+  for a loose TIM2 file at `deslocamento`. The optional `alfa` with the value `metade` halves
+  the alpha, as the game does when it loads the monster portraits (`menu/mticon.pac`);
+  without it their keys would not match what the game draws.
+- `folhas.json`: the sheet layout read by `receitas_folhas.py`: 27 `folhas`, 40
+  `celulas`, 9 `fundo` and 11 `pecas` entries.
 
 ### comparar_pacote.py
 
@@ -306,7 +337,8 @@ python -I -X utf8 pacote_zip.py importar --pacote <pacote> --zip <arquivo.zip> -
 - `importar` checks the zip, extracts it into a temporary `importar-*` folder in `_trabalho`, and
   copies the images into the package. `completar` adds only missing images; `substituir` also
   replaces images that differ. Image names come from `pacote.json`, never from the zip.
-  The `recipe` written to `status.txt` is the oldest among the marked images left in the folder; the
+  The `recipe` written to `status.txt` is the oldest mark among the marked images left in the folder,
+  or the recipe of the package when every image is there and the marks are current; the
   `recipe` printed in the output is the zip's.
 
 A zip that fails any check is refused as a whole, and a refused zip changes nothing in the

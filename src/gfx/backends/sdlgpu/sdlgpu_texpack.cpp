@@ -137,47 +137,64 @@ bool SdlGpuTexturePack::setRegionsFile(const std::filesystem::path &file, std::s
     return m_indexLoaded;
 }
 
-bool SdlGpuTexturePack::find(const GsTexturePackCell &cell, uint64_t key, SDL_GPUTexture *&texture,
-                             uint32_t &scale, std::string &error) {
+bool SdlGpuTexturePack::find(const GsTexturePackCell &cell, uint64_t key, GsButtonIcons style,
+                             SDL_GPUTexture *&texture, uint32_t &scale, std::string &error) {
     texture = nullptr;
     scale = 0u;
     if (!m_indexLoaded || m_folder.empty())
         return true;
+    // A button style with a variant of the region asks for the variant first. It is a record of
+    // its own, under the same key, and it is looked at and decoded like any other record.
+    const std::string variantGroup = gsTexturePackVariantGroup(cell.group, style);
+    Record *variant = nullptr;
+    if (!variantGroup.empty()) {
+        const std::string variantName = recordName(variantGroup, key);
+        variant = &m_records[variantName];
+        if (variant->state == State::Unknown)
+            classify(*variant, variantGroup, cell, key);
+        if (!request(variantName, *variant, error))
+            return false;
+    }
+    // Which record may show. A ready variant is the replacement, and the base is not looked at.
+    // While the variant is Wanted or Queued, the base shows only when it is on the GPU already,
+    // and nothing is asked of it. Otherwise (no variant, or it is missing or refused) the base
+    // is the replacement, as it always was. Records are never erased, so these pointers stay valid.
     const std::string name = recordName(cell.group, key);
-    Record &record = m_records[name];
-    if (record.state == State::Unknown)
-        classify(record, cell, key);
-    if (record.state == State::Wanted) {
-        uint64_t reserved = 0u;
-        // A refused record is Failed here, and the original stays.
-        if (admit(record, reserved)) {
-            if (m_synchronous) {
-                Decoded decoded;
-                decoded.name = name;
-                decoded.ok = decodeFile(record.path, record.regionWidth, record.regionHeight, reserved,
-                                        decoded);
-                bool fatal = false;
-                if (!upload(decoded, error, fatal))
-                    return !fatal;
-            } else if (!requestDecode(name, record, reserved)) {
-                return false;
-            }
+    Record *base = nullptr;
+    if (variant && variant->state == State::Ready) {
+        // Kept for this frame, so that the pump does not free it.
+        variant->lastUsed = ++m_clock;
+    } else if (variant && (variant->state == State::Wanted || variant->state == State::Queued)) {
+        const auto found = m_records.find(name);
+        if (found != m_records.end()) {
+            base = &found->second;
+            if (base->state == State::Ready)
+                base->lastUsed = ++m_clock;  // kept for this frame, so that the pump does not free it
         }
+    } else {
+        base = &m_records[name];
+        if (base->state == State::Unknown)
+            classify(*base, cell.group, cell, key);
+        if (!request(name, *base, error))
+            return false;
     }
     if (!pump(error))
         return false;
-    if (record.state == State::Ready) {
-        record.lastUsed = ++m_clock;
-        texture = record.texture;
-        scale = record.scale;
+    // What the GPU holds after the pump: the variant when it is ready, else the base.
+    Record *shown = (variant && variant->state == State::Ready) ? variant : base;
+    if (shown && shown->state == State::Ready) {
+        shown->lastUsed = ++m_clock;
+        texture = shown->texture;
+        scale = shown->scale;
     }
     return true;
 }
 
-void SdlGpuTexturePack::classify(Record &record, const GsTexturePackCell &cell, uint64_t key) {
-    record.group = cell.group;
+void SdlGpuTexturePack::classify(Record &record, const std::string &group, const GsTexturePackCell &cell,
+                                 uint64_t key) {
+    record.group = group;
     record.key = key;
-    record.path = gsTexturePackPngPath(m_folder, cell.group, key);
+    record.path = gsTexturePackPngPath(m_folder, group, key);
     record.regionWidth = cell.rect.width();
     record.regionHeight = cell.rect.height();
     std::error_code ec;
@@ -185,14 +202,23 @@ void SdlGpuTexturePack::classify(Record &record, const GsTexturePackCell &cell, 
     record.state = present ? State::Wanted : State::Missing;
 }
 
-bool SdlGpuTexturePack::hasReplacement(const GsTexturePackCell &cell, uint64_t key) {
+bool SdlGpuTexturePack::hasReplacement(const GsTexturePackCell &cell, uint64_t key, GsButtonIcons style) {
     if (!m_indexLoaded || m_folder.empty())
         return false;
+    // The base is tested first. Missing is the only state with no PNG behind it; a refused, queued
+    // or ready one is kept. The style's variant is a replacement when it is not Missing either.
     Record &record = m_records[recordName(cell.group, key)];
     if (record.state == State::Unknown)
-        classify(record, cell, key);
-    // Missing is the only state with no PNG behind it; a refused, queued or ready one is kept.
-    return record.state != State::Missing;
+        classify(record, cell.group, cell, key);
+    if (record.state != State::Missing)
+        return true;
+    const std::string variantGroup = gsTexturePackVariantGroup(cell.group, style);
+    if (variantGroup.empty())
+        return false;
+    Record &variant = m_records[recordName(variantGroup, key)];
+    if (variant.state == State::Unknown)
+        classify(variant, variantGroup, cell, key);
+    return variant.state != State::Missing;
 }
 
 bool SdlGpuTexturePack::admit(Record &record, uint64_t &reserved) {
@@ -211,6 +237,24 @@ bool SdlGpuTexturePack::admit(Record &record, uint64_t &reserved) {
     record.state = State::Failed;
     ++m_stats.decodeFailures;
     return false;
+}
+
+bool SdlGpuTexturePack::request(const std::string &name, Record &record, std::string &error) {
+    if (record.state != State::Wanted)
+        return true;
+    uint64_t reserved = 0u;
+    // A refused record is Failed here, and the original stays.
+    if (!admit(record, reserved))
+        return true;
+    if (!m_synchronous)
+        return requestDecode(name, record, reserved);
+    Decoded decoded;
+    decoded.name = name;
+    decoded.ok = decodeFile(record.path, record.regionWidth, record.regionHeight, reserved, decoded);
+    // Without the frame budget, upload() is done or fatal.
+    bool fatal = false;
+    upload(decoded, error, fatal);
+    return !fatal;
 }
 
 bool SdlGpuTexturePack::requestDecode(const std::string &name, Record &record, uint64_t reserved) {

@@ -5,7 +5,9 @@
 #include "launcher_pack.h"
 #include "launcher_pipeline.h"
 #include "launcher_tools.h"
+#include "ui/hd_movies.h"
 #include "ui/hdart_job.h"
+#include "ui/ui_movies.h"
 #include "ui/ui_settings.h"
 
 #include <SDL3/SDL.h>
@@ -20,7 +22,7 @@
 
 namespace dq8::launcher {
 
-enum class Page : uint8_t { Disc, Tools, Setup, Build, Picture, HdArt, Play, Count };
+enum class Page : uint8_t { Disc, Tools, Setup, Build, Picture, HdArt, HdMovies, Play, Count };
 
 // What the launcher remembers between runs, beside the game's settings.ini.
 struct LauncherConfig {
@@ -50,9 +52,14 @@ struct DialogPicks {
 enum class Preview : uint8_t {
     DiscEmpty, DiscReady, ToolsReady, ToolsMissing, Setup, Picture, Building, BuildFailed, HdArtIdle, HdArtBuilding,
     HdArtInterrupted, HdArtNotResponding, HdArtFailed, HdArtReady, HdArtIncomplete, HdArtOutdated, HdArtImport,
-    HdArtImportReplace, HdArtExport, HdArtPublishing, HdArtNoUpscaler, Play, Count
+    HdArtImportReplace, HdArtExport, HdArtPublishing, HdArtNoUpscaler, HdMoviesChoose, HdMoviesUnavailable,
+    HdMoviesRunning, HdMoviesHung, HdMoviesStopped, HdMoviesStoppedDisk, HdMoviesFailed, HdMoviesReady, Play, Count
 };
 const char *previewName(Preview preview);
+
+// Why an HD job cannot start while the other one is made, in the words the page shows; empty when it may start.
+// otherWorking: the other job's own reading says it works. The caller checks the folder's lock on disk itself.
+std::string hdJobClash(hdart::JobKind starting, bool otherWorking);
 
 // Where the HD art page's pack import or export stands. Examining reads the pack; Confirming waits for the
 // player to choose how an import treats the images already there.
@@ -99,10 +106,16 @@ public:
     bool checkingTools() const { return m_checkingTools.load(); }
     void setWorkspace(const std::string &folder);
     bool pageDone(Page page) const;
+    // Whether the page can be opened now: the pages after the build wait for it.
+    bool pageReachable(Page page) const;
     // launcherBuilt: the HD art tools are optional.
     bool buildFinished() const;
     // How far the last pack panel drawn was from the page's end.
     float packScrollLeft() const { return m_packScrollLeft; }
+    // Why HD art, HD movies or the build cannot start now, because of another job; empty when nothing is in the way.
+    std::string hdArtClash() const;
+    std::string hdMoviesClash() const;
+    std::string buildClash() const;
 
 private:
     void drawBackground();
@@ -118,7 +131,12 @@ private:
     void drawHdArtStatus();
     void drawHdArtInGame();
     void drawHdArtMake();
-    void drawHdArtPack();
+    void drawHdArtPack(bool openFolderButton = false);
+    // The HD movies page: its body, and the actions the body asks for.
+    void drawHdMoviesPage();
+    void startHdMovies(const ui::MoviesActions &actions);
+    // Ends the movies generator of a job that has stopped reporting; the movies already made are kept.
+    void forceStopHdMovies();
     void drawPlayPage();
     void drawFooter();
     // What a bug report needs: the launcher, the machine, the steps and the
@@ -157,18 +175,34 @@ private:
     // A pack run is going, or the generator is making art: each one waits for the other.
     bool packBusy() const;
     bool hdArtBusy() const;
+    // The movies job: what its page shows, where its movies are, whether it works, and the problem that stops it.
+    hdart::Snapshot hdMoviesShown() const;
+    std::filesystem::path hdMoviesFolder() const;
+    bool hdMoviesBusy() const;
+    const std::string &hdMoviesProblem() const;
+    // The movies folder as the page reads it: the last reading, or the preview's fixed one.
+    const hdmovies::Folder &movieFolderShown() const;
+    // The Screen Size the page's shape follows, from the game's Aspect ratio setting; and the shape it makes by default.
+    hdmovies::ShapeSetting movieShapeSetting() const;
+    hdmovies::Shape moviesMainShape() const;
+    hdmovies::View moviesView() const;
+    // Reads the movies folder when the page opens, or when the movies job's folder, id, state or done count changes.
+    void refreshHdMovies(bool pageOpened);
     // Writes the HD art locator for the folder in use and makes the job again, which reads it only then.
     void refreshHdArtTools();
     // Counts the HD art folder's images when due, whatever page is open: the sidebar's check mark needs them.
     void refreshHdArtCount();
     void startToolsCopy();
+    // Clears a finished build's intermediate files on a thread of its own. Asked when the window checks the build.
+    void startBuildClear();
+    // Ends that clearing at its next deletion and waits for it, before a build starts and when the window closes.
+    void stopBuildClear();
     // Starts a pack run. False, with the reason in m_packNote, when it cannot start.
     bool startPack(PackAction action, const std::filesystem::path &zip, PackImportMode mode, PackPhase phase);
     // The pack run the page shows: the job's, or the preview's fixed one.
     PackJob::Snapshot packRun() const;
     // Takes the end of a pack run, once a frame.
     void pollPack();
-    bool pageReachable(Page page) const;
     void goTo(Page page);
 
     std::filesystem::path m_repo;
@@ -248,6 +282,24 @@ private:
     std::string m_hdArtStopError;   // a Force stop that was refused, shown while the job stays hung
     uint64_t m_hdArtFeedbackJob = 0; // the job Cancel or Force stop was asked of; another job drops that feedback
     hdart::Snapshot m_previewHdArt;
+    // HD movies page. Its generator's client is a second job, of JobKind::Movies, that watches mods/movies.
+    std::unique_ptr<hdart::HdArtJob> m_hdMovies;
+    std::string m_hdMoviesError;        // a start that failed, shown with Try again
+    uint64_t m_hdMoviesErrorJob = 0;    // the job shown when that start failed; another job's id drops the error
+    bool m_hdMoviesCancelSent = false;  // Stop was asked of a hung job; shown while the job stays hung
+    std::string m_hdMoviesStopError;    // a Force stop that was refused, shown while the job stays hung
+    uint64_t m_hdMoviesFeedbackJob = 0; // the job Stop or Force stop was asked of; another job drops that feedback
+    // The movies folder as last read, and what the read was for: the page opening, or the job's id, state or done count.
+    hdmovies::Folder m_movieFolder;
+    std::string m_movieFolderFor;
+    uint64_t m_movieCountedId = 0;
+    hdart::State m_movieCountedState = hdart::State::None;
+    std::string m_movieCountedDetail;
+    ui::MoviesState m_moviesState;      // the page's own choices, kept between frames
+    hdart::Snapshot m_previewHdMovies;  // the preview's fixed job
+    hdmovies::Folder m_previewMovieFolder;
+    std::string m_previewMoviesProblem; // the preview's reason the movies cannot be made; empty when they can
+    std::string m_previewMoviesDir;     // the preview's movies folder, named as the page names it
     // The folder's images, counted while the page is open (refreshHdArtCount).
     uint64_t m_hdArtImages = 0;
     bool m_hdArtFolderExists = false;
@@ -267,6 +319,14 @@ private:
         std::string error;
     };
     ToolsCopy m_toolsCopy;
+    // A finished build's intermediate files, cleared on a thread of their own. The window asks once when it opens and
+    // when its workspace changes; a build clears its own files when it ends.
+    struct BuildClear {
+        std::thread thread;
+        std::atomic<bool> running{false}, cancel{false};
+    };
+    BuildClear m_buildClear;
+    bool m_buildClearDue = true;
     // Import and export of an HD art pack, through the script's client (launcher_pack.h). One run at a time.
     PackJob m_pack;
     PackPhase m_packPhase = PackPhase::Idle;

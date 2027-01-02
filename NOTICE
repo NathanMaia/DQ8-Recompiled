@@ -39,8 +39,8 @@ listed below, unchanged, so the HD art needs nothing else installed. On Linux AR
 the upscaler is built from source, and the download carries it, with Pillow, only
 when that build passed.
 
-Real-ESRGAN, including the realesrgan-x4plus and realesrgan-x4plus-anime
-  models: by Xintao Wang and contributors (BSD 3-Clause)
+Real-ESRGAN, including the realesrgan-x4plus, realesrgan-x4plus-anime and
+  realesr-animevideov3 models: by Xintao Wang and contributors (BSD 3-Clause)
   https://github.com/xinntao/Real-ESRGAN
 Real-ESRGAN-ncnn-vulkan, the command line upscaler: by Xintao Wang and
   contributors (MIT)

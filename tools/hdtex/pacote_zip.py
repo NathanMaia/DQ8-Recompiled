@@ -57,7 +57,10 @@ PACK_NOTICE = ("The images are Square Enix's art, enlarged. "
                "DQ8Recomp does not host or provide packs.")
 
 # The recipe numbers of receitas_comum.py. tools/tests/test_hdart_recipe.py checks that they match.
+# RECEITA_MARCA is the mark the PNGs carry; RECEITA_PACOTE is the recipe of the package (the game's kRecipe).
+# What each one means is written in receitas_comum.py.
 RECEITA_MARCA = 2
+RECEITA_PACOTE = 3
 MARCA_CHAVE = "hdtex-receita"
 MARCA_GRUPOS = frozenset({"icones", "retratos"})
 MARCA_CHAVES = frozenset({"cb8874eb4e6866c8"})
@@ -242,10 +245,22 @@ def is_whole(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def pack_recipe(marks: list[int], complete: bool, fallback: int) -> int:
+    """The recipe of a zip or a folder. marks are the recipe marks of its marked images (1 for a marked image
+    with no valid mark), and fallback is used when there are none. The oldest mark counts: a mark other than
+    RECEITA_MARCA is the recipe as it is. With RECEITA_MARCA, the pack is RECEITA_PACOTE when every image of
+    pacote.json is there, and RECEITA_MARCA while some are missing.
+    """
+    lowest = min(marks, default=fallback)
+    if lowest != RECEITA_MARCA:
+        return lowest
+    return RECEITA_PACOTE if complete else RECEITA_MARCA
+
+
 def recipe_state(recipe: int) -> str:
-    if recipe < RECEITA_MARCA:
+    if recipe < RECEITA_PACOTE:
         return "older"
-    if recipe > RECEITA_MARCA:
+    if recipe > RECEITA_PACOTE:
         return "newer"
     return "current"
 
@@ -506,7 +521,8 @@ def check_zip(zip_path: Path, items: list[Item], pack: Path) -> ZipCheck:
     if manifest["images"] != len(found):
         raise Refused(f"The manifest counts {manifest['images']} images, but the zip holds {len(found)}.")
     marks = [entry.mark for entry in found.values() if entry.mark is not None]
-    recipe = min(marks) if marks else manifest["recipe"]
+    complete = all(item.name in found for item in items)
+    recipe = pack_recipe(marks, complete, manifest["recipe"])
     return ZipCheck(found=found, skipped=skipped, recipe=recipe)
 
 
@@ -629,7 +645,7 @@ def export_pack(pack: Path, zip_path: Path, items: list[Item]) -> dict:
                     marks.append(mark)
             if images == 0:
                 raise Failed("There are no finished images in this folder to export.")
-            recipe = min(marks) if marks else source_recipe(pack)
+            recipe = pack_recipe(marks, images == len(items), source_recipe(pack))
             manifest = {
                 "format": PACK_FORMAT,
                 "format_version": PACK_FORMAT_VERSION,
@@ -709,10 +725,11 @@ def folder_mark(path: Path) -> int:
 
 
 def folder_recipe(pack: Path, items: list[Item], fallback: int) -> int:
-    """The oldest recipe among the marked images the folder holds, or fallback when it holds none. The other
-    images are the same under every recipe, so they do not count."""
+    """The recipe the folder holds (see pack_recipe). Only the marked images it holds give marks. The other images
+    are the same under every recipe, so they count only toward the folder being complete."""
     marks = [folder_mark(item.path(pack)) for item in items if item.needs_mark and item.path(pack).is_file()]
-    return min(marks, default=fallback)
+    complete = all(item.path(pack).is_file() for item in items)
+    return pack_recipe(marks, complete, fallback)
 
 
 def write_status(pack: Path, *, recipe: int, done: int, total: int, failed: int, started: float) -> None:

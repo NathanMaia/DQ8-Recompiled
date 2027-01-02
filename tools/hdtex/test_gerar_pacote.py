@@ -1,7 +1,7 @@
 """Tests for gerar_pacote and trabalho: exit codes, the work folder, resumption, cancel and counts.
 
 Synthetic data only: fake recipe modules write 1x1 PNGs, the upscaler probe is replaced, and
-pacote.json is the approved list of 853 images. No game data and no GPU are needed. The process
+pacote.json is the list of 956 images. No game data and no GPU are needed. The process
 tests run this file again as a driver (python -I -B test_gerar_pacote.py <args>), which installs
 the fakes and calls gerar_pacote.main().
 """
@@ -40,10 +40,11 @@ FAKE_GROUPS = {
     "receitas_basicas": ("botoes", "moedas"),
     "receitas_janelas": ("paineis", "glifos"),
     "receitas_mapas": ("mapas", "mapaicones", "marcador"),
+    "receitas_controles": ("mapas_xbox", "mapas_nintendo"),
     "receitas_icones": ("icones", "retratos"),
     "receitas_folhas": (),
 }
-EXPECTED_MAPAS_GROUPS = 206 + 15 + 1  # images of mapas, mapaicones and marcador
+EXPECTED_MAPAS_GROUPS = 223 + 17 + 1  # images of mapas, mapaicones and marcador
 
 
 def fake_modules(shared: dict, wait: bool) -> dict[str, types.ModuleType]:
@@ -121,10 +122,10 @@ def driver_main(argv: list[str]) -> int:
 
 
 class ManifestAndRecipeTests(unittest.TestCase):
-    def test_manifest_has_853_images_in_three_stages(self) -> None:
+    def test_manifest_has_956_images_in_three_stages(self) -> None:
         items = gp.load_manifest(gp.MANIFEST)
-        self.assertEqual(len(items), 853)
-        self.assertEqual(Counter(item["etapa"] for item in items), {1: 368, 2: 263, 3: 222})
+        self.assertEqual(len(items), 956)
+        self.assertEqual(Counter(item["etapa"] for item in items), {1: 439, 2: 268, 3: 249})
 
     def test_manifest_with_wrong_total_is_fatal(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -346,21 +347,21 @@ class RunTests(unittest.TestCase):
                 patch.stop()
         return code, output.getvalue()
 
-    def test_full_run_makes_853_images_then_resumes_without_remaking(self) -> None:
+    def test_full_run_makes_956_images_then_resumes_without_remaking(self) -> None:
         shared = {"log": self.log}
         code, _ = self.run_main(modules=fake_modules(shared, wait=False))
         self.assertEqual(code, gp.EXIT_READY)
         status = read_status(self.saida)
         self.assertEqual((status["state"], status["done"], status["total"], status["failed"]),
-                         ("done", "853", "853", "0"))
+                         ("done", "956", "956", "0"))
         self.assertEqual(status["stage_count"], "3")
-        self.assertEqual(count_pngs(self.saida), 853)
+        self.assertEqual(count_pngs(self.saida), 956)
         self.assertEqual((self.saida / "regioes.txt").read_bytes(), gp.REGIONS.read_bytes())
-        self.assertEqual(len(self.log.read_text(encoding="utf-8").splitlines()), 853)
+        self.assertEqual(len(self.log.read_text(encoding="utf-8").splitlines()), 956)
 
         code, _ = self.run_main(modules=fake_modules({"log": self.log}, wait=False))
         self.assertEqual(code, gp.EXIT_READY)
-        self.assertEqual(len(self.log.read_text(encoding="utf-8").splitlines()), 853)
+        self.assertEqual(len(self.log.read_text(encoding="utf-8").splitlines()), 956)
 
     def test_a_work_folder_that_cannot_be_opened_is_fatal_not_failures(self) -> None:
         self.saida.write_bytes(b"a file where the package folder should be")
@@ -426,8 +427,8 @@ class RunTests(unittest.TestCase):
         self.assertEqual(code, gp.EXIT_FAILURES)
         status = read_status(self.saida)
         self.assertEqual((status["state"], status["done"], status["failed"]),
-                         ("error", "853", str(EXPECTED_MAPAS_GROUPS)))
-        self.assertIn(f"{EXPECTED_MAPAS_GROUPS} of 853 images could not be made:", status["error"])
+                         ("error", "956", str(EXPECTED_MAPAS_GROUPS)))
+        self.assertIn(f"{EXPECTED_MAPAS_GROUPS} of 956 images could not be made:", status["error"])
         self.assertIn("Try again to make only the missing ones", status["error"])
 
     def test_cancel_waiting_at_start_makes_no_image(self) -> None:
@@ -482,14 +483,17 @@ class WeightTests(unittest.TestCase):
         self.assertLessEqual(share, 0.90)
 
     def test_os_pesos_somam_o_tempo_estimado_da_geracao(self) -> None:
-        # Reference: 610 s, the sum of the weights of the current modules, with receitas_icones
-        # (363 x 103 ms = 37.4 s). It was 588 s, measured on a full generation (2026-12-25), before
-        # receitas_icones took the icones and retratos; the 5% band is unchanged.
+        # Reference: 671 s, the sum of the weights of the current modules, with receitas_icones
+        # (434 x 103 ms = 44.7 s), the 78 images added after the approved 853 and the 17 full screens
+        # at the weight of planos (17 x 2.64 s = 44.9 s). It was 626 s without the full screens, 610 s
+        # with the 853 images, and 588 s measured on a full generation (2026-12-25), before
+        # receitas_icones took the icones and retratos; the 5% band is unchanged. The 8 control variants
+        # (receitas_controles, 3.7 s in all, measured) came after that: the sum is 674 s, in the band.
         items = gp.load_manifest(gp.MANIFEST)
         owners = gp.assign_owners(items, gp.order_recipes(gp.load_recipes()))
         total_s = sum(gp.weight_of(item, owners) for item in items) / 1000
-        self.assertGreater(total_s, 0.95 * 610)
-        self.assertLess(total_s, 1.05 * 610)
+        self.assertGreater(total_s, 0.95 * 671)
+        self.assertLess(total_s, 1.05 * 671)
 
     def test_os_icones_pesam_o_que_receitas_icones_declara(self) -> None:
         items = gp.load_manifest(gp.MANIFEST)
@@ -497,7 +501,7 @@ class WeightTests(unittest.TestCase):
         icones = [item for item in items
                   if owners.get(gp.item_key(item)) is not None
                   and owners[gp.item_key(item)].name == "receitas_icones"]
-        self.assertEqual(len(icones), 363)  # icones 359 + retratos 4
+        self.assertEqual(len(icones), 434)  # icones 359 + retratos 75
         self.assertEqual({gp.weight_of(item, owners) for item in icones}, {103})
 
     def test_sem_dono_ou_sem_peso_conta_o_padrao(self) -> None:
@@ -744,10 +748,10 @@ class ProcessTests(unittest.TestCase):
             self.assertEqual(restart.wait(timeout=300), gp.EXIT_READY)
         finally:
             output.close()
-        self.assertEqual(len(second_log.read_text(encoding="utf-8").splitlines()), 853 - 300)
-        self.assertEqual(count_pngs(self.saida), 853)
+        self.assertEqual(len(second_log.read_text(encoding="utf-8").splitlines()), 956 - 300)
+        self.assertEqual(count_pngs(self.saida), 956)
         status = read_status(self.saida)
-        self.assertEqual((status["state"], status["done"], status["total"]), ("done", "853", "853"))
+        self.assertEqual((status["state"], status["done"], status["total"]), ("done", "956", "956"))
 
     def test_cancel_is_answered_within_three_seconds(self) -> None:
         process, output = self.driver(flags="wait")

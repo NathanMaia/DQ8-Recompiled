@@ -40,3 +40,5 @@ paineis 512 256 0 128 256 128 256 128 nearest parcial
 mapaicones 128 128 0 0 128 128 128 128 nearest parcial
 mapaicones 128 64 0 0 128 64 128 64 nearest parcial
 mapaicones 512 256 0 0 512 256 512 256 linear parcial
+icones 32 32 0 0 32 32 32 32 linear
+retratos 512 512 0 0 288 288 48 48 nearest parcial

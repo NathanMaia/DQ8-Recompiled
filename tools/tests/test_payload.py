@@ -2,7 +2,7 @@ import hashlib
 import importlib.util
 import io
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import stat
 import subprocess
 import tempfile
@@ -294,6 +294,12 @@ class UpscalerTests(unittest.TestCase):
                 data = (repo / "tools" / "upscaler" / name).read_bytes()
                 self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
 
+    def test_the_animevideo_x3_model_is_pinned_and_copied_with_the_others(self):
+        for name in ["models/realesr-animevideov3-x3.bin", "models/realesr-animevideov3-x3.param"]:
+            with self.subTest(name=name):
+                self.assertIn(name, payload.UPSCALER_FILES)
+                self.assertIn(name, payload.UPSCALER_MODELS)
+
     def test_a_complete_checkout_supplies_the_upscaler(self):
         self.assertTrue(payload.copy_upscaler(self.checkout, self.dest, self.pins))
         for name, data in self.contents.items():
@@ -326,6 +332,37 @@ class PlayerSourceTests(unittest.TestCase):
                      "thirdparty/fsmangav2/models/4x-FSMangaV2.bin", "thirdparty/anime4k/models/anime4k-x2-vl.bin"]:
             self.assertFalse(payload.left_out_of_player_source(name), name)
 
+    def test_the_test_docker_example_and_studio_trees_are_left_out(self):
+        for name in ["thirdparty/simde/test/cmake-packaging/CMakeLists.txt", "thirdparty/simde/docker/Dockerfile",
+                     "thirdparty/imgui/examples/README.txt", "thirdparty/imgui/examples/libs/glfw/include/GLFW/glfw3.h",
+                     "thirdparty/PS2Recomp/ps2xStudio/CMakeLists.txt"]:
+            self.assertTrue(payload.left_out_of_player_source(name), name)
+
+    def test_the_trees_are_matched_by_path_parts_not_by_text(self):
+        for name in ["thirdparty/simde/testing.h", "thirdparty/simde/dockerfile_notes.txt",
+                     "thirdparty/imgui/examples_extra.txt", "thirdparty/PS2Recomp/ps2xStudioNotes.md"]:
+            self.assertFalse(payload.left_out_of_player_source(name), name)
+
+    def test_what_the_build_reads_from_the_submodules_stays(self):
+        for name in ["thirdparty/simde/simde/arm/neon.h", "thirdparty/imgui/imgui.cpp",
+                     "thirdparty/imgui/backends/imgui_impl_sdl3.cpp", "thirdparty/imgui/misc/fonts/Roboto-Medium.ttf",
+                     "thirdparty/imgui/docs/FONTS.md", "thirdparty/PS2Recomp/ps2xAnalyzer/CMakeLists.txt"]:
+            self.assertFalse(payload.left_out_of_player_source(name), name)
+
+    def test_ps2xtest_is_left_out_and_the_build_does_not_need_it(self):
+        # tools/runtime/CMakeLists.txt lists its sources: the root adds it only when this file is there.
+        check = "thirdparty/PS2Recomp/ps2xTest/src/ee_fiber_tests.cpp"
+        self.assertTrue(payload.left_out_of_player_source(check))
+        root = (Path(__file__).resolve().parents[2] / "CMakeLists.txt").read_text(encoding="utf-8")
+        guard = root.index('if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/' + check + '")')
+        # Between the if and its else, so that it is not added without the file.
+        self.assertIn("add_subdirectory(tools/runtime", root[guard:root.index("else()", guard)])
+        self.assertEqual(root.count("add_subdirectory(tools/runtime"), 1)
+
+    def test_license_files_in_the_left_out_trees_stay(self):
+        self.assertFalse(payload.left_out_of_player_source("thirdparty/imgui/examples/libs/glfw/COPYING.txt"))
+        self.assertTrue(payload.left_out_of_player_source("thirdparty/imgui/examples/README.txt"))
+
     def test_the_copy_keeps_the_index_and_drops_the_archives(self):
         repo, dest = self.root / "repo", self.root / "dest"
         files = {"thirdparty/archives/index.json": "{}", "thirdparty/archives/README.md": "archives",
@@ -345,6 +382,28 @@ class PlayerSourceTests(unittest.TestCase):
         self.assertFalse((dest / "thirdparty" / "archives" / "SDL3-3.4.16-trimmed.tar.gz").exists())
         self.assertFalse((dest / "tools" / "upscaler").exists())
         self.assertEqual((dest / "VERSION").read_text(), "v1\n")
+
+
+class SourceReleaseListTests(unittest.TestCase):
+    def test_the_source_release_lists_the_five_trees_the_player_copy_prunes(self):
+        # release.yml packs git ls-files --recurse-submodules with nothing left out, so these
+        # trees are in the GPL source while they are tracked and checked out.
+        repo = Path(__file__).resolve().parents[2]
+        listing = subprocess.run(["git", "-C", str(repo), "ls-files", "--recurse-submodules", "-z"],
+                                 check=True, capture_output=True).stdout.decode().split("\0")
+        for tree in ["thirdparty/simde/test", "thirdparty/simde/docker", "thirdparty/imgui/examples",
+                     "thirdparty/PS2Recomp/ps2xTest", "thirdparty/PS2Recomp/ps2xStudio"]:
+            parts = PurePosixPath(tree).parts
+            self.assertTrue(any(PurePosixPath(name).parts[:len(parts)] == parts for name in listing if name), tree)
+
+
+    def test_the_workflow_packs_that_list_and_not_the_player_copy(self):
+        repo = Path(__file__).resolve().parents[2]
+        workflow = (repo / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        start = workflow.index("- name: Add the source and FFmpeg's")
+        step = workflow[start:workflow.index("- uses:", start)]
+        self.assertIn("git ls-files --recurse-submodules -z | tar", step)
+        self.assertNotIn("payload/source", step)
 
 
 class RecompilerArgsTests(unittest.TestCase):

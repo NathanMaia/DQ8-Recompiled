@@ -57,6 +57,9 @@ struct Settings {
 
     // Game
     float fastForwardSpeed = 2.0f; // 0 runs unpaced
+    // The game's Screen Size as the overlay last saw it: -1 not seen yet, 0 normal (4:3), 1 wide (16:9).
+    // The HD movies page reads it to choose the shape of the movies it makes.
+    int gameScreenSize = -1;
 };
 
 std::string serializeSettings(const Settings &settings);

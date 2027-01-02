@@ -120,6 +120,13 @@ the capture folder only when it is on, and then it wins over `DQ8_HD_TEXTURES_CA
 off, `DQ8_HD_TEXTURES_CAPTURE` still sets it. `tools/hdtex` turns those captures into the pack's
 PNGs.
 
+A button style (Xbox or Nintendo, `requestButtonIcons`) also swaps the map regions, group `mapas`, for
+their own art: `mapas_xbox/<key>.png` or `mapas_nintendo/<key>.png` in the pack replaces the region that
+`mapas/<key>.png` replaces, under the same key. The variant takes over once it is on the GPU. Until then
+the base shows only if it is already there, and nothing is asked of it. A missing or refused variant
+keeps the base, and Original draws the base alone. The style takes effect at the next presentation, with
+no restart, and a refresh looks for the missing variants again, as it does for the base.
+
 ## Button icons
 
 `requestButtonIcons` swaps the art of the controller button atlas: the PS2 face
@@ -133,6 +140,9 @@ first one playing the game. PlayStation and GameCube keep the original art,
 Switch gets Nintendo's, and every other type gets Xbox's. Auto with no
 controller playing the game (none connected, or the chosen one unplugged) keeps
 the original art.
+
+The HD pack's map regions (`mapas`) follow the same choice, through their variant folders (see HD
+interface art).
 
 ## Anisotropic filter
 

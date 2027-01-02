@@ -57,6 +57,12 @@ Overlay::Overlay(gfx::SdlGpuBackend &backend, Settings settings, std::string set
         // A generator the launcher started, or one still running, shows its progress here too.
         m_hdArt->watchPackage(m_host.hdArtPackageDir);
     }
+    if (!m_host.moviesReading) {
+        m_movies = std::make_unique<hdart::HdArtJob>(m_settingsPath, hdart::JobKind::Movies);
+        // The movies are made in the game's data folder, in mods/movies: a run of them shows here too.
+        if (const std::string dir = moviesDir(); !dir.empty())
+            m_movies->watchPackage(dir);
+    }
 }
 
 Overlay::~Overlay() {
@@ -132,9 +138,12 @@ bool Overlay::wantsFrames() {
     // An interrupted job does not: nothing about it changes between frames.
     const hdart::Snapshot job = readHdArt().snapshot;
     const bool hdArtWorking = hdart::isWorking(job.state) && !job.interrupted;
+    // The movies job is followed the same way: its end is when "HD movies are ready" is told and its folder read.
+    const hdart::Snapshot movies = readHdMovies().snapshot;
+    const bool hdMoviesWorking = hdart::isWorking(movies.state) && !movies.interrupted;
     return m_menuOpen || m_capture.active || !m_toasts.empty() || m_settings.showFps || m_statsOpen ||
            pausing() || scriptWaiting || !m_context->InputEventsQueue.empty() || m_hdArtRefresh.wasWorking ||
-           hdArtWorking || m_hdArtRefresh.owed;
+           hdArtWorking || hdMoviesWorking || m_hdArtRefresh.owed;
 }
 
 void Overlay::setMenuOpen(bool open) {
@@ -145,8 +154,9 @@ void Overlay::setMenuOpen(bool open) {
         m_settingsOpen = m_aboutOpen = m_shortcutsOpen = false;
         m_capture.active = false;
         m_closePopups = true;
-        // Opening the menu again counts the HD art pack afresh.
+        // Opening the menu again counts the HD art pack afresh, and reads the movies folder afresh.
         m_hdArtPageShown = false;
+        m_moviesPageShown = false;
     }
     applyPause();
 }
@@ -544,6 +554,12 @@ void Overlay::drawFrame() {
     }
     // Before the menu, so a refresh the job asks for is not held a frame back.
     updateHdArt();
+    updateHdMovies();
+    // The game's Screen Size, which the HD movies page takes its default shape from: saved once the game reports it.
+    if (const int wide = m_backend.gameWidescreen(); wide >= 0 && wide != m_settings.gameScreenSize) {
+        m_settings.gameScreenSize = wide;
+        markDirty();
+    }
     if (m_menuOpen)
         drawMenuBar();
     if (m_settingsOpen)
@@ -716,6 +732,8 @@ void Overlay::drawStatus() {
     std::string state = pausing() ? "Paused" : "";
     if (m_fastForward)
         state += (state.empty() ? "" : "  ") + std::string("Fast ") + speedLabel(m_settings.fastForwardSpeed);
+    // A job being made, such as "HD movies 51%, 23 min left", sits in gold before Paused.
+    std::string work = workingText();
 
     const ImGuiStyle &style = ImGui::GetStyle();
     const float iconSize = em(1.05f);
@@ -724,10 +742,17 @@ void Overlay::drawStatus() {
                   ImGui::CalcTextSize(fps).x + gap + ImGui::CalcTextSize("F1").x + em(0.8f);
     if (!state.empty())
         width += ImGui::CalcTextSize(state.c_str()).x + gap;
-    const float x = ImGui::GetWindowWidth() - width - style.WindowPadding.x - em(0.4f);
+    float x = ImGui::GetWindowWidth() - width - style.WindowPadding.x - em(0.4f);
+    // The job's text gives way before the rest of the bar does, when the menus leave no room for both.
+    const float workWidth = work.empty() ? 0.0f : ImGui::CalcTextSize(work.c_str()).x + gap;
+    if (!work.empty() && x - workWidth <= ImGui::GetCursorPosX())
+        work.clear();
+    x -= work.empty() ? 0.0f : workWidth;
     if (x <= ImGui::GetCursorPosX())
         return;
     ImGui::SetCursorPosX(x);
+    if (!work.empty())
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(palette::kGold), "%s", work.c_str());
     if (!state.empty())
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(palette::kGold), "%s", state.c_str());
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(palette::kTextMuted), "%s", fps);

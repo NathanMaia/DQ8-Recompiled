@@ -8,7 +8,7 @@
 //   gate      each image waits for the file passo-<n> in the data folder
 //   fail=K    image K is counted as failed
 //   end=X     the final state: done (default), error, cancelled, or none for no final status
-//   recipe=N  the recipe number written in status.txt (default 2, the generator's current one)
+//   recipe=N  the recipe number written in status.txt (default 3, the generator's current one)
 //   norecipe  status.txt names no recipe
 //   exit=C    the exit code (default: the one the final state implies)
 //   early     exit at once, before the lock and before any status
@@ -115,7 +115,7 @@ struct Mode {
     bool quiet = false;
     bool hang = false;
     bool child = false;
-    int recipe = 2;
+    int recipe = 3;
     bool noRecipe = false;
     std::string end = "done";
     int exitCode = -1;

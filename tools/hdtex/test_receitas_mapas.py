@@ -12,11 +12,13 @@ import threading
 import unittest
 from collections import Counter
 from pathlib import Path
+from unittest import mock
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 import dq8_textures as dq
 import hdtex_upscale as hu
+import receitas_controles as rc
 import receitas_mapas as rm
 from receitas_comum import Env
 
@@ -38,6 +40,17 @@ def _bicubico(src: str, dst: str) -> None:
             grande.save(os.path.join(dst, nome), format="PNG")
 
 
+def _diferenca(a: Image.Image, b: Image.Image) -> Image.Image:
+    """The largest difference of the four channels of two RGBA pictures, as an L picture."""
+    d = ImageChops.difference(a, b).split()
+    return ImageChops.lighter(ImageChops.lighter(d[0], d[1]), ImageChops.lighter(d[2], d[3]))
+
+
+def _abre(caminho: Path) -> Image.Image:
+    with Image.open(caminho) as im:
+        return im.convert("RGBA")
+
+
 class _EnvFalso(Env):
     def upscaler(self, model, profile=hu.MAIN_PROFILE):
         return _bicubico
@@ -57,8 +70,36 @@ class _JogoFalso:
         return img
 
 
-def _ambiente(tmp: Path, emitidos: list, falhas: list, jogo: Path | None = None) -> _EnvFalso:
-    return _EnvFalso(
+TELAS_CHAVES = frozenset((
+    "b606bc74f107427a", "8a41daa791b4ef86", "c2fa21471bb57ec8", "14d212732abd0709",
+    "604caf8de51bdfdb", "e3201ec238fdc663", "5f05e0ec1be9dc9a", "f1591ac7d412c0b4",
+    "db0ec95c2748e56c", "71914baad9ab2a41", "f27d986bc545a8d3", "25674b2394f5ea2e",
+    "86dab6f3f9d84560", "f2e51a1bb5cb6f44", "893380be4efdb08b", "ea9c3c16af84a190",
+    "ee19ae169d25a5ac",
+))
+# The four control screens of the group mapas (receitas_controles.VARIANTES), and one other full screen.
+CONTROLES = ("25674b2394f5ea2e", "f27d986bc545a8d3", "86dab6f3f9d84560", "b606bc74f107427a")
+OUTRA = "8a41daa791b4ef86"
+
+
+class _JogoTela:
+    """Stands in for the game for a full screen: black under alpha 0, a coloured centre."""
+
+    COR = (200, 120, 60)
+
+    def __init__(self, pasta: Path) -> None:
+        pass
+
+    def celula(self, item: dict) -> Image.Image:
+        cw, ch = item["tamanho"]
+        img = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+        img.paste(self.COR + (255,), (cw // 4, ch // 4, 3 * cw // 4, 3 * ch // 4))
+        return img
+
+
+def _ambiente(tmp: Path, emitidos: list, falhas: list, jogo: Path | None = None,
+              classe: type = _EnvFalso) -> _EnvFalso:
+    return classe(
         game=jogo or tmp / "jogo_inexistente",
         out=tmp / "out",
         work=tmp / "work",
@@ -74,16 +115,17 @@ class CatalogoTests(unittest.TestCase):
     def setUp(self) -> None:
         self.itens = _catalogo()
 
-    def test_escopo_soma_215(self) -> None:
+    def test_escopo_soma_232(self) -> None:
         atendidos = [i for i in self.itens if rm.atende(i)]
-        self.assertEqual(len(atendidos), 215)
+        self.assertEqual(len(atendidos), 232)
         self.assertEqual(Counter(i["grupo"] for i in atendidos),
-                         {"mapas": 206, "mapaicones": 8, "marcador": 1})
+                         {"mapas": 223, "mapaicones": 8, "marcador": 1})
 
     def test_recortes_ficam_de_fora(self) -> None:
         recortes = [i for i in self.itens
                     if i["grupo"] == "mapaicones" and i["receita"]["tipo"] == "recorte"]
-        self.assertEqual(len(recortes), 7)
+        # 7 sheets of the first approval and the 2 mapaicones sheets added by T2 (syscmd3 and menu_bg_s_mapa).
+        self.assertEqual(len(recortes), 9)
         self.assertFalse(any(rm.atende(i) for i in recortes))
 
     def test_icones_e_marcador(self) -> None:
@@ -98,7 +140,7 @@ class CatalogoTests(unittest.TestCase):
     def test_familias_do_grupo_mapas(self) -> None:
         mapas = [i for i in self.itens if i["grupo"] == "mapas"]
         self.assertEqual(Counter(rm.familia(i) for i in mapas),
-                         {"padrao": 27, "planos": 9, "linhas": 128, "mundo": 42})
+                         {"padrao": 27, "planos": 9, "linhas": 128, "mundo": 42, "telas": 17})
         cidades = [i for i in mapas if re.search(r"_navi[01]$", i["fonte"]["entrada"])]
         self.assertEqual(len(cidades), 27)
         self.assertTrue(all(rm.familia(i) == "padrao" for i in cidades))
@@ -197,6 +239,118 @@ class MundoTests(unittest.TestCase):
             rm._recorte_mundo(Image.new("RGBA", (2560, 2304)))
 
 
+class TelasTests(unittest.TestCase):
+    """The 17 full screens: their own family, read as recortes, x4plus at a 704-texel tile, and
+    no black from the transparent zone reaching the upscaler."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="rm_telas_"))
+        self.emitidos: list[str] = []
+        self.falhas: list[tuple[str, str]] = []
+        self.telas = [i for i in _catalogo() if i["grupo"] == "mapas" and rm.familia(i) == "telas"]
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_conjunto_exato_dos_17(self) -> None:
+        self.assertEqual(len(self.telas), 17)
+        self.assertEqual({i["chave"] for i in self.telas}, TELAS_CHAVES)
+        self.assertEqual({i["fonte"]["arquivo"] for i in self.telas}, rm._TELAS)
+
+    def test_todas_recorte_x4plus_tile_704(self) -> None:
+        for i in self.telas:
+            self.assertEqual(i["receita"], {"tipo": "recorte", "modo": "auto"}, i["chave"])
+            self.assertEqual(i["tamanho"], [512, 448], i["chave"])
+            self.assertEqual(i["textura"], [512, 448], i["chave"])
+            self.assertEqual(i["retangulo"], [0, 0, 512, 448], i["chave"])
+        self.assertEqual(rm.MODELOS["telas"], "realesrgan-x4plus")
+        self.assertEqual(rm.PERFIS["telas"], hu.Profile(tile=704, jobs="1:1:1"))
+
+    def test_cabem_na_linha_mapas_de_regioes(self) -> None:
+        linhas = (HERE / "regioes.txt").read_text(encoding="utf-8").splitlines()
+        self.assertIn("mapas 512 512 0 0 512 448 512 448 linear parcial", linhas)
+        for i in self.telas:
+            # The line's GS texture is the record's size, up to a power of two.
+            tw, th = i["textura"]
+            self.assertEqual((1 << (tw - 1).bit_length(), 1 << (th - 1).bit_length()), (512, 512),
+                             i["chave"])
+
+    def test_preto_sob_alfa_zero_nao_vai_ao_upscaler(self) -> None:
+        entradas: list[Image.Image] = []
+
+        def gravador(src: str, dst: str) -> None:
+            for nome in sorted(os.listdir(src)):
+                with Image.open(os.path.join(src, nome)) as im:
+                    entradas.append(im.convert("RGB"))
+            _bicubico(src, dst)
+
+        class _EnvGravador(_EnvFalso):
+            def upscaler(self, model, profile=hu.MAIN_PROFILE):
+                return gravador
+
+        item = self.telas[0]
+        original = rm._Jogo
+        rm._Jogo = _JogoTela
+        try:
+            env = _ambiente(self.tmp, self.emitidos, self.falhas, classe=_EnvGravador)
+            rm.run([item], env)
+        finally:
+            rm._Jogo = original
+        self.assertEqual(self.falhas, [])
+        self.assertEqual(self.emitidos, [item["chave"]])
+        self.assertEqual(len(entradas), 1)
+        # The padded input has the colour of the opaque centre everywhere: no black is left.
+        self.assertEqual(entradas[0].getextrema(), tuple((c, c) for c in _JogoTela.COR))
+        with Image.open(env.path(item)) as im:
+            saida = im.convert("RGBA")
+        self.assertEqual(saida.size, ((512 + 2) * 4, (448 + 2) * 4))
+        self.assertEqual(saida.getpixel((0, 0))[3], 0)  # the transparent corner
+        self.assertEqual(saida.getpixel((saida.width // 2, saida.height // 2))[3], 255)  # the centre
+
+    def _telas_de(self, chaves: tuple[str, ...]) -> list[dict]:
+        return [i for i in self.telas if i["chave"] in chaves]
+
+    def test_as_quatro_telas_de_controle_saem_com_a_camada_ps2(self) -> None:
+        itens = self._telas_de(CONTROLES + (OUTRA,))
+        self.assertEqual(len(itens), 5)
+        with mock.patch.object(rm, "_Jogo", _JogoTela):
+            # the same run with the PS2 composition switched off: com_ps2 gives the picture back
+            with mock.patch.object(rc, "com_ps2", lambda imagem, chave: imagem):
+                rm.run(itens, _ambiente(self.tmp / "sem", self.emitidos, self.falhas))
+            self.emitidos.clear()
+            rm.run(itens, _ambiente(self.tmp / "com", self.emitidos, self.falhas))
+        self.assertEqual(self.falhas, [])
+        self.assertEqual(len(self.emitidos), 5)
+        for item in itens:
+            chave = item["chave"]
+            sem = _abre(self.tmp / "sem" / "out" / "mapas" / f"{chave}.png")
+            com = _abre(self.tmp / "com" / "out" / "mapas" / f"{chave}.png")
+            if chave == OUTRA:
+                self.assertIsNone(_diferenca(com, sem).getbbox(), "another screen must not change")
+                continue
+            camada, desloca = rc.VARIANTES[chave]
+            layer = rc._camada("ps2", camada)
+            self.assertIsNotNone(_diferenca(com, sem).getbbox(), chave)
+            # the PS2 layer is drawn where it is opaque, in the picture's own coordinates
+            visto = com.crop((0, desloca, com.width, desloca + com.height))
+            opaca = layer.getchannel("A").point(lambda v: 255 if v == 255 else 0)
+            self.assertIsNone(ImageChops.multiply(_diferenca(visto, layer), opaca).getbbox(), chave)
+
+    def test_sem_as_camadas_so_as_quatro_telas_de_controle_falham(self) -> None:
+        itens = self._telas_de(CONTROLES + (OUTRA,))
+        vazia = self.tmp / "camadas_vazias"
+        vazia.mkdir()
+        env = _ambiente(self.tmp / "sem_camadas", self.emitidos, self.falhas)
+        with mock.patch.object(rc, "CAMADAS", vazia), mock.patch.object(rm, "_Jogo", _JogoTela):
+            rm.run(itens, env)
+        self.assertEqual(sorted(chave for chave, _ in self.falhas), sorted(CONTROLES))
+        self.assertTrue(all("missing layer" in msg for _chave, msg in self.falhas))
+        self.assertEqual(self.emitidos, [OUTRA])
+        for chave in CONTROLES:
+            self.assertFalse(env.path({"grupo": "mapas", "chave": chave}).exists(), chave)
+        self.assertTrue(env.path({"grupo": "mapas", "chave": OUTRA}).is_file())
+
+
 class RunTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="rm_teste_"))
@@ -235,7 +389,8 @@ class RunTests(unittest.TestCase):
     def test_fluxo_completo_com_upscaler_injetado(self) -> None:
         catalogo = _catalogo()
         escolhidos = []
-        for fam, n in (("mundo", 2), ("linhas", 2), ("padrao", 2), ("icone", 1), ("marcador", 1)):
+        for fam, n in (("mundo", 2), ("linhas", 2), ("padrao", 2), ("telas", 2), ("icone", 1),
+                       ("marcador", 1)):
             escolhidos += [i for i in catalogo if rm.atende(i) and rm.familia(i) == fam][:n]
         original_jogo = rm._Jogo
         rm._Jogo = _JogoFalso
@@ -271,7 +426,8 @@ class PesoEMosaicoTests(unittest.TestCase):
             if rm.atende(item):
                 por_familia.setdefault(rm.familia(item), rm.peso(item))
         self.assertEqual(por_familia, {"marcador": 7000, "icone": 150, "padrao": 2450,
-                                       "planos": 2640, "mundo": 3160, "linhas": 1940})
+                                       "planos": 2640, "mundo": 3160, "linhas": 1940,
+                                       "telas": 2640})
         basico = next(i for i in catalogo if i["grupo"] == "icones")
         self.assertEqual(rm.peso(basico), 100)  # not this module's: no weight of its own
 

@@ -2,6 +2,7 @@
 
 #include "launcher_cli.h"
 #include "launcher_iso.h"
+#include "launcher_layout.h"
 #include "launcher_process.h"
 #include "ui/ui_glyphs.h"
 #include "ui/ui_style.h"
@@ -17,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <iterator>
 #include <sstream>
@@ -29,9 +31,10 @@ using ui::Icon;
 namespace palette = ui::palette;
 
 namespace {
-constexpr const char *kPageNames[] = {"Your disc", "Tools", "Game folder", "Build", "Picture", "HD art", "Play"};
-constexpr Icon kPageIcons[] = {Icon::Disc, Icon::Wrench, Icon::Folder, Icon::Gear, Icon::Display, Icon::Camera,
-                               Icon::Play};
+constexpr const char *kPageNames[] = {"Your disc", "Tools",  "Game folder", "Build",   "Picture",
+                                      "HD art",   "HD movies", "Play"};
+constexpr Icon kPageIcons[] = {Icon::Disc, Icon::Wrench, Icon::Folder, Icon::Gear,   Icon::Display, Icon::Camera,
+                               Icon::Film, Icon::Play};
 // Each group's title sits above its first page in the sidebar.
 struct SidebarGroup {
     Page first;
@@ -94,7 +97,7 @@ void title(const char *text, const char *intro) {
 
 // A sidebar group's title: small and gold, like the section headings.
 void groupTitle(const char *text) {
-    ImGui::Dummy(ImVec2(0.0f, em(0.6f)));
+    ImGui::Dummy(ImVec2(0.0f, em(0.4f)));
     ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.82f);
     ImGui::PushStyleColor(ImGuiCol_Text, color(palette::kGold));
     ImGui::TextUnformatted(text);
@@ -329,7 +332,7 @@ bool countOf(const std::string &detail, uint64_t &done, uint64_t &total) {
     return total > 0;
 }
 
-// "1 image", "853 images".
+// "1 image", "956 images".
 std::string imagesWord(uint64_t count) { return std::to_string(count) + (count == 1 ? " image" : " images"); }
 
 // "1 image is missing", "3 images are missing".
@@ -366,6 +369,132 @@ std::string packRunMessage(PackPhase phase, const PackJob::Snapshot &run) {
     return (phase == PackPhase::Importing ? "The import failed." : "The pack could not be read.") + because;
 }
 
+// The local time of day in seconds from midnight: the page's clock, for the times a run is ready around.
+double secondsOfDay() {
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+#if defined(_WIN32)
+    localtime_s(&local, &now);
+#else
+    localtime_r(&now, &local);
+#endif
+    return local.tm_hour * 3600.0 + local.tm_min * 60.0 + local.tm_sec;
+}
+
+// The movies a preview's run makes: the 4:3 movies without the credits, in order of work.
+std::vector<std::string> previewSelection() {
+    std::vector<std::string> rels;
+    for (const hdmovies::Movie &movie : hdmovies::catalogue()) {
+        if (movie.shape == hdmovies::Shape::Standard && movie.group != hdmovies::Group::Credits)
+            rels.push_back(movie.rel);
+    }
+    return rels;
+}
+
+// The movies folder as this program leaves it: the movies named in made are there, with the pace the manifest keeps.
+hdmovies::Folder previewFolder(const std::vector<std::string> &made, uint64_t bytes, uint64_t ms,
+                               uint64_t msPerFrame) {
+    hdmovies::Folder folder;
+    size_t index = 0;
+    for (const hdmovies::Movie &movie : hdmovies::catalogue()) {
+        if (std::find(made.begin(), made.end(), std::string(movie.rel)) != made.end())
+            folder.presence[index] = hdmovies::Presence::Made;
+        ++index;
+    }
+    folder.bytes = bytes;
+    folder.ms = ms;
+    folder.msPerFrame = msPerFrame;
+    return folder;
+}
+
+// The fixed state of one HD movies preview: the job it shows, the folder, and the reason the movies cannot be made.
+void movieFixture(Preview preview, hdart::Snapshot &job, hdmovies::Folder &folder, std::string &problem) {
+    const std::vector<std::string> selection = previewSelection();
+    const std::vector<std::string> fiveMade = {"L5_CI_B", "TAKA_N", "P01", "TOPO", "1905"};
+    // A run at 51%: five movies made, and 602_2 under way at 173 ms a frame, which is 5.8 frames a second.
+    const auto running = [&] {
+        job.id = 7;
+        job.state = hdart::State::Running;
+        job.percent = 51;
+        job.detail = "5/17";
+        job.hasEta = true;
+        job.etaMs = 1380000;
+        job.elapsedMs = 1430000;
+        job.movies.selected = selection;
+        job.movies.made = fiveMade;
+        job.movies.current = "602_2";
+        job.movies.frame = 482;
+        job.movies.frames = 1540;
+        job.movies.etaMs = 180000;
+        job.movies.msPerFrame = 173;
+        job.movies.diskUsed = 245000000;
+        job.movies.diskTotal = 480000000;
+        folder = previewFolder(fiveMade, 245000000, 0, 173);
+    };
+    switch (preview) {
+    case Preview::HdMoviesUnavailable:
+        problem = "The movie tools are not built yet. Build the game again in the launcher.";
+        folder = previewFolder({}, 0, 0, 0);
+        break;
+    case Preview::HdMoviesChoose: folder = previewFolder({}, 0, 0, 0); break;
+    case Preview::HdMoviesRunning: running(); break;
+    case Preview::HdMoviesHung:
+        running();
+        job.interrupted = true;
+        job.alive = true;
+        break;
+    case Preview::HdMoviesStopped:
+        // Stopped by the player: no estimate, and the movie in progress is not counted.
+        running();
+        job.state = hdart::State::Cancelled;
+        job.hasEta = false;
+        job.movies.current.clear();
+        job.movies.frame = 0;
+        job.movies.etaMs = 0;
+        break;
+    case Preview::HdMoviesStoppedDisk:
+        // Stopped for lack of space: 40 MB free, 300 MB needed.
+        running();
+        job.state = hdart::State::Error;
+        job.percent = 30;
+        job.hasEta = false;
+        job.movies.current.clear();
+        job.movies.frame = 0;
+        job.movies.etaMs = 0;
+        job.movies.diskUsed = 440000000;
+        job.movies.diskStop = true;
+        job.movies.diskFree = 40000000;
+        job.movies.diskNeeded = 300000000;
+        break;
+    case Preview::HdMoviesFailed: {
+        // The run ended with two movies not made; the other fifteen are there.
+        const std::vector<std::string> failed = {"605", "A06_2"};
+        std::vector<std::string> made;
+        for (const std::string &rel : selection) {
+            if (std::find(failed.begin(), failed.end(), rel) == failed.end())
+                made.push_back(rel);
+        }
+        job.id = 7;
+        job.state = hdart::State::Error;
+        job.percent = 88;
+        job.detail = "15/17";
+        job.elapsedMs = 1980000;
+        job.failed = failed.size();
+        job.movies.selected = selection;
+        job.movies.made = made;
+        job.movies.failed = failed;
+        job.movies.msPerFrame = 173;
+        folder = previewFolder(made, 440000000, 2760000, 173);
+        break;
+    }
+    case Preview::HdMoviesReady:
+        // Every movie of the 4:3 set is there: 478 MB, made in 46 minutes.
+        folder = previewFolder(selection, 478000000, 2760000, 173);
+        break;
+    default: break;
+    }
+}
+
 // RecompLauncher's data folder, from its environment variable; empty when the
 // launcher runs on its own.
 std::filesystem::path recompLauncherFolder() { return recompLauncherData(SDL_getenv("RECOMPLAUNCHER_DATA")); }
@@ -394,10 +523,25 @@ const char *previewName(Preview preview) {
     case Preview::HdArtExport: return "hd-art-export";
     case Preview::HdArtPublishing: return "hd-art-publishing";
     case Preview::HdArtNoUpscaler: return "hd-art-no-upscaler";
+    case Preview::HdMoviesChoose: return "hd-movies-choose";
+    case Preview::HdMoviesUnavailable: return "hd-movies-unavailable";
+    case Preview::HdMoviesRunning: return "hd-movies-running";
+    case Preview::HdMoviesHung: return "hd-movies-hung";
+    case Preview::HdMoviesStopped: return "hd-movies-stopped";
+    case Preview::HdMoviesStoppedDisk: return "hd-movies-stopped-disk";
+    case Preview::HdMoviesFailed: return "hd-movies-failed";
+    case Preview::HdMoviesReady: return "hd-movies-ready";
     case Preview::Play: return "play";
     case Preview::Count: break;
     }
     return "";
+}
+
+std::string hdJobClash(hdart::JobKind starting, bool otherWorking) {
+    if (!otherWorking)
+        return std::string();
+    return starting == hdart::JobKind::Art ? "HD movies are being made. HD art can start when they end."
+                                           : "HD art is being made. HD movies can start when it ends.";
 }
 
 std::filesystem::path configPath() {
@@ -492,6 +636,7 @@ LauncherApp::~LauncherApp() {
     m_toolsCopy.cancel = true;
     if (m_toolsCopy.thread.joinable())
         m_toolsCopy.thread.join();
+    stopBuildClear();
     if (m_toolsThread.joinable())
         m_toolsThread.join();
     // The installer's watcher calls SDL, which main quits next: it polls every
@@ -619,7 +764,7 @@ bool LauncherApp::pageDone(Page page) const {
     case Page::Picture: return true;
     case Page::Build: {
         if (!m_live)
-            return m_page == Page::Play || m_page == Page::HdArt;
+            return m_page == Page::Play || m_page == Page::HdArt || m_page == Page::HdMovies;
         if (m_pipeline.running())
             return false;
         // Asked several times a frame; the files behind it change rarely.
@@ -635,6 +780,12 @@ bool LauncherApp::pageDone(Page page) const {
         return status == PackStatus::InstalledCurrent || status == PackStatus::InstalledUnknown ||
                status == PackStatus::Outdated;
     }
+    case Page::HdMovies: {
+        // Installed: every movie of the main shape is there, without the credits. The player's own files count.
+        const hdmovies::ShapeChoice choice =
+            moviesMainShape() == hdmovies::Shape::Wide ? hdmovies::ShapeChoice::Wide : hdmovies::ShapeChoice::Standard;
+        return hdmovies::missing(movieFolderShown(), choice, {true, true, true, false}).empty();
+    }
     case Page::Play:
     case Page::Count: break;
     }
@@ -649,7 +800,8 @@ bool LauncherApp::pageReachable(Page page) const {
     case Page::Picture:
     case Page::Build: return pageDone(Page::Disc) && pageDone(Page::Tools);
     case Page::Play:
-    case Page::HdArt: return pageDone(Page::Build); // optional: Play does not wait for it
+    case Page::HdArt:
+    case Page::HdMovies: return pageDone(Page::Build); // optional: Play does not wait for it
     case Page::Count: break;
     }
     return false;
@@ -689,6 +841,11 @@ void LauncherApp::startHdArt() {
         return;
     // The folder and the switch as the file has them now.
     readGameSettings();
+    if (const std::string clash = hdArtClash(); !clash.empty()) {
+        m_hdArtError = clash;
+        m_hdArtErrorJob = hdArtShown().id;
+        return;
+    }
     std::string error;
     if (!m_hdArt->start(pathUtf8(hdArtData()), pathUtf8(hdArtPackage()), error)) {
         m_hdArtError = error;
@@ -739,7 +896,117 @@ bool LauncherApp::packBusy() const {
            m_packPhase == PackPhase::Exporting;
 }
 
+// The two HD jobs write to folders of their own, but take turns: both use the whole graphics card.
+std::string LauncherApp::hdArtClash() const {
+    return hdJobClash(hdart::JobKind::Art, hdMoviesBusy() || hdart::packageBusy(pathUtf8(hdMoviesFolder())));
+}
+
+std::string LauncherApp::hdMoviesClash() const {
+    if (m_pipeline.running())
+        return "The game is being built. HD movies can start when the build ends."; // the build makes their tools
+    return hdJobClash(hdart::JobKind::Movies, hdArtBusy() || hdart::packageBusy(pathUtf8(hdArtPackage())));
+}
+
+std::string LauncherApp::buildClash() const {
+    // The build replaces programs that the movies generator is running. Reads no disk: the Build page shows it.
+    return hdMoviesBusy() ? "HD movies are being made. Building can start when they end, or when you stop them."
+                          : std::string();
+}
+
 bool LauncherApp::hdArtBusy() const { return jobWorking(hdArtShown()); }
+
+hdart::Snapshot LauncherApp::hdMoviesShown() const { return m_live ? m_hdMovies->snapshot() : m_previewHdMovies; }
+
+std::filesystem::path LauncherApp::hdMoviesFolder() const { return hdArtData() / "mods" / "movies"; }
+
+bool LauncherApp::hdMoviesBusy() const { return jobWorking(hdMoviesShown()); }
+
+const std::string &LauncherApp::hdMoviesProblem() const {
+    return m_live ? m_hdMovies->problem() : m_previewMoviesProblem;
+}
+
+const hdmovies::Folder &LauncherApp::movieFolderShown() const { return m_live ? m_movieFolder : m_previewMovieFolder; }
+
+hdmovies::ShapeSetting LauncherApp::movieShapeSetting() const {
+    switch (m_gameSettings.display.aspect) {
+    case gfx::SdlGpuAspect::Standard: return hdmovies::ShapeSetting::Standard;
+    case gfx::SdlGpuAspect::Wide: return hdmovies::ShapeSetting::Wide;
+    default: break;
+    }
+    // Auto, Native and Stretch follow the game's own Screen Size.
+    return hdmovies::ShapeSetting::Follow;
+}
+
+hdmovies::Shape LauncherApp::moviesMainShape() const {
+    return hdmovies::defaultShape(movieShapeSetting(), m_gameSettings.gameScreenSize);
+}
+
+hdmovies::View LauncherApp::moviesView() const {
+    return hdmovies::view(hdMoviesProblem().empty(), hdMoviesShown(), movieFolderShown(), moviesMainShape());
+}
+
+void LauncherApp::refreshHdMovies(bool pageOpened) {
+    if (!m_live)
+        return;
+    // The folder is read on the page's opening and when the job changes, never for every frame.
+    const std::string folder = pathUtf8(hdMoviesFolder());
+    const hdart::Snapshot job = hdMoviesShown();
+    const bool newFolder = folder != m_movieFolderFor;
+    const bool newJob =
+        job.id != m_movieCountedId || job.state != m_movieCountedState || job.detail != m_movieCountedDetail;
+    if (!newFolder && !newJob && !pageOpened)
+        return;
+    m_movieFolderFor = folder;
+    m_movieCountedId = job.id;
+    m_movieCountedState = job.state;
+    m_movieCountedDetail = job.detail;
+    m_movieFolder = hdmovies::readFolder(folder);
+}
+
+void LauncherApp::startHdMovies(const ui::MoviesActions &actions) {
+    if (!m_live || !m_persist || !m_hdMovies->available() || actions.start.empty() ||
+        actions.start.size() != actions.startNames.size())
+        return;
+    // The folder and the switch as the file has them now.
+    readGameSettings();
+    std::string error = hdMoviesClash();
+    bool started = false;
+    if (error.empty()) {
+        hdart::MovieRun run;
+        for (size_t i = 0; i < actions.start.size(); ++i)
+            run.movies.emplace_back(actions.startNames[i], actions.start[i]->frames);
+        // The pace is the folder's own, from the last run; the reference until a run has measured one.
+        const uint64_t pace = movieFolderShown().msPerFrame;
+        run.msPerFrame = pace ? pace : hdmovies::kReferenceMsPerFrame;
+        run.bytesPerFrame = hdmovies::kBytesPerFrame;
+        started = m_hdMovies->startMovies(pathUtf8(hdArtData()), pathUtf8(hdMoviesFolder()), run, error);
+        if (!started && error.empty())
+            error = "The HD movies could not be started.";
+    }
+    if (!started) {
+        m_hdMoviesError = error;
+        m_hdMoviesErrorJob = hdMoviesShown().id;
+        return;
+    }
+    m_hdMoviesError.clear();
+    // The game shows the movies only with HD movies on, as the art turns on HD interface art.
+    m_gameSettings.display.hdMovies = true;
+    writeGameSettings();
+}
+
+void LauncherApp::forceStopHdMovies() {
+    if (!m_live || !m_hdMovies)
+        return;
+    m_hdMoviesFeedbackJob = hdMoviesShown().id;
+    std::string error;
+    if (m_hdMovies->forceStop(error)) {
+        // The job is interrupted now: Continue resumes it from what is already made.
+        m_hdMoviesStopError.clear();
+        m_hdMoviesCancelSent = false;
+    } else {
+        m_hdMoviesStopError = error;
+    }
+}
 
 PackJob::Snapshot LauncherApp::packRun() const { return m_live ? m_pack.snapshot() : m_previewPack; }
 
@@ -755,9 +1022,12 @@ void LauncherApp::refreshHdArtTools() {
     }
     m_hdArtCopiesMissing = !hdArtToolsReady(payload, buildRepo());
     m_hdArt = std::make_unique<hdart::HdArtJob>(m_gameSettingsPath);
-    // Watches the texture folder's job, if it has one; nothing is started.
-    if (m_persist)
+    m_hdMovies = std::make_unique<hdart::HdArtJob>(m_gameSettingsPath, hdart::JobKind::Movies);
+    // Watches the texture folder's job and the movies folder's job, if they have one; nothing is started.
+    if (m_persist) {
         m_hdArt->watchPackage(pathUtf8(hdArtPackage()));
+        m_hdMovies->watchPackage(pathUtf8(hdMoviesFolder()));
+    }
 }
 
 void LauncherApp::setWorkspace(const std::string &folder) {
@@ -765,6 +1035,7 @@ void LauncherApp::setWorkspace(const std::string &folder) {
     if (m_live && m_persist)
         saveConfig(m_config);
     m_builtCheckedAt = -1.0e9;
+    m_buildClearDue = true;
     refreshHdArtTools();
 }
 
@@ -866,8 +1137,30 @@ void LauncherApp::pollPack() {
     }
 }
 
+void LauncherApp::startBuildClear() {
+    m_buildClearDue = false;
+    if (!m_persist || !m_payload || m_buildClear.running || m_toolsCopy.running || !buildFinished())
+        return;
+    // The thread that ran before has ended: it clears the flag last, and it is joined before the next one starts.
+    if (m_buildClear.thread.joinable())
+        m_buildClear.thread.join();
+    m_buildClear.cancel = false;
+    m_buildClear.running = true;
+    m_buildClear.thread = std::thread([this, repo = buildRepo(), workspace = utf8Path(m_config.workspace)] {
+        clearBuildFiles(repo, workspace, [this] { return m_buildClear.cancel.load(); });
+        m_buildClear.running = false;
+    });
+}
+
+void LauncherApp::stopBuildClear() {
+    m_buildClear.cancel = true;
+    if (m_buildClear.thread.joinable())
+        m_buildClear.thread.join();
+    m_buildClear.cancel = false;
+}
+
 void LauncherApp::startBuild() {
-    if (!m_live || !m_persist || m_pipeline.running() || m_toolsCopy.running || !m_disc)
+    if (!m_live || !m_persist || m_pipeline.running() || m_toolsCopy.running || !m_disc || !buildClash().empty())
         return;
     saveConfig(m_config);
     writeGameSettings();
@@ -878,6 +1171,11 @@ void LauncherApp::startBuild() {
     options.jobs = m_config.jobs;
     options.payload = m_payload;
     options.hdArtSettings = utf8Path(m_gameSettingsPath);
+    // An older launcher's folders are moved first, and the clearing of a finished build, which shares the build's
+    // folder, is ended before the build starts.
+    if (m_payload)
+        tidyWorkspace(options.workspace, options.repo);
+    stopBuildClear();
     m_pipeline.start(options, childEnvironment());
     m_buildWasRunning = true;
 }
@@ -898,9 +1196,15 @@ void LauncherApp::launchGame() {
     for (const std::string &arg : args)
         argv.push_back(arg.c_str());
     argv.push_back(nullptr);
-    keepPreviousLog(workspace / "dq8.log");
+    // The folders an older launcher left are moved before the game's log is opened in the logs folder.
+    if (m_payload)
+        tidyWorkspace(workspace, buildRepo());
+    const std::filesystem::path logs = logsFolder(workspace, m_payload.has_value());
+    std::error_code logsError;
+    std::filesystem::create_directories(logs, logsError);
+    keepPreviousLog(logs / "dq8.log");
     // The game's own log, for reports.
-    SDL_IOStream *log = SDL_IOFromFile(pathUtf8(workspace / "dq8.log").c_str(), "w");
+    SDL_IOStream *log = SDL_IOFromFile(pathUtf8(logs / "dq8.log").c_str(), "w");
     const SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, argv.data());
     SDL_SetBooleanProperty(props, SDL_PROP_PROCESS_CREATE_BACKGROUND_BOOLEAN, true);
@@ -956,7 +1260,7 @@ void LauncherApp::showPreview(Preview preview) {
     case Preview::HdArtImport:
     case Preview::HdArtImportReplace:
     case Preview::HdArtExport:
-    case Preview::HdArtPublishing: m_hdArtImages = 853; break;
+    case Preview::HdArtPublishing: m_hdArtImages = 956; break;
     default: break;
     }
     // The real check started with the window; it must not land over the fixed report.
@@ -1017,6 +1321,11 @@ void LauncherApp::showPreview(Preview preview) {
     m_previewError.clear();
     m_previewLog.clear();
     m_previewHdArt = {};
+    m_previewHdMovies = {};
+    m_previewMovieFolder = {};
+    m_previewMoviesProblem.clear();
+    m_previewMoviesDir.clear();
+    m_moviesState = ui::MoviesState{};
     m_logText.clear();
     m_logTextVersion = UINT64_MAX;
     m_revealLog = true;
@@ -1156,6 +1465,21 @@ void LauncherApp::showPreview(Preview preview) {
         m_previewHdArt = {};
         m_previewNoGenerator = true;
         break;
+    case Preview::HdMoviesChoose:
+    case Preview::HdMoviesUnavailable:
+    case Preview::HdMoviesRunning:
+    case Preview::HdMoviesHung:
+    case Preview::HdMoviesStopped:
+    case Preview::HdMoviesStoppedDisk:
+    case Preview::HdMoviesFailed:
+    case Preview::HdMoviesReady:
+        // A 4:3 game, so the shape the page offers is 4:3; the drive named is the one the stopped-for-disk text shows.
+        m_page = Page::HdMovies;
+        m_gameSettings.display.aspect = gfx::SdlGpuAspect::Standard;
+        m_gameSettings.gameScreenSize = 0;
+        m_previewMoviesDir = "F:\\Games\\DQ8Recomp\\mods\\movies";
+        movieFixture(preview, m_previewHdMovies, m_previewMovieFolder, m_previewMoviesProblem);
+        break;
     case Preview::Play:
         m_page = Page::Play;
         for (size_t i = 0; i < kStageCount; ++i)
@@ -1242,6 +1566,10 @@ void LauncherApp::update(double time) {
     pollPack();
     if (m_toolsCopy.finished.exchange(false))
         refreshHdArtTools();
+    // A finished build the window finds as it opens, or in a new workspace, drops what a build need not keep. A build
+    // that ends clears its own files, so it is not asked again here.
+    if (m_live && m_buildClearDue && !m_pipeline.running())
+        startBuildClear();
     // A finished build moves on to Play by itself; a failed one shows its log,
     // with what it takes to report it. That happens once, when the build ends.
     if (m_live) {
@@ -1257,9 +1585,10 @@ void LauncherApp::update(double time) {
         }
         m_buildWasRunning = running;
     }
-    // The Picture and HD art pages read the game's settings again when they open: the game's menu (F1)
-    // may have changed them.
-    if (m_live && m_page != m_lastPage && (m_page == Page::Picture || m_page == Page::HdArt))
+    // The Picture, HD art and HD movies pages read the game's settings again when they open: the game's menu (F1)
+    // may have changed them, and the overlay writes the Screen Size the HD movies page follows.
+    const bool pageOpened = m_page != m_lastPage;
+    if (m_live && pageOpened && (m_page == Page::Picture || m_page == Page::HdArt || m_page == Page::HdMovies))
         readGameSettings();
     // A page opened starts at its top: the page body would keep the scroll of the page before.
     if (m_page != m_lastPage) {
@@ -1271,10 +1600,13 @@ void LauncherApp::update(double time) {
     m_lastPage = m_page;
     // The texture folder's HD art job is watched on every frame, whatever page is open: the sidebar's
     // check mark and Play depend on it. Nothing is read from disk unless the folder changed.
-    if (m_live && m_persist)
+    if (m_live && m_persist) {
         m_hdArt->watchPackage(pathUtf8(hdArtPackage()));
+        m_hdMovies->watchPackage(pathUtf8(hdMoviesFolder()));
+    }
     // The HD art folder's counts are read here, outside the drawing, whatever page is open.
     refreshHdArtCount();
+    refreshHdMovies(pageOpened && m_page == Page::HdMovies);
 }
 
 void LauncherApp::draw() {
@@ -1335,6 +1667,7 @@ void LauncherApp::draw() {
     case Page::Build: drawBuildPage(); break;
     case Page::Picture: drawPicturePage(); break;
     case Page::HdArt: drawHdArtPage(); break;
+    case Page::HdMovies: drawHdMoviesPage(); break;
     case Page::Play: drawPlayPage(); break;
     case Page::Count: break;
     }
@@ -1356,17 +1689,27 @@ void LauncherApp::drawSidebar(float width) {
         ImGui::BeginDisabled(!reachable);
         const ImVec2 top = ImGui::GetCursorScreenPos();
         const float rowWidth = ImGui::GetContentRegionAvail().x;
-        if (ui::navItem(kPageNames[index], kPageIcons[index], m_page == page))
+        // The two HD jobs show their percentage while they are made, and their check mark is drawn by the item.
+        const bool hdJob = page == Page::HdArt || page == Page::HdMovies;
+        int jobPercent = -1;
+        if (page == Page::HdArt && hdArtBusy())
+            jobPercent = hdArtShown().percent;
+        else if (page == Page::HdMovies && hdMoviesBusy())
+            jobPercent = hdMoviesShown().percent;
+        const std::string percent = jobPercent >= 0 ? std::to_string(jobPercent) + "%" : std::string();
+        if (ui::navItem(kPageNames[index], kPageIcons[index], m_page == page, percent.empty() ? nullptr : percent.c_str(),
+                        hdJob && reachable && pageDone(page)))
             goTo(page);
         ImGui::EndDisabled();
         // Game folder and Picture have nothing to finish, so they never show a check mark.
-        if (reachable && pageDone(page) && page != Page::Play && page != Page::Setup && page != Page::Picture) {
+        if (reachable && pageDone(page) && !hdJob && page != Page::Play && page != Page::Setup &&
+            page != Page::Picture) {
             const float h = em(2.3f);
             ui::drawIcon(ImGui::GetWindowDrawList(), Icon::Check, ImVec2(top.x + rowWidth - em(1.1f), top.y + h * 0.5f),
                          em(1.0f), palette::kGood);
         }
     }
-    ImGui::Dummy(ImVec2(0.0f, em(1.0f)));
+    ImGui::Dummy(ImVec2(0.0f, em(0.4f)));
     ImGui::PushTextWrapPos(0.0f);
     ImGui::PushStyleColor(ImGuiCol_Text, color(palette::kTextMuted));
     ImGui::TextUnformatted("Your disc and your saves stay on this computer. Nothing from the game is "
@@ -1405,11 +1748,17 @@ void LauncherApp::drawFooter() {
         if (running)
             actions.push_back({"Cancel", Icon::Close, false, true, 1});
         else
-            actions.push_back({started ? "Build again" : "Start building", Icon::Gear, true, !m_toolsCopy.running, 2});
+            actions.push_back({started ? "Build again" : "Start building", Icon::Gear, true,
+                               !m_toolsCopy.running && buildClash().empty(), 2});
     } else if (m_page == Page::HdArt) {
         // Optional: Play is open whether or not the art is made.
         const bool made = pageDone(Page::HdArt);
         actions.push_back({made ? "Continue" : "Skip", Icon::Play, made, pageReachable(Page::Play), 3});
+    } else if (m_page == Page::HdMovies) {
+        // Optional, as HD art: Play is open whether or not the movies are made. Skip while the choice is open.
+        const bool choosing = m_moviesState.choosing || moviesView() == hdmovies::View::Choose;
+        actions.push_back({choosing ? "Skip" : "Continue", Icon::Play, pageDone(Page::HdMovies),
+                           pageReachable(Page::Play), 3});
     } else if (m_page != Page::Play) {
         const auto next = static_cast<Page>(index + 1);
         actions.push_back({"Continue", Icon::Play, true, pageDone(m_page) && pageReachable(next), 3});
@@ -1648,10 +1997,11 @@ void LauncherApp::drawSetupPage() {
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextUnformatted(pathUtf8(extractedDisc(utf8Path(m_config.workspace))).c_str());
         ImGui::PopTextWrapPos();
-        // The HD art job and a pack import or export work in this folder, so it does not change meanwhile.
+        // The HD art job, the HD movies job and a pack import or export work in this folder, so it does not change
+        // meanwhile.
         const bool packOpen = m_packPhase != PackPhase::Idle;
-        ImGui::BeginDisabled(m_pipeline.running() || m_toolsCopy.running || !m_live || hdArtBusy() || packOpen ||
-                             m_dataManaged);
+        ImGui::BeginDisabled(m_pipeline.running() || m_toolsCopy.running || !m_live || hdArtBusy() || hdMoviesBusy() ||
+                             packOpen || m_dataManaged);
         if (ui::iconButton("Change...", Icon::Folder))
             SDL_ShowOpenFolderDialog(onWorkspacePicked, new std::shared_ptr<DialogPicks>(m_picks), m_window,
                                      m_config.workspace.c_str(), false);
@@ -1667,7 +2017,8 @@ void LauncherApp::drawSetupPage() {
     ui::sectionHeader("Build");
     if (ui::beginSettings("build")) {
         ui::settingRow("Compile jobs", "More build faster but take more memory. The first build takes about 10 "
-                                       "minutes with 10 jobs on a recent computer; later ones only redo what changed.");
+                                       "minutes with 10 jobs on a recent computer, and building again after an "
+                                       "update takes about as long.");
         const int cores = std::max(1, SDL_GetNumLogicalCPUCores());
         int jobs = std::clamp(m_config.jobs, 1, cores);
         if (ImGui::SliderInt("##jobs", &jobs, 1, cores)) {
@@ -1734,34 +2085,6 @@ void LauncherApp::drawPicturePage() {
             experimentalNote();
         ui::endSettings();
     }
-    ui::sectionHeader("Movies");
-    if (ui::beginSettings("movies")) {
-        static constexpr const char *kVideoQualityLabels[] = {
-            "0 - Off",
-            "1 - Low (FSR1 2x)",
-            "2 - Medium (Restore + FSR1)",
-            "3 - High (Neural 2x)",
-            "4 - Ultra (Neural 4x)",
-        };
-        static constexpr const char *kVideoQualityHelp[] = {
-            "Raw decoded video frames (with improved YUV chroma decoding).",
-            "Smooth deblock and FSR1 2x upscaling with denoised sharpening.",
-            "Anime4K Restore CNN (deblock/deringing) + FSR1 2x upscaling.",
-            "Anime4K Restore CNN + Anime4K Upscale CNN 2x (recommended).",
-            "Anime4K Restore CNN + chained 4x Neural CNN (highest real-time quality).",
-        };
-        int vq = std::clamp(static_cast<int>(m_gameSettings.display.videoQuality), 0, 4);
-        ui::settingRow("Video quality", kVideoQualityHelp[vq]);
-        if (ImGui::SliderInt("##videoquality", &vq, 0, 4, kVideoQualityLabels[vq])) {
-            m_gameSettings.display.videoQuality = static_cast<gfx::SdlGpuVideoQuality>(vq);
-            changed = true;
-        }
-        ui::settingRow("HD replacement videos",
-                       "Plays 1080p/4K videos placed in mods/movies/ when present; falls back to the real-time filter otherwise.");
-        if (ui::toggle("hdmovies", &m_gameSettings.display.hdMovies))
-            changed = true;
-        ui::endSettings();
-    }
     if (changed)
         writeGameSettings();
 }
@@ -1794,6 +2117,12 @@ void LauncherApp::drawBuildPage() {
     const bool started = std::any_of(stages.begin(), stages.end(), [](const StageState &stage) {
         return stage.status != StageState::Status::Waiting;
     });
+    if (const std::string clash = buildClash(); !running && !clash.empty()) {
+        ui::icon(Icon::Warning, em(1.2f), palette::kWarn);
+        ImGui::SameLine(0.0f, em(0.5f));
+        wrapped(palette::kWarn, clash);
+        ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
+    }
     if (started) {
         char line[96];
         std::snprintf(line, sizeof(line), "%.0f%%", overall * 100.0);
@@ -1910,9 +2239,16 @@ void LauncherApp::drawLogTools() {
         m_logCopiedAt = m_time;
     }
     ImGui::SameLine(0.0f, em(0.6f));
-    // The whole log, for attaching to an issue.
-    if (ui::iconButton("Open log folder", Icon::Folder) && m_live)
-        openFolder(utf8Path(m_config.workspace));
+    // The whole log, for attaching to an issue: the logs folder, where the launcher keeps its logs.
+    if (ui::iconButton("Open log folder", Icon::Folder) && m_live) {
+        const std::filesystem::path logs = logsFolder(utf8Path(m_config.workspace), m_payload.has_value());
+        // An older launcher's logs are moved there first, so the folder is not shown without them.
+        if (m_payload && m_persist && !m_pipeline.running())
+            tidyWorkspace(utf8Path(m_config.workspace), buildRepo());
+        std::error_code logsError;
+        std::filesystem::create_directories(logs, logsError);
+        openFolder(logs);
+    }
     ImGui::SameLine(0.0f, em(0.6f));
     if (ui::iconButton("Report a problem", Icon::Link) && m_live)
         SDL_OpenURL("https://github.com/NathanMaia/DQ8-Recompiled/issues/new");
@@ -1963,6 +2299,19 @@ std::string LauncherApp::bugReport() const {
 
 void LauncherApp::drawHdArtPage() {
     title("HD art", "Sharper menus, icons and text, made on this computer or imported.");
+    // While the art is made (running or hung), the progress card and Stop for now come first, so they show without
+    // scrolling. Status would only repeat them, so it is left out then; Open folder moves to the files row.
+    if (hdArtBusy()) {
+        ImGui::PushID("make");
+        drawHdArtMake();
+        ImGui::PopID();
+        ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
+        drawHdArtInGame();
+        ImGui::PushID("pack");
+        drawHdArtPack(true);
+        ImGui::PopID();
+        return;
+    }
     // Every section is drawn in every state. Making comes right after Status, so its button, progress and
     // Cancel show without scrolling. Each section that has a Cancel has its own IDs: both can show at once.
     drawHdArtStatus();
@@ -2069,9 +2418,13 @@ void LauncherApp::drawHdArtMake() {
     const bool packOpen = m_packPhase != PackPhase::Idle;
     if (packOpen)
         wrapped(palette::kTextMuted, "First finish or cancel the pack import or export, further down.");
+    // The movies job makes its movies in its own folder, but one job at a time: the start waits for it.
+    const bool moviesWorking = hdMoviesBusy();
+    if (moviesWorking)
+        wrapped(palette::kTextMuted, hdJobClash(hdart::JobKind::Art, true));
     // A button that starts the generator. The click counts only on a live page.
     const auto startButton = [&](const char *label, Icon icon, bool primary) {
-        ImGui::BeginDisabled(packOpen);
+        ImGui::BeginDisabled(packOpen || moviesWorking);
         const bool pressed = ui::iconButton(label, icon, primary);
         ImGui::EndDisabled();
         return pressed && m_live;
@@ -2107,22 +2460,52 @@ void LauncherApp::drawHdArtMake() {
         return;
     }
 
+    // The card of a job that makes the art: how long is left, how far it has got and what it does now. Shared by the
+    // running and the hung states, so the card and Stop for now sit in the same place in both.
+    const auto drawJobCard = [&] {
+        ui::ProgressCard card;
+        if (shown.hasEta) {
+            card.title = hdmovies::timeLeft(shown.etaMs);
+            const uint64_t now = static_cast<uint64_t>(secondsOfDay());
+            card.note = "Ready around " + hdmovies::clockAt(now + shown.etaMs / 1000) + ".";
+        } else {
+            card.title = shown.state == hdart::State::Starting ? "Starting..." : "Working...";
+        }
+        card.percent = shown.percent;
+        uint64_t done = 0, total = 0;
+        if (countOf(shown.detail, done, total))
+            card.stats.push_back({"Images done", std::to_string(done) + " of " + std::to_string(total)});
+        if (shown.elapsedMs >= 1000)
+            card.stats.push_back({"Elapsed", clockTime(static_cast<double>(shown.elapsedMs) / 1000.0)});
+        if (shown.stageCount > 0 && shown.stageIndex >= 1 && shown.stageIndex <= shown.stageCount)
+            card.stats.push_back(
+                {"Step", std::to_string(shown.stageIndex) + " of " + std::to_string(shown.stageCount)});
+        const std::string stage = shown.stage;
+        ui::progressCard("art-job", card, [&] {
+            if (!stage.empty())
+                wrapped(palette::kTextMuted, "Now: " + stage);
+        });
+    };
+
     if (hung) {
-        // The generator still holds its folder, but its status has stopped moving: it is hung, not gone.
+        // The generator still holds its folder, but its status has stopped moving: it is hung, not gone. The card
+        // shows what it last reported, and Stop for now is still the way to end it, as while it runs.
+        drawJobCard();
+        ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
         ui::icon(Icon::Warning, em(1.2f), palette::kWarn);
         ImGui::SameLine(0.0f, em(0.5f));
         wrapped(palette::kWarn, "The generator is not responding.");
         wrapped(palette::kTextMuted, "Force stop ends it. The images already made are kept.");
         if (m_hdArtCancelSent)
-            wrapped(palette::kWarn, "Cancel sent. It has not stopped yet, because the generator is not answering.");
+            wrapped(palette::kWarn, "Stop sent. It has not stopped yet, because the generator is not answering.");
         ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
-        const char *cancelLabel = "Cancel";
+        const char *stopLabel = "Stop for now";
         if (shown.state == hdart::State::Cancelling)
-            cancelLabel = "Cancelling...";
+            stopLabel = "Stopping...";
         else if (m_hdArtCancelSent)
-            cancelLabel = "Cancel sent";
+            stopLabel = "Stop sent";
         ImGui::BeginDisabled(shown.state == hdart::State::Cancelling || m_hdArtCancelSent);
-        if (ui::iconButton(cancelLabel, Icon::Close) && m_live) {
+        if (ui::iconButton(stopLabel, Icon::Pause) && m_live) {
             m_hdArtFeedbackJob = shown.id;
             if (m_hdArt->cancel())
                 m_hdArtCancelSent = true;
@@ -2155,58 +2538,16 @@ void LauncherApp::drawHdArtMake() {
     }
 
     if (working) {
-        // A spinner that turns, the percentage and the bar: the job is moving.
-        const ImVec2 at = ImGui::GetCursorScreenPos();
-        spinner(ImGui::GetWindowDrawList(), ImVec2(at.x + em(0.7f), at.y + em(0.7f)), em(0.55f), m_time,
-                palette::kGold);
-        ImGui::Dummy(ImVec2(em(1.6f), em(1.4f)));
-        ImGui::SameLine();
-        ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.3f);
-        if (shown.percent >= 0) {
-            char percent[16];
-            std::snprintf(percent, sizeof(percent), "%d%%", shown.percent);
-            ImGui::TextUnformatted(percent);
-        } else {
-            ImGui::TextUnformatted(shown.state == hdart::State::Starting ? "Starting..." : "Working...");
-        }
-        ImGui::PopFont();
-        // The estimate is shown only when the generator gives one.
-        if (shown.hasEta) {
-            ImGui::SameLine(0.0f, em(0.8f));
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(color(palette::kTextMuted), "about %s left",
-                               duration(static_cast<double>(shown.etaMs) / 1000.0).c_str());
-        }
-        progressBar(shown.percent >= 0 ? shown.percent / 100.0 : -1.0, em(0.7f), m_time);
-        ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
-
-        // The step, then the images done and the time so far.
-        if (shown.stageCount > 0 && shown.stageIndex >= 1 && shown.stageIndex <= shown.stageCount) {
-            std::string step = "Step " + std::to_string(shown.stageIndex) + " of " + std::to_string(shown.stageCount);
-            if (!shown.stage.empty())
-                step += ": " + shown.stage;
-            wrapped(palette::kText, step);
-        } else if (!shown.stage.empty()) {
-            wrapped(palette::kText, shown.stage);
-        }
-        std::string counts;
-        uint64_t done = 0, total = 0;
-        if (countOf(shown.detail, done, total))
-            counts = std::to_string(done) + " of " + std::to_string(total) + " images";
-        if (shown.elapsedMs >= 1000) {
-            if (!counts.empty())
-                counts += "   ";
-            counts += clockTime(static_cast<double>(shown.elapsedMs) / 1000.0) + " elapsed";
-        }
-        if (!counts.empty())
-            wrapped(palette::kTextMuted, counts);
+        // The job moves. Stop for now ends it, and the images already made are kept.
+        drawJobCard();
         ImGui::Dummy(ImVec2(0.0f, em(0.3f)));
         const bool cancelling = shown.state == hdart::State::Cancelling;
         ImGui::BeginDisabled(cancelling);
-        if (ui::iconButton(cancelling ? "Cancelling..." : "Cancel", Icon::Close) && m_live)
+        if (ui::iconButton(cancelling ? "Cancelling..." : "Stop for now", Icon::Pause) && m_live)
             m_hdArt->cancel();
         ImGui::EndDisabled();
-        wrapped(palette::kTextMuted, "You can close the launcher: this keeps going.");
+        ImGui::SameLine(0.0f, em(0.6f));
+        wrapped(palette::kTextMuted, "Finished images are kept. HD movies can start when this ends.");
         return;
     }
 
@@ -2248,7 +2589,7 @@ void LauncherApp::drawHdArtMake() {
     wrapped(palette::kTextMuted, "Optional: the game plays the same without it.");
 }
 
-void LauncherApp::drawHdArtPack() {
+void LauncherApp::drawHdArtPack(bool openFolderButton) {
     ui::sectionHeader("Import and export");
     wrapped(palette::kTextMuted, "Move finished HD art between computers as a .zip file.");
     ImGui::Dummy(ImVec2(0.0f, em(0.2f)));
@@ -2266,6 +2607,14 @@ void LauncherApp::drawHdArtPack() {
     case PackPhase::Idle: {
         // Not while the generator makes art: a pack would be read or written beside the images being made.
         const bool generating = hdArtBusy();
+        if (openFolderButton) {
+            // Status is not shown while the art is made, so the folder is opened from this row.
+            ImGui::BeginDisabled(!m_hdArtFolderExists);
+            if (ui::iconButton("Open folder", Icon::Folder) && m_live)
+                openFolder(hdArtPackage());
+            ImGui::EndDisabled();
+            ImGui::SameLine(0.0f, em(0.6f));
+        }
         ImGui::BeginDisabled(generating);
         if (ui::iconButton("Import pack...", Icon::Folder) && m_live && m_persist) {
             SDL_ShowOpenFileDialog(onPackPicked, new std::shared_ptr<DialogPicks>(m_picks), m_window, kPackFilters, 2,
@@ -2389,6 +2738,57 @@ void LauncherApp::drawHdArtPack() {
     m_packScrollLeft = ImGui::GetScrollMaxY() - ImGui::GetScrollY();
     m_packPhaseShown = phase;
     m_packNoteShown = note;
+}
+
+void LauncherApp::drawHdMoviesPage() {
+    title("HD movies", "Remakes the game's cutscenes in higher quality. The originals are never changed.");
+    const hdart::Snapshot shown = hdMoviesShown();
+    // A start error belongs to the job shown when it happened: once another job is shown, it is dropped.
+    if (hdart::startErrorOutdated(m_hdMoviesErrorJob, shown.id))
+        m_hdMoviesError.clear();
+    // The Stop and Force stop feedback belongs to a hung job only.
+    const bool hung = hdart::isWorking(shown.state) && shown.interrupted && shown.alive;
+    if (!hung || shown.id != m_hdMoviesFeedbackJob) {
+        m_hdMoviesCancelSent = false;
+        m_hdMoviesStopError.clear();
+    }
+    // The switch and the filter as the file has them; the page changes them, and they are saved when it does.
+    bool hdSwitch = m_gameSettings.display.hdMovies;
+    int filter = static_cast<int>(m_gameSettings.display.videoQuality);
+    const std::filesystem::path movies = m_live ? hdMoviesFolder() : utf8Path(m_previewMoviesDir);
+    ui::MoviesPage page;
+    page.problem = hdMoviesProblem();
+    page.job = shown;
+    page.folder = movieFolderShown();
+    page.shapeSetting = movieShapeSetting();
+    page.gameWide = m_gameSettings.gameScreenSize;
+    page.otherJob = hdArtBusy();
+    page.startError = m_hdMoviesError;
+    page.stopError = m_hdMoviesStopError;
+    page.moviesDir = pathUtf8(movies);
+    page.log = "The generator's log, with the details: " + pathUtf8(movies / kHdArtWork / kHdArtLog) + ".";
+    page.cancelSent = m_hdMoviesCancelSent;
+    page.hdMovies = &hdSwitch;
+    page.filter = &filter;
+    const ui::MoviesActions actions = ui::drawMoviesPage(page, m_moviesState, secondsOfDay());
+    if (actions.settingsChanged) {
+        m_gameSettings.display.hdMovies = hdSwitch;
+        m_gameSettings.display.videoQuality = static_cast<gfx::SdlGpuVideoQuality>(filter);
+        writeGameSettings();
+    }
+    if (!actions.start.empty())
+        startHdMovies(actions);
+    if (actions.stop && m_live) {
+        m_hdMoviesFeedbackJob = shown.id;
+        if (m_hdMovies->cancel())
+            m_hdMoviesCancelSent = true;
+        else
+            m_hdMoviesStopError = "The cancel request could not be written.";
+    }
+    if (actions.forceStop)
+        forceStopHdMovies();
+    if (actions.openFolder && m_live)
+        openFolder(hdMoviesFolder());
 }
 
 void LauncherApp::drawPlayPage() {

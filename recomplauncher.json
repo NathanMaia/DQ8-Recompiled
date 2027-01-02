@@ -31,8 +31,8 @@
   ],
   "saves": ["{data}/Extracted_Usa/mc0", "{data}/Extracted_Usa/mc1"],
   "folders": {
-    "mods": [{ "path": "{data}/mods/movies" }],
-    "logs": [{ "path": "{data}" }]
+    "mods": [{ "path": "{data}/Extracted_Usa/mods" }],
+    "logs": [{ "path": "{data}/logs" }]
   },
   "actions": [
     { "id": "mods", "label": "Open Mods Folder", "open": "mods" }

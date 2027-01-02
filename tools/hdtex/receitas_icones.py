@@ -1,8 +1,8 @@
-"""Icon and portrait recipe of the HD package: the cells of icones (359) and retratos (4).
+"""Icon and portrait recipe of the HD package: the cells of icones (359) and retratos (75).
 
-Each item is one cell of the game. receitas_basicas.Jogo reads the texture record from DATA.DAT,
-and receitas_basicas._celula cuts the cell and checks it against its region key. Nothing here
-reads a capture folder.
+Each item is one cell of the game. receitas_basicas.Jogo reads the texture record from DATA.DAT
+(a raw TIM2 record for the portraits of menu/mticon.pac), and receitas_basicas._celula cuts the
+cell and checks it against its region key. Nothing here reads a capture folder.
 
 The recipe is the one the user approved (the "50% FSManga + 50% A4K" column of the approval
 tests; it was first run by the standalone script fsm.py, which is not kept here), run with the

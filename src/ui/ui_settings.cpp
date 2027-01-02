@@ -80,6 +80,16 @@ void parseBool(const std::string &text, bool &out) {
         out = false;
 }
 
+// The game's Screen Size: 0 normal, 1 wide. Any other value, -1 included, is unknown.
+void parseScreenSize(const std::string &text, int &out) {
+    if (text == "0")
+        out = 0;
+    else if (text == "1")
+        out = 1;
+    else
+        out = -1;
+}
+
 // The names the menu writes, plus the older 0 (off) and 1 (on, now sharp).
 void parseSmooth2d(const std::string &text, SdlGpuSmooth2d &out) {
     if (text == "0" || text == "false" || text == "no")
@@ -199,6 +209,7 @@ void apply(Settings &s, const std::string &section, const std::string &key, cons
         else if (key == "button_icons") parseNamed(kButtonIcons, value, s.buttonIcons);
     } else if (section == "game") {
         if (key == "fast_forward_speed") parseNumber(value, s.fastForwardSpeed, 0.0f, 16.0f);
+        else if (key == "screen_size") parseScreenSize(value, s.gameScreenSize);
     }
 }
 } // namespace
@@ -256,7 +267,8 @@ std::string serializeSettings(const Settings &s) {
     if (s.debugSavestates)
         out << "\ndebug_savestates = 1";
     out << "\nbutton_icons = " << nameOf(kButtonIcons, s.buttonIcons) << '\n'
-        << "\n[game]\nfast_forward_speed = " << s.fastForwardSpeed << '\n';
+        << "\n[game]\nfast_forward_speed = " << s.fastForwardSpeed
+        << "\nscreen_size = " << (s.gameScreenSize == 0 || s.gameScreenSize == 1 ? s.gameScreenSize : -1) << '\n';
     return out.str();
 }
 

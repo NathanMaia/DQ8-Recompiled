@@ -64,11 +64,11 @@ class CMakeSyntaxError(ValueError):
 
 
 def cmake_files():
-    """Every CMakeLists.txt and *.cmake under the repository, except the build tree."""
+    """Every CMakeLists.txt and *.cmake under the repository, except the build tree and local scratch files."""
     found = []
     for folder, dirs, files in os.walk(REPO):
         here = Path(folder)
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not (here == REPO and d == "build")]
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not (here == REPO and d in ("build", "_temp"))]
         found.extend(here / name for name in files if name == "CMakeLists.txt" or name.endswith(".cmake"))
     return sorted(found)
 

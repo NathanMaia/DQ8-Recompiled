@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace dq8::hdart {
@@ -25,7 +26,21 @@ struct Tools {
     std::string upscaler;
     std::string models;
     std::string version;
+    // The HD movie tools, from the optional keys movies_script, ffmpeg and movie_cleaner. Only a client
+    // of JobKind::Movies needs them.
+    std::string moviesScript;
+    std::string ffmpeg;
+    std::string cleaner;
 };
+
+// What a client makes: HD art, the images of the pack, or HD movies, the videos of mods/movies.
+enum class JobKind : uint8_t { Art, Movies };
+
+// The key=value lines of a text: the first '=' splits a line, and lines starting with '#' or ';' are
+// comments. Keys and values are trimmed. A UTF-8 byte order mark at the start is skipped.
+std::vector<std::pair<std::string, std::string>> keyValues(const std::string &text);
+// Reads a whole unsigned number. Leaves out as it was when the text is not one.
+bool parseNumber(const std::string &text, uint64_t &out);
 
 // Every path in this API is UTF-8. These convert to and from the file system's own form.
 std::filesystem::path pathFromUtf8(const std::string &text);
@@ -37,7 +52,8 @@ std::string pathToUtf8(const std::filesystem::path &path);
 Tools locateTools(const std::string &settingsPath, const std::string &envPath);
 
 // Why the generator cannot run with these tools; empty when its parts are all there. Windows and Linux run it.
-std::string toolsProblem(const Tools &tools);
+// JobKind::Movies runs on Windows only, with an AVX2 processor, and needs the movie tools as well.
+std::string toolsProblem(const Tools &tools, JobKind kind = JobKind::Art);
 // Why the file at path cannot be started as a program: it is missing, damaged, or a 16-bit or DOS program
 // (Windows shows a dialog for those instead of running them). Empty when it is a 32-bit or 64-bit program.
 // On Linux a file without execute permission is refused too. The generator's python is checked with this
@@ -47,18 +63,46 @@ std::string executableProblem(const std::string &path);
 // python -I -X utf8 <script> --dados <dataDir> --saida <packageDir> --upscaler <exe> --modelos <dir> --id <id>
 std::vector<std::string> generatorArguments(const Tools &tools, const std::string &dataDir,
                                             const std::string &packageDir, uint64_t id);
+// What a movies run makes: each movie's rel ("E904/904_A1") and its frame count, in the order of work, and the
+// pace and size the generator starts from. msPerFrame and bytesPerFrame must not be 0.
+struct MovieRun {
+    std::vector<std::pair<std::string, uint64_t>> movies;
+    uint64_t msPerFrame = 0;
+    uint64_t bytesPerFrame = 0;
+};
+// python -I -X utf8 <movies script> --dados <dataDir> --saida <moviesDir> --filmes <rel=frames,...>
+//   --ms-quadro <n> --bytes-quadro <n> --upscaler <exe> --modelos <dir> --ffmpeg <exe> --limpador <exe> --id <id>
+std::vector<std::string> movieArguments(const Tools &tools, const std::string &dataDir, const std::string &moviesDir,
+                                        const MovieRun &run, uint64_t id);
 // The arguments as one command line, quoted the way the C runtime reads them back.
 std::string commandLine(const std::vector<std::string> &args);
 // How to end a hung generator by hand, as a sentence to add after an error. It starts with a space.
-std::string manualStopHint();
+std::string manualStopHint(JobKind kind = JobKind::Art);
 
 // The state status.txt gives. None: there is no status yet.
 enum class State : uint8_t { None, Starting, Running, Cancelling, Cancelled, Error, Done };
 // Starting, Running and Cancelling: a job is going.
 bool isWorking(State state);
-// The recipe the generator writes as recipe=<n> in status.txt: RECEITA_MARCA in tools/hdtex/receitas_comum.py.
-// tools/tests/test_hdart_recipe.py checks that both numbers are the same.
-inline constexpr uint64_t kRecipe = 2;
+// The recipe the generator writes as recipe=<n> in status.txt: RECEITA_PACOTE in tools/hdtex/receitas_comum.py.
+// It is not the mark RECEITA_MARCA that the PNGs carry. tools/tests/test_hdart_recipe.py checks that the numbers match.
+inline constexpr uint64_t kRecipe = 3;
+
+// The HD movies part of status.txt. All of it stays empty or 0 for a job that makes art.
+struct MovieStatus {
+    std::string current;                             // movie: the movie in progress, by its rel ("E904/904_A1")
+    uint64_t frame = 0;                              // movie_frame
+    uint64_t frames = 0;                             // movie_frames
+    uint64_t etaMs = 0;                              // movie_eta_ms: time left in the movie in progress
+    uint64_t msPerFrame = 0;                         // ms_per_frame: the pace measured so far; 0 until the first block
+    std::vector<std::string> selected;               // movies: every rel of the run, in order of work
+    std::vector<std::string> made;                   // movies_made: the rels finished, including those already there
+    std::vector<std::string> failed;                 // movies_failed: the rels that could not be made
+    uint64_t diskUsed = 0;                           // disk_used, in bytes
+    uint64_t diskTotal = 0;                          // disk_total, in bytes
+    bool diskStop = false;                           // stop=disk: the run stopped for lack of space
+    uint64_t diskFree = 0;                           // disk_free, with diskStop
+    uint64_t diskNeeded = 0;                         // disk_needed, with diskStop
+};
 
 // One reading of status.txt. A key that is missing or unreadable keeps its default, unknown keys
 // and lines without '=' are ignored, and hasState is false unless a known state was read.
@@ -82,6 +126,7 @@ struct Status {
     uint64_t recipe = 0; // the recipe the generator wrote; 0 when status.txt names none
     uint64_t failed = 0;
     std::string error;
+    MovieStatus movies;
 };
 Status parseStatus(const std::string &text);
 
@@ -121,8 +166,10 @@ struct Snapshot {
     uint64_t elapsedMs = 0;
     uint64_t failed = 0;
     std::string error;
+    MovieStatus movies; // the movies part of the job, as status.txt gives it
 };
-Snapshot makeSnapshot(const Status &status, const Heartbeat &heartbeat, uint64_t nowMs);
+// recipe is the recipe a finished job must have to be current: the art's kRecipe, or 0 for no check (movies).
+Snapshot makeSnapshot(const Status &status, const Heartbeat &heartbeat, uint64_t nowMs, uint64_t recipe = kRecipe);
 
 // id 0 is no job. A start that fails removes the old status, so the job shown becomes 0 and the
 // error of that start must stay; only another job's id drops it.
@@ -179,12 +226,15 @@ struct PackRefresh {
 // The images of a pack folder that the game can read: <group>/<16 lowercase hex digits>.png. Folders whose
 // name starts with '_' (work, capture) are not groups. Reads the disk: not for every frame.
 uint64_t countPackImages(const std::string &packageDir);
+// True while a generator holds the work folder's lock in packageDir: some job is making images or movies there.
+// Reads the disk: not for every frame.
+bool packageBusy(const std::string &packageDir);
 
 class HdArtJob {
 public:
     // settingsPath is the game's settings.ini. Its folder is searched for hdart-tools.txt, unless
-    // DQ8_HDART_TOOLS names another.
-    explicit HdArtJob(const std::string &settingsPath);
+    // DQ8_HDART_TOOLS names another. kind picks the generator this client runs: the art or the movies.
+    explicit HdArtJob(const std::string &settingsPath, JobKind kind = JobKind::Art);
     // Stops watching. A generator this process started keeps running.
     ~HdArtJob();
     HdArtJob(const HdArtJob &) = delete;
@@ -200,6 +250,10 @@ public:
     // starting on it, that job is watched and nothing starts; the result is still true. False, with
     // error, when nothing can start. Relative folders are taken from the current folder.
     bool start(const std::string &dataDir, const std::string &packageDir, std::string &error);
+    // Starts the movies generator of a JobKind::Movies client: it makes the movies of run into moviesDir, whose
+    // work folder is moviesDir/_trabalho. The same rules as start. False, with error, for an empty run or a run
+    // whose msPerFrame or bytesPerFrame is 0.
+    bool startMovies(const std::string &dataDir, const std::string &moviesDir, const MovieRun &run, std::string &error);
     // Watches the job in packageDir without starting one, for a client that did not start it. The
     // folder is read once; watching the same folder again does nothing and touches no disk.
     void watchPackage(const std::string &packageDir);
@@ -223,8 +277,15 @@ private:
     // Follows the job in folder, whose first reading is `first`, from now on. It is not this
     // process's job: its process, exit error and cancel request are dropped.
     void follow(const std::string &folder, const Status &first, uint64_t now);
+    // Starts the generator whose command line is args, for job id, in the work folder of package. The common part
+    // of start and startMovies: it takes the lock check, the log and the status reset.
+    bool launch(const std::filesystem::path &package, const std::vector<std::string> &args, uint64_t id,
+                std::string &error);
+    // The recipe this client's finished jobs must have: kRecipe for art, 0 (no check) for movies.
+    uint64_t recipe() const { return kind_ == JobKind::Art ? kRecipe : 0; }
 
     Tools tools_;
+    JobKind kind_ = JobKind::Art;
     std::string problem_;
     mutable std::mutex mutex_;
     std::condition_variable wake_;

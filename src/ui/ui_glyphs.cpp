@@ -473,6 +473,16 @@ void drawIcon(ImDrawList *list, Icon kind, ImVec2 c, float size, ImU32 color) {
         list->PathLineTo(at(0.12f, -0.12f));
         list->PathStroke(color, t);
         break;
+    case Icon::Film:
+        // A strip of film: the frame, a picture window, and sprocket holes down both edges.
+        list->AddRect(at(-0.44f, -0.34f), at(0.44f, 0.34f), color, s * 0.04f, t);
+        list->AddRect(at(-0.24f, -0.22f), at(0.24f, 0.22f), color, 0.0f, t);
+        for (int hole = -1; hole <= 1; ++hole) {
+            const float y = static_cast<float>(hole) * 0.22f;
+            list->AddRectFilled(at(-0.37f, y - 0.05f), at(-0.31f, y + 0.05f), color);
+            list->AddRectFilled(at(0.31f, y - 0.05f), at(0.37f, y + 0.05f), color);
+        }
+        break;
     }
 }
 

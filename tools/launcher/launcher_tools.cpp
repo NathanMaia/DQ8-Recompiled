@@ -1,12 +1,15 @@
 #include "launcher_tools.h"
 
 #include "launcher_iso.h"
+#include "launcher_pipeline.h"
 
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <chrono>
 #include <fstream>
 #include <system_error>
+#include <thread>
 
 namespace dq8::launcher {
 namespace {
@@ -25,6 +28,16 @@ constexpr const char *kCheckoutUpscaler = "tools/upscaler/realesrgan-ncnn-vulkan
 #endif
 // The HD art locator, beside the game's settings.ini; src/ui/hdart_job.cpp reads it.
 constexpr const char *kLocatorFile = "hdart-tools.txt";
+#if defined(_WIN32)
+// ERROR_SHARING_VIOLATION: another process has the locator open, so the rename over it must wait.
+constexpr int kSharingViolation = 32; // the file to rename is open
+constexpr int kAccessDenied = 5;      // the file it replaces is open
+constexpr int kRenameRetries = 20; // 20 tries 50 ms apart: about a second at most
+constexpr auto kRenameWait = std::chrono::milliseconds(50);
+bool heldByReader(const std::error_code &ec) {
+    return ec.category() == std::system_category() && (ec.value() == kSharingViolation || ec.value() == kAccessDenied);
+}
+#endif
 
 std::string home() {
     if (const char *value = SDL_getenv("HOME"))
@@ -628,6 +641,17 @@ HdArtTools writeHdArtTools(const std::filesystem::path &settingsFile, const Payl
     std::error_code ec;
     if (!folder.empty())
         std::filesystem::create_directories(folder, ec);
+    // The HD movie tools, written on Windows only, where making movies is available. The build puts ffmpeg and the
+    // cleaner beside the game's executable, in the source it is made from: the unpacked source, or the checkout when
+    // there is none.
+    std::string movieKeys;
+#if defined(_WIN32)
+    const std::filesystem::path repo = unpacked.empty() ? checkout : unpacked;
+    const std::filesystem::path ffmpeg = gamePath(repo).parent_path() / "ffmpeg.exe";
+    const std::filesystem::path cleaner = gamePath(repo).parent_path() / "dq8-movie-cleaner.exe";
+    movieKeys = "movies_script=" + pathUtf8(source / "tools" / "hdmovies" / "gerar_filmes.py") + "\n" +
+                "ffmpeg=" + pathUtf8(ffmpeg) + "\n" + "movie_cleaner=" + pathUtf8(cleaner) + "\n";
+#endif
     const std::filesystem::path file = folder / kLocatorFile;
     // Written beside the old one and renamed over it, so the reader never sees half a file.
     const std::filesystem::path temporary = folder / (std::string(kLocatorFile) + ".tmp");
@@ -638,7 +662,7 @@ HdArtTools writeHdArtTools(const std::filesystem::path &settingsFile, const Payl
             << "script=" << pathUtf8(source / "tools" / "hdtex" / "gerar_pacote.py") << '\n'
             << "upscaler=" << pathUtf8(upscaler) << '\n'
             << "models=" << pathUtf8(models) << '\n'
-            << "version=" << version << '\n';
+            << movieKeys << "version=" << version << '\n';
         out.close();
         if (!out) {
             error = "Cannot write " + pathUtf8(temporary) + ".";
@@ -646,6 +670,14 @@ HdArtTools writeHdArtTools(const std::filesystem::path &settingsFile, const Payl
         }
     }
     std::filesystem::rename(temporary, file, ec);
+#if defined(_WIN32)
+    // A reader that holds the locator for a moment (a virus scanner, the search indexer) makes the rename fail. It
+    // is tried again for a short time, and only for the two errors an open file gives.
+    for (int retry = 0; heldByReader(ec) && retry < kRenameRetries; ++retry) {
+        std::this_thread::sleep_for(kRenameWait);
+        std::filesystem::rename(temporary, file, ec);
+    }
+#endif
     if (ec) {
         error = "Cannot replace " + pathUtf8(file) + ": " + ec.message();
         std::filesystem::remove(temporary, ec);

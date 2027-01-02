@@ -38,6 +38,11 @@ RETRATO = pz.Item("retratos", "dddd", (2, 2))
 CATALOGO = (BOTAO, BOTAO2, ICONE, RETRATO)
 
 
+def catalogue_total() -> int:
+    """The number of images that the real pacote.json says it lists (its total)."""
+    return json.loads((HERE / "pacote.json").read_text(encoding="utf-8"))["total"]
+
+
 def chunk(kind: bytes, body: bytes) -> bytes:
     crc = zlib.crc32(body, zlib.crc32(kind)) & 0xFFFFFFFF
     return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", crc)
@@ -436,7 +441,7 @@ class ExportTests(PackTestCase):
         self.assertEqual(code, pz.EXIT_OK, lines)
         self.assertIn("images=3", lines)
         self.assertIn("recipe=2", lines)
-        self.assertIn("recipe_state=current", lines)
+        self.assertIn("recipe_state=older", lines)  # one image is missing, so the pack is not the current one
         self.assertIn("missing=1", lines)
         self.assertEqual(lines[-1], "result=ok")
         with zipfile.ZipFile(self.zip) as archive:
@@ -452,6 +457,23 @@ class ExportTests(PackTestCase):
                          (pz.PACK_FORMAT, 1, 3))
         self.assertEqual(manifest["recipe"], 2)
         self.assertNotIn(str(self.root), json.dumps(manifest))
+
+    def test_complete_folder_exports_the_package_recipe_and_examinar_agrees(self) -> None:
+        self.write_image(self.pack, BOTAO, make_png())
+        self.write_image(self.pack, BOTAO2, make_png())
+        self.write_image(self.pack, ICONE, make_png(mark=2))
+        self.write_image(self.pack, RETRATO, make_png(mark=2))
+        code, lines = self.run_cli("exportar", self.zip)
+        self.assertEqual(code, pz.EXIT_OK, lines)
+        self.assertIn("images=4", lines)
+        self.assertIn("recipe=3", lines)
+        self.assertIn("recipe_state=current", lines)
+        with zipfile.ZipFile(self.zip) as archive:
+            self.assertEqual(json.loads(archive.read(pz.PACK_MANIFEST).decode("utf-8"))["recipe"], 3)
+        code, lines = self.run_cli("examinar", self.zip, self.root / "vazia")
+        self.assertEqual(code, pz.EXIT_OK, lines)
+        self.assertIn("recipe=3", lines)
+        self.assertIn("recipe_state=current", lines)
 
     def test_export_is_the_same_bytes_every_time(self) -> None:
         self.write_image(self.pack, BOTAO, make_png())
@@ -584,13 +606,35 @@ class ImportTests(PackTestCase):
         code, lines = self.importar(self.zip)
         self.assertEqual(code, pz.EXIT_OK, lines)
         self.assertIn("recipe=2", lines)
-        self.assertIn("recipe_state=current", lines)
+        self.assertIn("recipe_state=older", lines)
 
     def test_newer_recipe_is_reported_as_newer(self) -> None:
-        self.make_source_zip(((ICONE, make_png(mark=3)),))
+        self.make_source_zip(((ICONE, make_png(mark=4)),))
         code, lines = self.importar(self.zip)
         self.assertEqual(code, pz.EXIT_OK, lines)
         self.assertIn("recipe_state=newer", lines)
+
+    def test_complete_catalogue_imports_as_the_package_recipe(self) -> None:
+        self.make_source_zip(((BOTAO, make_png()), (BOTAO2, make_png()), (ICONE, make_png(mark=2)),
+                              (RETRATO, make_png(mark=2))))
+        code, lines = self.importar(self.zip)
+        self.assertEqual(code, pz.EXIT_OK, lines)
+        self.assertIn("images=4", lines)
+        self.assertIn("recipe=3", lines)
+        self.assertIn("recipe_state=current", lines)
+        status = (self.pack / "_trabalho" / "status.txt").read_text(encoding="utf-8")
+        self.assertIn("recipe=3\n", status)
+
+    def test_a_missing_image_is_recipe_two_and_older(self) -> None:
+        self.make_source_zip(((BOTAO, make_png()), (ICONE, make_png(mark=2)), (RETRATO, make_png(mark=2))))
+        code, lines = self.run_cli("examinar", self.zip)
+        self.assertEqual(code, pz.EXIT_OK, lines)
+        self.assertIn("recipe=2", lines)
+        self.assertIn("recipe_state=older", lines)
+        code, lines = self.importar(self.zip)
+        self.assertEqual(code, pz.EXIT_OK, lines)
+        status = (self.pack / "_trabalho" / "status.txt").read_text(encoding="utf-8")
+        self.assertIn("recipe=2\n", status)
 
     def test_foreign_entries_are_skipped_and_the_zip_regions_are_ignored(self) -> None:
         self.make_source_zip(((ICONE, make_png(mark=2)),))
@@ -702,6 +746,17 @@ class FolderRecipeTests(PackTestCase):
     def test_unfinished_marked_image_in_the_folder_counts_as_one(self) -> None:
         status, _ = self.import_over([(ICONE, make_png(mark=2)[:-12])], [(BOTAO, make_png())])
         self.assertEqual(status, "1")
+
+    def test_folder_that_becomes_complete_records_the_package_recipe(self) -> None:
+        status, lines = self.import_over([(BOTAO, make_png()), (BOTAO2, make_png()), (ICONE, make_png(mark=2))],
+                                         [(RETRATO, make_png(mark=2))])
+        self.assertEqual(status, "3")
+        self.assertIn("recipe=2", lines)  # the zip holds one image, so its own count stays at recipe 2
+
+    def test_folder_missing_an_image_keeps_recipe_two(self) -> None:
+        status, _ = self.import_over([(BOTAO, make_png()), (ICONE, make_png(mark=2)), (RETRATO, make_png(mark=2))],
+                                     [(BOTAO, make_png())])
+        self.assertEqual(status, "2")
 
 
 def files_of(folder: Path) -> dict[str, bytes]:
@@ -1270,11 +1325,34 @@ class RecoveryTests(PackTestCase):
         self.assertEqual(seen, [(False, False)])
 
 
+class RecipeRuleTests(unittest.TestCase):
+    """pack_recipe: the recipe of a zip or folder from its marks, and recipe_state against RECEITA_PACOTE."""
+
+    def test_the_oldest_mark_is_the_recipe_unless_it_is_the_mark(self) -> None:
+        self.assertEqual(pz.pack_recipe([1, 2], True, 3), 1)
+        self.assertEqual(pz.pack_recipe([4, 2], False, 2), 2)
+        self.assertEqual(pz.pack_recipe([4], False, 2), 4)
+
+    def test_without_marks_the_fallback_is_the_recipe(self) -> None:
+        self.assertEqual(pz.pack_recipe([], False, 1), 1)
+        self.assertEqual(pz.pack_recipe([], True, 2), pz.RECEITA_PACOTE)
+
+    def test_the_mark_is_the_package_recipe_only_when_every_image_is_there(self) -> None:
+        self.assertEqual(pz.pack_recipe([2, 2], True, 1), pz.RECEITA_PACOTE)
+        self.assertEqual(pz.pack_recipe([2, 2], False, 1), pz.RECEITA_MARCA)
+
+    def test_recipe_state_compares_with_the_package_recipe(self) -> None:
+        self.assertEqual(pz.recipe_state(pz.RECEITA_MARCA), "older")
+        self.assertEqual(pz.recipe_state(pz.RECEITA_PACOTE), "current")
+        self.assertEqual(pz.recipe_state(pz.RECEITA_PACOTE + 1), "newer")
+
+
 class CatalogTests(unittest.TestCase):
-    def test_real_catalogue_lists_853_unique_images(self) -> None:
+    def test_real_catalogue_lists_every_image_of_its_total_once(self) -> None:
+        total = catalogue_total()
         items = pz.load_items(HERE / "pacote.json")
-        self.assertEqual(len(items), 853)
-        self.assertEqual(len({item.name for item in items}), 853)
+        self.assertEqual(len(items), total)
+        self.assertEqual(len({item.name for item in items}), total)
 
 
 class CommandLineTests(unittest.TestCase):
@@ -1304,10 +1382,11 @@ class CommandLineTests(unittest.TestCase):
             code, lines = self.run_script("exportar", "--pacote", str(pack), "--zip", str(zip_path))
             self.assertEqual(code, pz.EXIT_OK, lines)
             self.assertIn("images=1", lines)
-            self.assertIn("missing=852", lines)
+            self.assertIn(f"missing={catalogue_total() - 1}", lines)
             code, lines = self.run_script("examinar", "--pacote", str(root / "vazia"), "--zip", str(zip_path))
             self.assertEqual(code, pz.EXIT_OK, lines)
             self.assertIn("new=1", lines)
+            self.assertIn("recipe_state=older", lines)  # no marked image and no run record: recipe 1
             self.assertEqual(lines[-1], "result=ok")
 
 

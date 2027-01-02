@@ -130,6 +130,8 @@ UPSCALER_FILES = {
     "models/realesrgan-x4plus.param": "35330ececcea33b6c397a72548e788d5d53becee4734c50b7fada36e89f10a86",
     "models/realesrgan-x4plus-anime.bin": "fe01c269cfd10cdef8e018ab66ebe750cf79c7af4d1f9c16c737e1295229bacc",
     "models/realesrgan-x4plus-anime.param": "2b8fb6e0ae4d2d85704ca08c119a2f5ea40add4f2ecd512eb7f4cd44b6127ed4",
+    "models/realesr-animevideov3-x3.bin": "548a36f9c3f4ab8da56cd3b13badf23968bee207b396dad14d04b830e5f2ab2d",
+    "models/realesr-animevideov3-x3.param": "d1a5755008791d09b57e3425fc9dd0bd26b00fdf79c606210bc0e693f8230881",
 }
 # Microsoft's OpenMP runtime, which the upscaler loads. The repository does not keep it (it is
 # Microsoft's file), so the payload always takes it from the release zip below. The copy the
@@ -389,11 +391,24 @@ def checkout_version(repo: Path) -> str:
     return git("rev-parse", "--short=7", "HEAD") + ("-dirty" if dirty else "")
 
 
+# Submodule trees that no build reads, which a player's copy leaves out: simde's tests and Docker
+# files, imgui's examples, and PS2Recomp's studio GUI and tests. tools/runtime compiles the tests'
+# sources, so the root CMakeLists.txt adds it only when they are there.
+LEFT_OUT_OF_PLAYER_SOURCE = tuple(PurePosixPath(tree).parts for tree in (
+    "thirdparty/simde/test", "thirdparty/simde/docker", "thirdparty/imgui/examples",
+    "thirdparty/PS2Recomp/ps2xStudio", "thirdparty/PS2Recomp/ps2xTest",
+))
+
+
 def left_out_of_player_source(name: str) -> bool:
     """Whether a player's copy leaves out a tracked file: the source archives, whose
-    index.json and README.md stay, and the upscaler, which the payload keeps under
-    tools/ of its own. The source release takes both from the checkout."""
+    index.json and README.md stay, the upscaler, which the payload keeps under tools/ of
+    its own, and the trees in LEFT_OUT_OF_PLAYER_SOURCE, except their license files. Trees
+    are matched by path parts, so thirdparty/simde/testing.h stays. The source release takes
+    every tracked file from the checkout, so it loses none of these."""
     path = PurePosixPath(name)
+    if any(path.parts[:len(tree)] == tree for tree in LEFT_OUT_OF_PLAYER_SOURCE):
+        return not path.name.lower().startswith(("license", "licence", "copying", "notice"))
     if path.parent == PurePosixPath("thirdparty/archives"):
         return name.endswith(".tar.gz")
     return path.parts[:2] == ("tools", "upscaler")

@@ -1,21 +1,23 @@
 """Recipes for the map group: grupo mapas, the navimark02 icons and the marcador.
 
 run(items, env) follows the contract in receitas_comum.py. Served here (atende):
-- every mapas item of pacote.json, 206 in all: 27 town maps ('padrao'), 9 plain
-  maps ('planos'), 42 sheets of the world map ('mundo') and 128 navigation lines
-  ('linhas');
+- every mapas item of pacote.json, 223 in all: 27 town maps ('padrao'), 9 plain
+  maps ('planos'), 42 sheets of the world map ('mundo'), 128 navigation lines
+  ('linhas') and 17 full screens ('telas');
 - the mapaicones with a 'celula' recipe, the 8 navimark02 icons ('icone');
 - the marcador, one cell ('marcador').
 The 7 mapaicones with a 'recorte' recipe are not served here.
 
 Every picture goes through hu.run. The main profile is hu.MAIN_PROFILE (-t 200),
-except the plain maps, the lines and the world map, which take one 704-texel tile
-(PERFIS). RESERVE_PROFILE is the fallback when the GPU refuses a run. The maps use
-realesrgan-x4plus; the icons and the marcador use realesrgan-x4plus-anime. The
-alpha is bicubic, except for the lines and the world map:
+except the plain maps, the lines, the world map and the full screens, which take one
+704-texel tile (PERFIS). RESERVE_PROFILE is the fallback when the GPU refuses a run.
+The maps use realesrgan-x4plus; the icons and the marcador use realesrgan-x4plus-anime.
+The alpha is bicubic, except for the lines and the world map:
 
 - padrao: the town maps, the cell as it is.
 - planos: the plain maps, the cell as it is, at 704 texels.
+- telas: the full screens, the cell as it is, at 704 texels. The four control screens (opm01,
+  opm02, opm03, torisetsu) get their PS2 layer from receitas_controles.com_ps2 before the save.
 - linhas: the drawing is in the alpha. The inverted alpha goes in as opaque ink
   on white. The model's grey comes back as alpha, clamped to the 1-texel range of
   the source, and the colour comes from a ramp of the texture's own alpha-to-grey
@@ -39,6 +41,7 @@ from PIL import Image, ImageChops
 
 import dq8_textures as dq
 import hdtex_upscale as hu
+import receitas_controles
 from receitas_comum import Env
 
 CATALOGO = Path(__file__).with_name("pacote.json")
@@ -52,7 +55,7 @@ W, H = 512, 448
 MUNDO_LINHAS, MUNDO_COLUNAS = 6, 7
 # Texels of real neighbour context around a world-map sheet.
 MARGEM = 64
-ORDEM = ("marcador", "icone", "padrao", "planos", "mundo", "linhas")
+ORDEM = ("marcador", "icone", "padrao", "planos", "mundo", "linhas", "telas")
 MODELOS = {
     "marcador": MODELO_MARCADOR,
     "icone": MODELO_ICONE,
@@ -60,21 +63,32 @@ MODELOS = {
     "planos": MODELO_MAPA,
     "mundo": MODELO_MAPA,
     "linhas": MODELO_MAPA,
+    "telas": MODELO_MAPA,
 }
 # Tile profile of the main upscaler per family; the others use hu.MAIN_PROFILE (-t 200).
 # Measured against the approved package: the town maps and the icons reproduce it at 200.
 # The plain maps, the world map and the lines need one 704-texel tile: at 200 the sea
 # plains differ by up to 3.16 on average (limit 1.0) and the world map by 1.35, while at
 # 704 they reproduce the approved byte for byte. At 200 the lines differ by up to 0.20.
+# The full screens (telas) are new and not measured on their own: they take the plain maps' tile.
 PERFIS = {
     "planos": hu.Profile(tile=704, jobs="1:1:1"),
     "mundo": hu.Profile(tile=704, jobs="1:1:1"),
     "linhas": hu.Profile(tile=704, jobs="1:1:1"),
+    "telas": hu.Profile(tile=704, jobs="1:1:1"),
 }
 
 _FOLHA = re.compile(r"menu/wmap/[a-f]0[0-6]\.img")
 _LINHA = re.compile(r"naviline\d*$")
 _PLANOS = frozenset(("sea_navi", "wmap", "nabibase", "monmap", "map_app"))
+# The 17 full screens: 512x448 records of these 11 files, read as recorte. The Square Enix logo of
+# title_1.img is left out. The names are exact: title/wmap.img is a plain map, not a full screen.
+_TELAS = frozenset((
+    "menu/torisetsu_1.img", "title/title_1.img", "menu/morimemo_1.pak", "menu/msteam_bg1.img",
+    "event/system/opm01.img", "event/system/opm02.img", "event/system/opm03.img",
+    "event/system/opm04.img", "event/system/opm05.img", "event/system/opm06.img",
+    "event/system/opm07.img",
+))
 
 
 def atende(item: dict) -> bool:
@@ -87,12 +101,14 @@ def atende(item: dict) -> bool:
 
 
 def familia(item: dict) -> str:
-    """Recipe of an item this module serves: marcador, icone, padrao, planos, mundo or linhas."""
+    """Recipe of an item this module serves: marcador, icone, padrao, planos, mundo, linhas or telas."""
     if item["grupo"] == "marcador":
         return "marcador"
     if item["grupo"] == "mapaicones":
         return "icone"
     arquivo, nome = item["fonte"]["arquivo"], item["fonte"]["entrada"]
+    if arquivo in _TELAS:
+        return "telas"
     if _FOLHA.fullmatch(arquivo) and nome == arquivo[10:13]:
         return "mundo"
     if _LINHA.search(nome):
@@ -105,7 +121,9 @@ def familia(item: dict) -> str:
 # Work of an item per family in ms (the estimate gerar_pacote uses for progress), measured per item in
 # a full generation from scratch. The marcador is the one item of its family, and its time also holds
 # the setup of this module (the maps catalogue, about 6 s), which the run pays once, before it.
-PESOS = {"marcador": 7000, "icone": 150, "padrao": 2450, "planos": 2640, "mundo": 3160, "linhas": 1940}
+# The full screens are not measured yet: their weight is borrowed from planos, the same model and tile.
+PESOS = {"marcador": 7000, "icone": 150, "padrao": 2450, "planos": 2640, "mundo": 3160, "linhas": 1940,
+         "telas": 2640}
 
 
 def peso(item: dict) -> int:
@@ -301,6 +319,8 @@ def _lote(fam: str, lote: list, jogo: _Jogo, mundo, env: Env, ups: dict) -> None
             try:
                 with Image.open(saida) as im:
                     final = _final(fam, im.convert("RGBA"), origem)
+                if fam == "telas":
+                    final = receitas_controles.com_ps2(final, item["chave"])
                 env.save(item, final)
             except hu.Cancelled:
                 raise

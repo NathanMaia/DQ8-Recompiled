@@ -121,11 +121,33 @@ class RecompLauncherManifestTests(unittest.TestCase):
                 self.assertTrue(path.startswith("{data}/DQ8Recomp-source"))
                 self.assertTrue(path.endswith("build/game/launcher-built.txt"))
 
-    def test_saves_folders_actions_and_exit_codes(self):
+    def test_start_prepare_saves_and_config_stay_as_released(self):
+        # These stay as the released manifest has them, though the folders below moved. The Quiver ignores "folders"
+        # and "saves" and uses the paths its own catalog fixes, and RecompLauncher matches saves by their position in
+        # this list: a change here would send a player's saves somewhere else. The start's DQ8_HD_MOVIES_DIR stays
+        # too, so the game also looks in the old mods/movies folder, where a player's own movies are, beside the ones
+        # it makes in Extracted_Usa/mods/movies (the PS2Recomp MPEG stub reads both).
         data = manifest()
+        self.assertEqual(data["start"], {
+            "program": PROGRAMS,
+            "args": ["--play", "--disc={input:game}", "--workspace={data}"],
+            "env": {"DQ8_HD_MOVIES_DIR": "{data}/mods/movies"}})
+        self.assertEqual(data["prepare"], {
+            "program": PROGRAMS,
+            "args": ["--prepare", "--disc={input:game}", "--workspace={data}"],
+            "done": ["{data}/DQ8Recomp-source/build/game/launcher-built.txt"]})
         self.assertEqual(data["saves"], ["{data}/Extracted_Usa/mc0", "{data}/Extracted_Usa/mc1"])
-        self.assertEqual(data["folders"], {"mods": [{"path": "{data}/mods/movies"}],
-                                           "logs": [{"path": "{data}"}]})
+        self.assertEqual(data["config"], [
+            {"id": "main", "format": "ini", "file": [{"path": "{data}/settings.ini"}]}])
+
+    def test_folders_follow_the_launcher_layout(self):
+        # The mods folder is the game's data folder's: the movies, and the HD art pack's textures, both under
+        # Extracted_Usa. The logs are the workspace's logs folder, where the launcher writes them with a payload.
+        self.assertEqual(manifest()["folders"], {"mods": [{"path": "{data}/Extracted_Usa/mods"}],
+                                                 "logs": [{"path": "{data}/logs"}]})
+
+    def test_actions_and_exit_codes(self):
+        data = manifest()
         for action in data["actions"]:
             if "open" in action:
                 self.assertIn(action["open"], data["folders"])

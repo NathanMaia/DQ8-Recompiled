@@ -1,6 +1,6 @@
 {
  "versao": 1,
- "descricao": "Folhas da fase 5 para receitas_folhas.py. folhas: as 13 folhas de paineis e as 7 de mapaicones (arquivo, folha no disco, estado do GS, imagem, regiao do recorte e chave region_key). fundo: papel de parede da loja (nmlcmd2). pecas: pecas de cada rotulo para isola (u0, v0, u1, v1, [escala x, escala y, origem], vezes), de pecas.json da fase 5. celulas: as 40 celulas de paineis que sao azulejos das grades de folhas (rotulo da folha, linha_regioes antiga e retangulo na folha); a imagem vem de receitas_janelas.azulejos.",
+ "descricao": "Folhas da fase 5 para receitas_folhas.py. folhas: as 18 folhas de paineis e as 9 de mapaicones (arquivo, folha no disco, estado do GS, imagem, regiao do recorte e chave region_key). fundo: papel de parede da loja (nmlcmd2). periodico: true marca um pedaco de papel de parede que se repete (regiao reg, cortada com margem periodica); modelo: modelo do upscaler de uma folha de mapaicones (padrao realesrgan-x4plus-anime). pecas: pecas de cada rotulo para isola (u0, v0, u1, v1, [escala x, escala y, origem], vezes), de pecas.json da fase 5. celulas: as 40 celulas de paineis que sao azulejos das grades de folhas (rotulo da folha, linha_regioes antiga e retangulo na folha); a imagem vem de receitas_janelas.azulejos.",
  "folhas": [
   {
    "grupo": "paineis",
@@ -276,6 +276,112 @@
    "chave": "78d9cd0b4f21ede5"
   },
   {
+   "grupo": "paineis",
+   "rotulo": "menubg_item",
+   "arq": "menu/menubg_item.img",
+   "folha": "menu_bg_b_256_item",
+   "estado": [
+    256,
+    256
+   ],
+   "img": [
+    256,
+    256
+   ],
+   "reg": [
+    0,
+    0,
+    256,
+    256
+   ],
+   "chave": "e5dc1a167ac7dabd"
+  },
+  {
+   "grupo": "paineis",
+   "rotulo": "menubg_mons",
+   "arq": "menu/menubg_mons.img",
+   "folha": "menu_bg_b_256_mon",
+   "estado": [
+    256,
+    256
+   ],
+   "img": [
+    256,
+    256
+   ],
+   "reg": [
+    0,
+    0,
+    256,
+    256
+   ],
+   "chave": "1b1a069d71682fd9"
+  },
+  {
+   "grupo": "paineis",
+   "rotulo": "menubg_tech",
+   "arq": "menu/menubg_tech.img",
+   "folha": "menu_bg_b_256_team",
+   "estado": [
+    256,
+    256
+   ],
+   "img": [
+    256,
+    256
+   ],
+   "reg": [
+    0,
+    0,
+    256,
+    256
+   ],
+   "chave": "1208224aa359ebd2"
+  },
+  {
+   "grupo": "paineis",
+   "rotulo": "menu_bg_b_256",
+   "arq": "menu/menu_bgfrm3.img",
+   "folha": "menu_bg_b_256",
+   "estado": [
+    256,
+    256
+   ],
+   "img": [
+    256,
+    256
+   ],
+   "reg": [
+    0,
+    0,
+    256,
+    256
+   ],
+   "chave": "0b40e1409087a46a"
+  },
+  {
+   "grupo": "paineis",
+   "rotulo": "menu_bg_s_fundo",
+   "arq": "menu/menu_bgfrm3.img",
+   "folha": "menu_bg_s",
+   "estado": [
+    512,
+    256
+   ],
+   "img": [
+    512,
+    256
+   ],
+   "reg": [
+    256,
+    128,
+    512,
+    256
+   ],
+   "chave": "fa17f510e6d41ba4",
+   "periodico": true
+  },
+  {
    "grupo": "mapaicones",
    "rotulo": "dng_sys_a",
    "arq": "map/c01/c01i01.nav",
@@ -421,6 +527,49 @@
     256
    ],
    "chave": "a62c94aa183dc9a3"
+  },
+  {
+   "grupo": "mapaicones",
+   "rotulo": "menu_bg_s_mapa",
+   "arq": "menu/menu_bgfrm3.img",
+   "folha": "menu_bg_s",
+   "estado": [
+    512,
+    256
+   ],
+   "img": [
+    512,
+    256
+   ],
+   "reg": [
+    0,
+    0,
+    512,
+    256
+   ],
+   "chave": "1aba83f5929eb5af",
+   "modelo": "realesrgan-x4plus"
+  },
+  {
+   "grupo": "mapaicones",
+   "rotulo": "syscmd3",
+   "arq": "menu/cmd4_1.pac",
+   "folha": "syscmd3",
+   "estado": [
+    128,
+    128
+   ],
+   "img": [
+    128,
+    128
+   ],
+   "reg": [
+    0,
+    0,
+    128,
+    128
+   ],
+   "chave": "926ca40f0058d2b7"
   }
  ],
  "celulas": [
@@ -484,7 +633,8 @@
    256,
    128
   ],
-  "chave": "bf27144546857406"
+  "chave": "bf27144546857406",
+  "periodico": true
  },
  "pecas": {
   "gaiji2": [

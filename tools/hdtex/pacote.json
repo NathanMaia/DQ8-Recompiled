@@ -1,8 +1,8 @@
 {
  "versao": 1,
- "descricao": "Pacote HD aprovado (853 imagens): de onde sai cada chave no DATA.DAT. A chave e region_key do recorte da textura decodificada (escala GS).",
+ "descricao": "Pacote HD (956 imagens: as 853 aprovadas, 95 acrescentadas e 8 variantes de controles Xbox e Nintendo): de onde sai cada chave no DATA.DAT. A chave e region_key do recorte da textura decodificada (escala GS).",
  "fonte_aprovada": "Extracted_Usa/mods/textures, menos as excluidas",
- "total": 853,
+ "total": 956,
  "excluidas": [
   {
    "grupo": "paineis",
@@ -12449,6 +12449,636 @@
   },
   {
    "grupo": "retratos",
+   "chave": "04df6d9e70ff9a08",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     4,
+     3
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    192,
+    144,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "06cd4e93531be23d",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     3,
+     1
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    144,
+    48,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "079bec21b3634b71",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     0,
+     1
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    0,
+    48,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "09a3e0eee0388646",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     0,
+     2
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    0,
+    96,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "0b22cb167f42f20f",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     0,
+     4
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    0,
+    192,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "0e1c842ae507b062",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     1,
+     0
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    48,
+    0,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "0f1ac0f1956876c7",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     1,
+     1
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    48,
+    48,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "122611fe0339d249",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     4,
+     1
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    192,
+    48,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "145b3873b9c35215",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     3,
+     2
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    144,
+    96,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "15fb181cb3646f49",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     1,
+     5
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    48,
+    240,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "19fa71cc6e91233d",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     3,
+     1
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    144,
+    48,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "1ae209790e1b10fc",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     3,
+     0
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    144,
+    0,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "275455060fdbb1bb",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     1,
+     2
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    48,
+    96,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "28157c7f424cc51b",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     4,
+     0
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    192,
+    0,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "299bc87c2e15e560",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     0,
+     5
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    0,
+    240,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "32b6d3b8dfa4fb93",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     5,
+     0
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    240,
+    0,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "33044c6f2bf1ca4a",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     4,
+     2
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    192,
+    96,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "36bc467b05d3e26e",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     1,
+     5
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    48,
+    240,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
    "chave": "36ea6caf38277a47",
    "tamanho": [
     48,
@@ -12476,6 +13106,251 @@
    ],
    "retangulo": [
     0,
+    48,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "3b403d280b034cd3",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     2,
+     0
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    96,
+    0,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "3bb91159db0e6078",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     3,
+     3
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    144,
+    144,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "3f59cfc1b4efd9f1",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     3,
+     3
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    144,
+    144,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "485beb131dabb8a6",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     1,
+     4
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    48,
+    192,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "49c749c71db93b4c",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     0,
+     4
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    0,
+    192,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "4d0a556b93c7813f",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     3,
+     5
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    144,
+    240,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "546b77df8da2ec51",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     2,
+     1
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    96,
     48,
     48,
     48
@@ -12517,6 +13392,706 @@
   },
   {
    "grupo": "retratos",
+   "chave": "61c1e1b0aebcd024",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     0,
+     1
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    0,
+    48,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "65b4cac39f96a65e",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     0,
+     3
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    0,
+    144,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "6ab597f3ce67d4eb",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     1,
+     4
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    48,
+    192,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "6ffbaa629015c252",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     2,
+     1
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    96,
+    48,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "70a464d62bae96e4",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     1,
+     3
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    48,
+    144,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "73f1a5d099721ec2",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     3,
+     0
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    144,
+    0,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "777fcf634b9cd38b",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     3,
+     5
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    144,
+    240,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "7df871691b2c5ef0",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     5,
+     5
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    240,
+    240,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "7f09a78c1feefba7",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     3,
+     4
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    144,
+    192,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "816744f2fb10ce5b",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     4,
+     5
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    192,
+    240,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "84db5cf11c811ed7",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     2,
+     2
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    96,
+    96,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "85b91128cb7ddbb9",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     5,
+     1
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    240,
+    48,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "862f0f8db191d02b",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     1,
+     1
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    48,
+    48,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "8ac8410d529e1220",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     4,
+     2
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    192,
+    96,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "8c67c42d42a37a30",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     2,
+     0
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    96,
+    0,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "8eca24262eab36ab",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     2,
+     4
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    96,
+    192,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "8ee4fbd166e0aec5",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     4,
+     0
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    192,
+    0,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "91ab116b2757b84f",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     2,
+     2
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    96,
+    96,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "943834fd3758393a",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     2,
+     3
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    96,
+    144,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "972a3ca94b4d6685",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     1,
+     3
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    48,
+    144,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
    "chave": "978da4b4837616ad",
    "tamanho": [
     48,
@@ -12551,6 +14126,426 @@
   },
   {
    "grupo": "retratos",
+   "chave": "9adad37d0ba0cc4c",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     0,
+     0
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    0,
+    0,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "9c5d8f5ec936381c",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     4,
+     3
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    192,
+    144,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "a43691167d77ed95",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     0,
+     0
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    0,
+    0,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "a4641dcdd71bf2b6",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     1,
+     0
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    48,
+    0,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "ac5b38b8f88474db",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     5,
+     2
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    240,
+    96,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "ad4db2f339d11a00",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     4,
+     4
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    192,
+    192,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "ae0cca1794ee80da",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     5,
+     5
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    240,
+    240,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "b053550abef4e942",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     5,
+     3
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    240,
+    144,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "b431442b24b9e948",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     4,
+     4
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    192,
+    192,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "ba26029b7284ab1a",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     0,
+     5
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    0,
+    240,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "bda0b85c4627ed3c",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     5,
+     4
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    240,
+    192,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "ca97e2113be81429",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     2,
+     3
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    96,
+    144,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
    "chave": "cdb303f4a59899d6",
    "tamanho": [
     48,
@@ -12579,6 +14574,496 @@
    "retangulo": [
     0,
     0,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "da35b703f2d80abf",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     5,
+     0
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    240,
+    0,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "e525d8ed2ed17520",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     2,
+     4
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    96,
+    192,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "e61837e8a5568031",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     0,
+     2
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    0,
+    96,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "e6262eb77eb3bc4b",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     5,
+     2
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    240,
+    96,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "eb7a9967a91bf66b",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     2,
+     5
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    96,
+    240,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "eff05cb76ca16ffe",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     5,
+     1
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    240,
+    48,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "f11356e33371b508",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     5,
+     4
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    240,
+    192,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "f446f2e9130070a7",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     1,
+     2
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    48,
+    96,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "f48d8693b74bdba1",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     2,
+     5
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    96,
+    240,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "f52950f944bc2399",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     3,
+     2
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    144,
+    96,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "f6adbd879b5717d8",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     0,
+     3
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    0,
+    144,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "fc916a3f9d32e825",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     4,
+     1
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 80,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    192,
+    48,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "fe89bbb316da2be3",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     5,
+     3
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    240,
+    144,
+    48,
+    48
+   ]
+  },
+  {
+   "grupo": "retratos",
+   "chave": "fec90d06fc507fbb",
+   "tamanho": [
+    48,
+    48
+   ],
+   "etapa": 1,
+   "receita": {
+    "tipo": "celula",
+    "modo": "linear",
+    "linha_regioes": 44,
+    "celula": [
+     4,
+     5
+    ]
+   },
+   "fonte": {
+    "arquivo": "menu/mticon.pac",
+    "entrada": "tim2",
+    "deslocamento": 84192,
+    "paleta": "embutida",
+    "alfa": "metade"
+   },
+   "textura": [
+    288,
+    288
+   ],
+   "retangulo": [
+    192,
+    240,
     48,
     48
    ]
@@ -14979,6 +17464,35 @@
   },
   {
    "grupo": "paineis",
+   "chave": "0b40e1409087a46a",
+   "tamanho": [
+    256,
+    256
+   ],
+   "etapa": 2,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "menu/menu_bgfrm3.img",
+    "entrada": "menu_bg_b_256",
+    "deslocamento": 144,
+    "paleta": "embutida"
+   },
+   "textura": [
+    256,
+    256
+   ],
+   "retangulo": [
+    0,
+    0,
+    256,
+    256
+   ]
+  },
+  {
+   "grupo": "paineis",
    "chave": "0c4b904b3ab4ab83",
    "tamanho": [
     32,
@@ -15043,6 +17557,35 @@
     56,
     24,
     24
+   ]
+  },
+  {
+   "grupo": "paineis",
+   "chave": "1208224aa359ebd2",
+   "tamanho": [
+    256,
+    256
+   ],
+   "etapa": 2,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "menu/menubg_tech.img",
+    "entrada": "menu_bg_b_256_team",
+    "deslocamento": 80,
+    "paleta": "embutida"
+   },
+   "textura": [
+    256,
+    256
+   ],
+   "retangulo": [
+    0,
+    0,
+    256,
+    256
    ]
   },
   {
@@ -15203,6 +17746,35 @@
     0,
     32,
     32
+   ]
+  },
+  {
+   "grupo": "paineis",
+   "chave": "1b1a069d71682fd9",
+   "tamanho": [
+    256,
+    256
+   ],
+   "etapa": 2,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "menu/menubg_mons.img",
+    "entrada": "menu_bg_b_256_mon",
+    "deslocamento": 80,
+    "paleta": "embutida"
+   },
+   "textura": [
+    256,
+    256
+   ],
+   "retangulo": [
+    0,
+    0,
+    256,
+    256
    ]
   },
   {
@@ -20482,6 +23054,35 @@
   },
   {
    "grupo": "paineis",
+   "chave": "e5dc1a167ac7dabd",
+   "tamanho": [
+    256,
+    256
+   ],
+   "etapa": 2,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "menu/menubg_item.img",
+    "entrada": "menu_bg_b_256_item",
+    "deslocamento": 80,
+    "paleta": "embutida"
+   },
+   "textura": [
+    256,
+    256
+   ],
+   "retangulo": [
+    0,
+    0,
+    256,
+    256
+   ]
+  },
+  {
+   "grupo": "paineis",
    "chave": "e7b77c3c0547703e",
    "tamanho": [
     32,
@@ -20972,6 +23573,35 @@
   },
   {
    "grupo": "paineis",
+   "chave": "fa17f510e6d41ba4",
+   "tamanho": [
+    256,
+    128
+   ],
+   "etapa": 2,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "menu/menu_bgfrm3.img",
+    "entrada": "menu_bg_s",
+    "deslocamento": 66768,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    256
+   ],
+   "retangulo": [
+    256,
+    128,
+    256,
+    128
+   ]
+  },
+  {
+   "grupo": "paineis",
    "chave": "fa93a43eb1771def",
    "tamanho": [
     32,
@@ -21133,6 +23763,35 @@
     96,
     32,
     32
+   ]
+  },
+  {
+   "grupo": "mapaicones",
+   "chave": "1aba83f5929eb5af",
+   "tamanho": [
+    512,
+    256
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "menu/menu_bgfrm3.img",
+    "entrada": "menu_bg_s",
+    "deslocamento": 66768,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    256
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    256
    ]
   },
   {
@@ -21395,6 +24054,35 @@
     0,
     40,
     32
+   ]
+  },
+  {
+   "grupo": "mapaicones",
+   "chave": "926ca40f0058d2b7",
+   "tamanho": [
+    128,
+    128
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "menu/cmd4_1.pac",
+    "entrada": "syscmd3",
+    "deslocamento": 307296,
+    "paleta": "embutida"
+   },
+   "textura": [
+    128,
+    128
+   ],
+   "retangulo": [
+    0,
+    0,
+    128,
+    128
    ]
   },
   {
@@ -21986,6 +24674,35 @@
   },
   {
    "grupo": "mapas",
+   "chave": "14d212732abd0709",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "menu/morimemo_1.pak",
+    "entrada": "morimemo2",
+    "deslocamento": 160,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas",
    "chave": "16ae305d5893821c",
    "tamanho": [
     512,
@@ -22446,6 +25163,35 @@
    "fonte": {
     "arquivo": "menu/wmap/b02.img",
     "entrada": "b02",
+    "deslocamento": 80,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas",
+   "chave": "25674b2394f5ea2e",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "event/system/opm02.img",
+    "entrada": "opm_g02",
     "deslocamento": 80,
     "paleta": "embutida"
    },
@@ -23788,6 +26534,35 @@
   },
   {
    "grupo": "mapas",
+   "chave": "5f05e0ec1be9dc9a",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "menu/morimemo_1.pak",
+    "entrada": "morimemo1w",
+    "deslocamento": 692032,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas",
    "chave": "5fa04efcad4d4b68",
    "tamanho": [
     512,
@@ -23807,6 +26582,35 @@
     "arquivo": "map/t03/t03i01.nav",
     "entrada": "t03i01naviline2",
     "deslocamento": 528288,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas",
+   "chave": "604caf8de51bdfdb",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "menu/morimemo_1.pak",
+    "entrada": "morimemo0w",
+    "deslocamento": 230784,
     "paleta": "embutida"
    },
    "textura": [
@@ -24400,6 +27204,35 @@
   },
   {
    "grupo": "mapas",
+   "chave": "71914baad9ab2a41",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "menu/msteam_bg1.img",
+    "entrada": "mons_team_bg",
+    "deslocamento": 144,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas",
    "chave": "727507d9016a34f8",
    "tamanho": [
     512,
@@ -24910,6 +27743,35 @@
   },
   {
    "grupo": "mapas",
+   "chave": "86dab6f3f9d84560",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "event/system/opm03.img",
+    "entrada": "opm_g03",
+    "deslocamento": 80,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas",
    "chave": "87506fe5c6353ed8",
    "tamanho": [
     512,
@@ -25012,6 +27874,35 @@
   },
   {
    "grupo": "mapas",
+   "chave": "893380be4efdb08b",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "event/system/opm05.img",
+    "entrada": "opm_g15",
+    "deslocamento": 80,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas",
    "chave": "89ece0d96552e979",
    "tamanho": [
     512,
@@ -25065,6 +27956,35 @@
     "arquivo": "map/t02/t02i05.nav",
     "entrada": "t02i05naviline0",
     "deslocamento": 66976,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas",
+   "chave": "8a41daa791b4ef86",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "title/title_1.img",
+    "entrada": "title",
+    "deslocamento": 264592,
     "paleta": "embutida"
    },
    "textura": [
@@ -26338,6 +29258,35 @@
   },
   {
    "grupo": "mapas",
+   "chave": "b606bc74f107427a",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "menu/torisetsu_1.img",
+    "entrada": "torisetsu",
+    "deslocamento": 80,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas",
    "chave": "b66c9cb8e415b491",
    "tamanho": [
     512,
@@ -26731,6 +29680,35 @@
     "arquivo": "menu/wmap/c03.img",
     "entrada": "c03",
     "deslocamento": 80,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas",
+   "chave": "c2fa21471bb57ec8",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "title/title_1.img",
+    "entrada": "title_w",
+    "deslocamento": 495056,
     "paleta": "embutida"
    },
    "textura": [
@@ -27494,6 +30472,35 @@
   },
   {
    "grupo": "mapas",
+   "chave": "db0ec95c2748e56c",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "menu/morimemo_1.pak",
+    "entrada": "morimemo2w",
+    "deslocamento": 1153280,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas",
    "chave": "dc88c82ff4b5b5fa",
    "tamanho": [
     512,
@@ -27800,6 +30807,35 @@
   },
   {
    "grupo": "mapas",
+   "chave": "e3201ec238fdc663",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "menu/morimemo_1.pak",
+    "entrada": "morimemo1",
+    "deslocamento": 461408,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas",
    "chave": "e4aa47155bd5d87c",
    "tamanho": [
     512,
@@ -27921,6 +30957,35 @@
     "arquivo": "map/d01/d01_02.nav",
     "entrada": "d01_02naviline",
     "deslocamento": 224,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas",
+   "chave": "ea9c3c16af84a190",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "event/system/opm06.img",
+    "entrada": "opm_g20",
+    "deslocamento": 80,
     "paleta": "embutida"
    },
    "textura": [
@@ -28174,6 +31239,35 @@
   },
   {
    "grupo": "mapas",
+   "chave": "ee19ae169d25a5ac",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "event/system/opm07.img",
+    "entrada": "opm_g07",
+    "deslocamento": 80,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas",
    "chave": "f0670a7e88ce79eb",
    "tamanho": [
     512,
@@ -28208,6 +31302,64 @@
   },
   {
    "grupo": "mapas",
+   "chave": "f1591ac7d412c0b4",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "menu/morimemo_1.pak",
+    "entrada": "morimemo0",
+    "deslocamento": 922656,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas",
+   "chave": "f27d986bc545a8d3",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "event/system/opm01.img",
+    "entrada": "opm_g01",
+    "deslocamento": 80,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas",
    "chave": "f2cdde6aba75c971",
    "tamanho": [
     512,
@@ -28227,6 +31379,35 @@
     "arquivo": "menu/navi_frm/m06_navi.pak",
     "entrada": "m06_navi0",
     "deslocamento": 17792,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas",
+   "chave": "f2e51a1bb5cb6f44",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "event/system/opm04.img",
+    "entrada": "opm_g10",
+    "deslocamento": 80,
     "paleta": "embutida"
    },
    "textura": [
@@ -28646,6 +31827,238 @@
     0,
     32,
     32
+   ]
+  },
+  {
+   "grupo": "mapas_xbox",
+   "chave": "f27d986bc545a8d3",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "event/system/opm01.img",
+    "entrada": "opm_g01",
+    "deslocamento": 80,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas_xbox",
+   "chave": "25674b2394f5ea2e",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "event/system/opm02.img",
+    "entrada": "opm_g02",
+    "deslocamento": 80,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas_xbox",
+   "chave": "86dab6f3f9d84560",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "event/system/opm03.img",
+    "entrada": "opm_g03",
+    "deslocamento": 80,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas_xbox",
+   "chave": "b606bc74f107427a",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "menu/torisetsu_1.img",
+    "entrada": "torisetsu",
+    "deslocamento": 80,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas_nintendo",
+   "chave": "f27d986bc545a8d3",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "event/system/opm01.img",
+    "entrada": "opm_g01",
+    "deslocamento": 80,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas_nintendo",
+   "chave": "25674b2394f5ea2e",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "event/system/opm02.img",
+    "entrada": "opm_g02",
+    "deslocamento": 80,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas_nintendo",
+   "chave": "86dab6f3f9d84560",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "event/system/opm03.img",
+    "entrada": "opm_g03",
+    "deslocamento": 80,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
+   ]
+  },
+  {
+   "grupo": "mapas_nintendo",
+   "chave": "b606bc74f107427a",
+   "tamanho": [
+    512,
+    448
+   ],
+   "etapa": 3,
+   "receita": {
+    "tipo": "recorte",
+    "modo": "auto"
+   },
+   "fonte": {
+    "arquivo": "menu/torisetsu_1.img",
+    "entrada": "torisetsu",
+    "deslocamento": 80,
+    "paleta": "embutida"
+   },
+   "textura": [
+    512,
+    448
+   ],
+   "retangulo": [
+    0,
+    0,
+    512,
+    448
    ]
   }
  ]

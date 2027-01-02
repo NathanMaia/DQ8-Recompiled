@@ -49,6 +49,7 @@ add_library(dq8_launcher_ui STATIC
     "${DQ8_IMGUI_DIR}/backends/imgui_impl_sdl3.cpp"
     "${DQ8_IMGUI_DIR}/backends/imgui_impl_sdlgpu3.cpp"
     "${DQ8_ROOT}/src/ui/ui_glyphs.cpp"
+    "${DQ8_ROOT}/src/ui/ui_movies.cpp"
     "${DQ8_ROOT}/src/ui/ui_settings.cpp"
     "${DQ8_ROOT}/src/ui/ui_style.cpp"
     "${DQ8_ROOT}/src/ui/ui_widgets.cpp"
@@ -59,7 +60,8 @@ add_library(dq8_launcher_ui STATIC
 target_include_directories(dq8_launcher_ui PUBLIC "${DQ8_ROOT}/src")
 target_include_directories(dq8_launcher_ui SYSTEM PUBLIC "${DQ8_IMGUI_DIR}" "${DQ8_IMGUI_DIR}/backends")
 target_compile_definitions(dq8_launcher_ui PUBLIC IMGUI_DISABLE_OBSOLETE_FUNCTIONS)
-target_link_libraries(dq8_launcher_ui PUBLIC ${DQ8_LAUNCHER_SDL})
+# The movies page reads the model and the generator client, which the core library holds.
+target_link_libraries(dq8_launcher_ui PUBLIC ${DQ8_LAUNCHER_SDL} dq8_launcher_core)
 include("${DQ8_ROOT}/cmake/Dq8Icon.cmake")
 dq8_embed_window_icon(dq8_launcher_ui)
 
@@ -68,12 +70,14 @@ add_library(dq8_launcher_core STATIC
     launcher_cli.cpp
     launcher_iso.cpp
     launcher_json.cpp
+    launcher_layout.cpp
     launcher_pack.cpp
     launcher_payload.cpp
     launcher_pipeline.cpp
     launcher_process.cpp
     launcher_sha256.cpp
     launcher_tools.cpp
+    "${DQ8_ROOT}/src/ui/hd_movies.cpp"
     "${DQ8_ROOT}/src/ui/hdart_job.cpp"
 )
 target_include_directories(dq8_launcher_core PUBLIC "${CMAKE_CURRENT_LIST_DIR}")
@@ -98,7 +102,7 @@ endif()
 dq8_add_icon(dq8-launcher)
 
 enable_testing()
-add_executable(dq8-launcher-tests launcher_tests.cpp launcher_app.cpp)
+add_executable(dq8-launcher-tests launcher_tests.cpp launcher_app.cpp launcher_layout_tests.cpp)
 target_link_libraries(dq8-launcher-tests PRIVATE dq8_launcher_core dq8_launcher_ui)
 dq8_use_utf8_code_page(dq8-launcher-tests)
 add_test(NAME launcher COMMAND dq8-launcher-tests "${DQ8_ROOT}" "$<TARGET_FILE:dq8-launcher>")

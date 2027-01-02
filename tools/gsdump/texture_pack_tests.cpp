@@ -797,11 +797,33 @@ void testNames() {
 }
 
 // ---------------------------------------------------------------------------
+// The button-style variant folders
+
+// Only the group mapas has a variant, and only in the Xbox and Nintendo styles.
+void testVariantGroups() {
+    const char *name = "button variant groups";
+    using dq8::gfx::GsButtonIcons;
+    using dq8::gfx::gsTexturePackVariantGroup;
+    expect(name, gsTexturePackVariantGroup("mapas", GsButtonIcons::Xbox) == "mapas_xbox",
+           "the Xbox variant of mapas is " + gsTexturePackVariantGroup("mapas", GsButtonIcons::Xbox));
+    expect(name, gsTexturePackVariantGroup("mapas", GsButtonIcons::Nintendo) == "mapas_nintendo",
+           "the Nintendo variant of mapas is " + gsTexturePackVariantGroup("mapas", GsButtonIcons::Nintendo));
+    expect(name, gsTexturePackVariantGroup("mapas", GsButtonIcons::Original).empty(),
+           "Original has a variant of mapas");
+    expect(name, gsTexturePackVariantGroup("mapaicones", GsButtonIcons::Xbox).empty(),
+           "mapaicones has a variant");
+    expect(name, gsTexturePackVariantGroup("icones", GsButtonIcons::Nintendo).empty(),
+           "icones has a variant");
+    expect(name, gsTexturePackVariantGroup("mapas_xbox", GsButtonIcons::Xbox).empty(),
+           "a variant folder has a variant");
+}
+
+// ---------------------------------------------------------------------------
 // The built-in regions, used when a pack's folder has no regioes.txt
 
-// They parse with no warnings: 4 retratos cells (2 x 2), 132 paineis cells, 64 icones cells
-// (8 x 8), and 82 more from moedas (2), glifos (14 + 44), botoes (4), mapas (1), mapaicones (13)
-// and marcador (4).
+// They parse with no warnings: 4 retratos cells (2 x 2) and 36 more (6 x 6), 132 paineis cells,
+// 64 icones cells (8 x 8) and one more (32 x 32), and 82 more from moedas (2), glifos (14 + 44),
+// botoes (4), mapas (1), mapaicones (13) and marcador (4).
 void testBuiltinRegions() {
     const char *name = "built-in regions";
     GsTexturePackIndex index;
@@ -810,7 +832,7 @@ void testBuiltinRegions() {
     expect(name, index.parse(dq8::gfx::kTexturePackBuiltinRegions, warnings, error),
            "the built-in regions were refused: " + error);
     expect(name, warnings.empty(), "the built-in regions gave a warning");
-    expectEq(name, "built-in cells", index.cells().size(), 282u);
+    expectEq(name, "built-in cells", index.cells().size(), 319u);
 }
 
 // The built-in regions are the copy of tools/hdtex/regioes.txt that the upscaler writes. With
@@ -853,6 +875,7 @@ int main(int argc, char **argv) {
     testPngHeader();
     testAlpha();
     testNames();
+    testVariantGroups();
     testBuiltinRegions();
     if (argc > 1)
         testBuiltinRegionsMatchFile(argv[1]);

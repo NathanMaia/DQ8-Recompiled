@@ -164,19 +164,30 @@ class Jogo:
         self._refs: dict[str, list] = {}
         self._registros: dict[tuple, tuple[int, int, bytes]] = {}
 
-    def registro(self, arquivo: str, entrada: str, deslocamento: int, modo: str) -> tuple[int, int, bytes]:
-        """(width, height, GS RGBA bytes) of one texture record, as the recipes name it."""
-        chave = (arquivo, entrada, deslocamento, modo)
+    def registro(self, arquivo: str, entrada: str, deslocamento: int, modo: str,
+                 alfa: str | None = None) -> tuple[int, int, bytes]:
+        """(width, height, GS RGBA bytes) of one texture record, as the recipes name it.
+
+        The entry ENTRADA_TIM2 is a raw TIM2 record at deslocamento, in a container with no IM3
+        directory. Any other entry is found in the IM3 directory of the container. alfa is the
+        "alfa" of the source (dq8_textures.apply_alfa); None keeps the alpha of the record.
+        """
+        # The alfa is part of the cache key, so a record read with and without it is kept apart.
+        chave = (arquivo, entrada, deslocamento, modo, alfa)
         if chave not in self._registros:
             if arquivo not in self._conteudo:
                 self._conteudo[arquivo] = self._arquivo.read_container(arquivo)
                 self._refs[arquivo] = dq.refs_in_container(arquivo, 0, self._conteudo[arquivo])
-            achados = [r for r in self._refs[arquivo] if r.name == entrada and r.offset == deslocamento]
-            if len(achados) != 1:
-                raise ContextoErro(f"{arquivo}/{entrada} at {deslocamento}: {len(achados)} records found")
-            ref = achados[0]
-            dados = self._conteudo[arquivo][ref.offset:ref.offset + ref.size]
-            self._registros[chave] = dq.decode_record(dados, modo)
+            if entrada == dq.ENTRADA_TIM2:
+                dados = dq.tim2_record_at(self._conteudo[arquivo], deslocamento)
+            else:
+                achados = [r for r in self._refs[arquivo] if r.name == entrada and r.offset == deslocamento]
+                if len(achados) != 1:
+                    raise ContextoErro(f"{arquivo}/{entrada} at {deslocamento}: {len(achados)} records found")
+                ref = achados[0]
+                dados = self._conteudo[arquivo][ref.offset:ref.offset + ref.size]
+            w, h, gs = dq.decode_record(dados, modo)
+            self._registros[chave] = (w, h, dq.apply_alfa(gs, alfa))
         return self._registros[chave]
 
 
@@ -184,7 +195,8 @@ def _celula(item: dict, jogo: Jogo) -> Image.Image:
     """The cell of a cell recipe, as the model input (RGBA, alpha by alfa_entrada)."""
     fonte = item["fonte"]
     x, y, cw, ch = item["retangulo"]
-    w, h, gs = jogo.registro(fonte["arquivo"], fonte["entrada"], fonte["deslocamento"], item["receita"]["modo"])
+    w, h, gs = jogo.registro(fonte["arquivo"], fonte["entrada"], fonte["deslocamento"],
+                             item["receita"]["modo"], fonte.get("alfa"))
     if [w, h] != list(item["textura"]):
         raise ContextoErro(f"{item['chave']}: record is {w}x{h}, recipe says {item['textura']}")
     if x + cw > w or y + ch > h or list(item["tamanho"]) != [cw, ch]:

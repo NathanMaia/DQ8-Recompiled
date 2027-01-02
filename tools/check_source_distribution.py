@@ -34,6 +34,8 @@ ALLOWED_PAYLOADS = {
         "713ee713b0353afaa27976f0563a64a5043bd70b9bd8936c2e26e25ebcdbcddf",
     "tools/upscaler/models/realesrgan-x4plus-anime.bin":
         "fe01c269cfd10cdef8e018ab66ebe750cf79c7af4d1f9c16c737e1295229bacc",
+    "tools/upscaler/models/realesr-animevideov3-x3.bin":
+        "548a36f9c3f4ab8da56cd3b13badf23968bee207b396dad14d04b830e5f2ab2d",
     "thirdparty/archives/sse2neon-1.9.1.tar.gz":
         "6b70e7cb8c5ce4641002b85deaafe97efdf9ade9b49884edeaf678b35f0e132f",
     "thirdparty/archives/toml11-4.4.0.tar.gz":

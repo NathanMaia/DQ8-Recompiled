@@ -48,8 +48,10 @@ add_custom_command(
     VERBATIM)
 
 add_library(dq8_ui STATIC
+    hd_movies.cpp
     hdart_job.cpp
     ui_glyphs.cpp
+    ui_movies.cpp
     ui_overlay.cpp
     ui_pages.cpp
     ui_script.cpp

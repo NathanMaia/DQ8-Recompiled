@@ -34,11 +34,18 @@ assets-extracted/
 mc0/
 mc1/
 
-# HD texture packs, in-game captures and tools/hdtex output (game-derived, never committed)
+# HD texture packs, in-game captures and tools/hdtex output (game-derived, never committed),
+# except the control layers in tools/hdtex/controles/ (drawn by controles.py, not game data)
 mods/textures/
 _captura/
 tools/hdtex/**/*.png
+!tools/hdtex/controles/*.png
 *.partial
+
+# Movies made from the game's videos by the HD movies page (game-derived, never committed),
+# except the README that explains the folder
+mods/movies/*
+!mods/movies/README.md
 
 # Ghidra projects
 *.gpr

@@ -2,15 +2,20 @@
 // picture's fit.
 #include "gfx/backends/sdlgpu/sdlgpu_input.h"
 #include "gfx/backends/sdlgpu/sdlgpu_window.h"
+#include "ui/hd_movies.h"
 #include "ui/hdart_job.h"
 #include "ui/ui_glyphs.h"
+#include "ui/ui_movies.h"
 #include "ui/ui_settings.h"
 #include "ui/ui_widgets.h"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <filesystem>
+#include <functional>
 #include <iterator>
 #include <optional>
 #include <stdexcept>
@@ -692,6 +697,227 @@ void keyboardReachesEveryControl() {
     ImGui::DestroyContext(context);
 }
 
+// The HD movies page's controls, pressed the way a pad presses them: Tab moves to the next control and Space works
+// it. The page is drawn in a window of its own, and every press is read back: the action the page returned, and the
+// values it changed or showed. A state reaches the controls it draws when each of them shows up in that record.
+struct MovieReach {
+    bool start = false, stop = false, forceStop = false, openFolder = false, settingsChanged = false;
+    bool movieSwitch = false; // the HD movies switch was changed
+    bool details = false, choosing = false;
+    uint32_t groups = 0;  // bit n: the box of group n was changed
+    uint32_t shapes = 0;  // bit n: shape choice n was shown
+    uint32_t filters = 0; // bit n: filter level n was shown
+};
+
+// Presses the control that `tabs` Tab presses reach, with Space, on a page drawn fresh from `state`: a press that
+// changes the page (Make HD movies, Change selection) cannot move the focus of the controls after it. A negative
+// `tabs` only draws the page.
+void pressMovieControl(const ui::MoviesPage &page, const ui::MoviesState &state, int tabs, MovieReach &reach) {
+    ImGuiContext *context = ImGui::CreateContext();
+    ImGuiIO &io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    // No renderer: the font atlas is built on demand and never uploaded.
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+    io.DisplaySize = ImVec2(700.0f, 1100.0f);
+    io.DeltaTime = 1.0f / 60.0f;
+    io.IniFilename = nullptr;
+
+    bool hdMovies = true;
+    int filter = 2;
+    ui::MoviesPage shown = page;
+    shown.hdMovies = &hdMovies;
+    shown.filter = &filter;
+    ui::MoviesState current = state;
+    ui::MoviesState before = state;
+    bool first = true;
+    const auto frame = [&] {
+        ImGui::NewFrame();
+        if (std::exchange(first, false))
+            ImGui::SetNextWindowFocus();
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+        ImGui::SetNextWindowSize(ImVec2(660.0f, 1000.0f));
+        ImGui::Begin("movies");
+        const ui::MoviesActions actions = ui::drawMoviesPage(shown, current, 9.0 * 3600.0);
+        ImGui::End();
+        ImGui::Render();
+        reach.start |= !actions.start.empty();
+        reach.stop |= actions.stop;
+        reach.forceStop |= actions.forceStop;
+        reach.openFolder |= actions.openFolder;
+        reach.settingsChanged |= actions.settingsChanged;
+        reach.movieSwitch |= !hdMovies;
+        reach.details |= current.details;
+        reach.choosing |= current.choosing;
+        for (size_t group = 0; group < 4; ++group)
+            if (current.groups[group] != before.groups[group])
+                reach.groups |= 1u << group;
+        reach.shapes |= 1u << static_cast<uint32_t>(current.shape);
+        reach.filters |= 1u << filter;
+        before = current;
+    };
+    const auto press = [&](ImGuiKey key) {
+        io.AddKeyEvent(key, true);
+        frame();
+        io.AddKeyEvent(key, false);
+        frame();
+    };
+    frame();
+    for (int step = 0; step < tabs; ++step)
+        press(ImGuiKey_Tab);
+    if (tabs >= 0)
+        press(ImGuiKey_Space);
+    ImGui::DestroyContext(context);
+}
+
+// Every control of the page in this state: the first one the window focuses, then each one Tab reaches, in turn.
+MovieReach reachMovieControls(const ui::MoviesPage &page, const ui::MoviesState &state) {
+    // A state draws at most this many controls; a Tab past the last one leaves the focus where it is.
+    constexpr int kControls = 16;
+    MovieReach reach;
+    for (int tabs = 0; tabs < kControls; ++tabs)
+        pressMovieControl(page, state, tabs, reach);
+    return reach;
+}
+
+// A folder in which the movies that `made` names are there, and the others are missing.
+hdmovies::Folder folderWhere(const std::function<bool(const hdmovies::Movie &)> &made) {
+    hdmovies::Folder folder;
+    size_t place = 0;
+    for (const hdmovies::Movie &movie : hdmovies::catalogue())
+        folder.presence[place++] = made(movie) ? hdmovies::Presence::Made : hdmovies::Presence::Missing;
+    return folder;
+}
+
+void hdMoviesControlsReachable() {
+    const auto is43 = [](const hdmovies::Movie &movie) {
+        return movie.shape == hdmovies::Shape::Standard && movie.group != hdmovies::Group::Credits;
+    };
+    const auto openingOrFirstStory = [&](const hdmovies::Movie &movie) {
+        return is43(movie) && (movie.group == hdmovies::Group::Opening || std::string(movie.rel) == "1905");
+    };
+    // The mockup's run: the 4:3 movies, the opening and the first story scene made, the third story scene at frame 482.
+    hdart::Snapshot run;
+    run.id = 7;
+    run.state = hdart::State::Running;
+    run.percent = 51;
+    run.detail = "5/17";
+    run.elapsedMs = 1430000;
+    run.movies.current = "602_2";
+    run.movies.frame = 482;
+    run.movies.etaMs = 183000;
+    run.movies.msPerFrame = 173;
+    for (const hdmovies::Movie &movie : hdmovies::catalogue()) {
+        if (!is43(movie))
+            continue;
+        run.movies.selected.emplace_back(movie.rel);
+        if (openingOrFirstStory(movie))
+            run.movies.made.emplace_back(movie.rel);
+    }
+    const hdmovies::Folder runFolder = folderWhere(openingOrFirstStory);
+    ui::MoviesPage base;
+    base.inGame = true;
+    base.folder = folderWhere([](const hdmovies::Movie &) { return false; });
+
+    {
+        // Nothing made yet: the shape, the groups, Make HD movies and the filter are all reached.
+        const MovieReach reach = reachMovieControls(base, ui::MoviesState{});
+        require(reach.start, "Tab and Space reach Make HD movies");
+        require(reach.shapes == 7, "Tab and Space reach all three screen shapes");
+        require(reach.groups == 15, "Tab and Space reach the box of every group");
+        require(reach.filters == 31, "Tab and Space reach all five filter levels");
+        require(reach.settingsChanged, "Tab and Space change the filter");
+    }
+    {
+        ui::MoviesPage page = base;
+        page.folder = runFolder;
+        page.job = run;
+        require(reachMovieControls(page, ui::MoviesState{}).stop, "Tab and Space reach Stop for now in a run");
+    }
+    {
+        ui::MoviesPage page = base;
+        page.folder = runFolder;
+        page.job = run;
+        page.job.interrupted = true;
+        page.job.alive = true;
+        const MovieReach reach = reachMovieControls(page, ui::MoviesState{});
+        require(reach.stop && reach.forceStop, "Tab and Space reach Stop for now and Force stop in a hung run");
+    }
+    {
+        // Stopped by the player: Continue, Open folder, Show details, Change selection, and the switch and filter.
+        ui::MoviesPage page = base;
+        page.folder = runFolder;
+        page.job = run;
+        page.job.state = hdart::State::Cancelled;
+        const MovieReach reach = reachMovieControls(page, ui::MoviesState{});
+        require(reach.start, "Tab and Space reach Continue in a stopped run");
+        require(reach.openFolder, "Tab and Space reach Open folder in a stopped run");
+        require(reach.details, "Tab and Space reach Show details in a stopped run");
+        require(reach.choosing, "Tab and Space reach Change selection in a stopped run");
+        require(reach.movieSwitch && reach.filters == 31, "Tab and Space reach the switch and the filter in a stopped run");
+    }
+    {
+        // A run that ended with two movies missing: Try again, Open folder, Show details, and the switch and filter.
+        ui::MoviesPage page = base;
+        page.folder = runFolder;
+        page.job = run;
+        page.job.state = hdart::State::Error;
+        page.job.failed = 2;
+        page.job.movies.failed = {"605", "A06_2"};
+        // The run went through the whole selection: every other movie of it was made.
+        page.job.movies.made.clear();
+        for (const std::string &rel : page.job.movies.selected)
+            if (rel != "605" && rel != "A06_2")
+                page.job.movies.made.push_back(rel);
+        const MovieReach reach = reachMovieControls(page, ui::MoviesState{});
+        require(reach.start, "Tab and Space reach Try again in a failed run");
+        require(reach.openFolder, "Tab and Space reach Open folder in a failed run");
+        require(reach.details, "Tab and Space reach Show details in a failed run");
+        require(reach.choosing, "Tab and Space reach Change selection in a failed run");
+        // With the selection open again, every choice is there, for a movie that always fails to be left out.
+        ui::MoviesState open;
+        open.choosing = true;
+        const MovieReach again = reachMovieControls(page, open);
+        require(again.start && again.shapes == 7 && again.groups == 15,
+                "Change selection opens the whole choice after a failed run");
+        require(reach.movieSwitch && reach.filters == 31, "Tab and Space reach the switch and the filter in a failed run");
+    }
+    {
+        // Everything of the 4:3 movies is there: Open folder, the switch and filter, and Make more.
+        ui::MoviesPage page = base;
+        page.folder = folderWhere(is43);
+        const MovieReach reach = reachMovieControls(page, ui::MoviesState{});
+        require(reach.openFolder, "Tab and Space reach Open folder when the movies are ready");
+        require(reach.movieSwitch && reach.filters == 31,
+                "Tab and Space reach the switch and the filter when the movies are ready");
+        require(reach.start, "Tab and Space reach Make more when the movies are ready");
+    }
+    {
+        // The movies cannot be made here: only the filter is reached, and nothing starts.
+        ui::MoviesPage page = base;
+        page.problem = "Making HD movies needs a processor with AVX2.";
+        const MovieReach reach = reachMovieControls(page, ui::MoviesState{});
+        require(reach.filters == 31, "Tab and Space reach the filter when the movies cannot be made");
+        require(!reach.start && !reach.stop, "nothing starts when the movies cannot be made");
+    }
+    {
+        // The shape follows the game until the player picks one, and then stays.
+        const auto shapesShown = [&base](int gameWide, bool picked) {
+            ui::MoviesPage page = base;
+            page.gameWide = gameWide;
+            ui::MoviesState state;
+            state.shape = hdmovies::ShapeChoice::Both;
+            state.shapePicked = picked;
+            MovieReach reach;
+            pressMovieControl(page, state, -1, reach);
+            return reach.shapes;
+        };
+        const auto bit = [](hdmovies::ShapeChoice choice) { return 1u << static_cast<uint32_t>(choice); };
+        require(shapesShown(1, false) == bit(hdmovies::ShapeChoice::Wide), "the shape follows a 16:9 Screen Size");
+        require(shapesShown(0, false) == bit(hdmovies::ShapeChoice::Standard), "the shape follows a 4:3 Screen Size");
+        require(shapesShown(1, true) == bit(hdmovies::ShapeChoice::Both), "a shape the player picked is kept");
+    }
+}
+
 void displayFits() {
     gfx::SdlGpuDisplayOptions options;
     fits(options, 1280u, 960u, 0, {0u, 0u, 1280u, 960u}, "4:3 fills a 4:3 window");
@@ -709,6 +935,26 @@ void displayFits() {
     options.aspect = gfx::SdlGpuAspect::Stretch;
     fits(options, 1000u, 300u, 0, {0u, 0u, 1000u, 300u}, "stretch fills any window");
 }
+// The Screen Size the overlay last saw: 0 and 1 are kept, and any other value reads as unknown (-1).
+void screenSizeRoundTrip() {
+    ui::Settings settings;
+    require(settings.gameScreenSize == -1, "the Screen Size is unknown until the game reports it");
+    require(ui::serializeSettings(settings).find("screen_size = -1") != std::string::npos,
+            "an unknown Screen Size is written as -1");
+    for (const int value : {0, 1, -1}) {
+        settings.gameScreenSize = value;
+        ui::Settings parsed;
+        ui::parseSettings(ui::serializeSettings(settings), parsed);
+        require(parsed.gameScreenSize == value, "screen_size " + std::to_string(value) + " survives a round trip");
+    }
+    for (const char *text : {"2", "-3", "abc", "1.0"}) {
+        ui::Settings parsed;
+        parsed.gameScreenSize = 0;
+        ui::parseSettings(std::string("[game]\nscreen_size = ") + text + "\n", parsed);
+        require(parsed.gameScreenSize == -1, std::string("screen_size = ") + text + " reads as unknown");
+    }
+}
+
 // The HD art client's pure parts: the status file, the beat, the tools file and the command line.
 // Nothing here starts the generator.
 void writeText(const std::filesystem::path &path, const std::string &text) {
@@ -774,11 +1020,12 @@ void hdartRecipe() {
     };
     require(hdart::parseStatus("recipe=2\r\n").recipe == 2 && hdart::parseStatus("recipe=x\n").recipe == 0,
             "the recipe is read, and an unreadable one is 0");
-    require(!outdated("version=1\nrecipe=2\nstate=done\n"), "a pack made under the current recipe is not outdated");
+    require(!outdated("version=1\nrecipe=3\nstate=done\n"), "a pack made under the current recipe is not outdated");
+    require(outdated("version=1\nrecipe=2\nstate=done\n"), "a finished pack made under the previous recipe is outdated");
     require(outdated("version=1\nstate=done\n"), "a finished pack with no recipe is outdated");
     require(outdated("version=1\nrecipe=1\nstate=done\n"), "a finished pack made under recipe 1 is outdated");
     require(outdated("state=done\nrecipe=x\n"), "an unreadable recipe counts as none");
-    require(!outdated("version=1\nrecipe=3\nstate=done\n"), "a newer recipe is not outdated");
+    require(!outdated("version=1\nrecipe=4\nstate=done\n"), "a newer recipe is not outdated");
     require(!outdated("version=1\nstate=running\n"), "a job still working is not outdated");
     require(!outdated(""), "no status is not outdated");
 }
@@ -973,6 +1220,9 @@ void hdartCountPackImages() {
     std::filesystem::remove_all(root, error);
     std::filesystem::create_directories(root / "icones");
     writeText(root / "icones" / "0123456789abcdef.png", "png");
+    // A button style's variant of the map regions is a group of its own, and is counted too.
+    std::filesystem::create_directories(root / "mapas_xbox");
+    writeText(root / "mapas_xbox" / "89abcdef01234567.png", "png");
     // Not counted: a work folder, an upper-case name, a picture at the root, and a picture one folder further down.
     std::filesystem::create_directories(root / "_trabalho" / "icones");
     writeText(root / "_trabalho" / "icones" / "fedcba9876543210.png", "png");
@@ -981,8 +1231,8 @@ void hdartCountPackImages() {
     std::filesystem::create_directories(root / "icones" / "sub");
     writeText(root / "icones" / "sub" / "fedcba9876543210.png", "png");
 
-    require(hdart::countPackImages(hdart::pathToUtf8(root)) == 1,
-            "only the group's image is counted, not the work folder, upper case, root or deeper files");
+    require(hdart::countPackImages(hdart::pathToUtf8(root)) == 2,
+            "the images of every group are counted, not the work folder, upper case, root or deeper files");
     require(hdart::countPackImages(hdart::pathToUtf8(root / "nao-existe")) == 0,
             "a missing folder counts nothing");
     std::filesystem::remove_all(root, error);
@@ -1049,6 +1299,419 @@ void hdartExecutableProblem() {
     require(!hdart::executableProblem(hdart::pathToUtf8(root / "16bits.exe")).empty(),
             "a 16-bit program is a problem");
     std::filesystem::remove_all(root, error);
+}
+
+// The movies' command line, as the generator reads it, and the hint for a hung run.
+void hdartMovieArguments() {
+    hdart::Tools tools;
+    tools.python = "C:\\Python\\python.exe";
+    tools.moviesScript = "C:\\Jogo\\gerar_filmes.py";
+    tools.upscaler = "C:\\Jogo\\upscaler.exe";
+    tools.models = "C:\\Jogo\\modelos";
+    tools.ffmpeg = "C:\\Jogo\\ffmpeg.exe";
+    tools.cleaner = "C:\\Jogo\\dq8-movie-cleaner.exe";
+    hdart::MovieRun run;
+    run.movies = {{"P01", 3390}, {"E904/904_A1", 180}};
+    run.msPerFrame = 173;
+    run.bytesPerFrame = 29500;
+    const std::vector<std::string> args = hdart::movieArguments(tools, "D:\\dados", "D:\\dados\\mods\\movies", run, 7);
+    const std::vector<std::string> expected = {
+        "C:\\Python\\python.exe", "-I", "-X", "utf8", "C:\\Jogo\\gerar_filmes.py", "--dados", "D:\\dados",
+        "--saida", "D:\\dados\\mods\\movies", "--filmes", "P01=3390,E904/904_A1=180", "--ms-quadro", "173",
+        "--bytes-quadro", "29500", "--upscaler", "C:\\Jogo\\upscaler.exe", "--modelos", "C:\\Jogo\\modelos",
+        "--ffmpeg", "C:\\Jogo\\ffmpeg.exe", "--limpador", "C:\\Jogo\\dq8-movie-cleaner.exe", "--id", "7"};
+    require(args == expected, "the movies command is the generator's, argument by argument");
+    require(hdart::manualStopHint(hdart::JobKind::Movies).find("the movies already made are kept.") !=
+                    std::string::npos &&
+                hdart::manualStopHint().find("the images already made are kept.") != std::string::npos,
+            "the hint for a hung run says what is kept, for each kind");
+}
+
+// A client of each kind: the movies one refuses the art's start and the reverse, and a run with nothing to make.
+void hdartMovieClient() {
+    const auto root = std::filesystem::temp_directory_path() / "dq8-hdart-tests";
+    const std::string settings = hdart::pathToUtf8(root / "sem-ferramentas" / "settings.ini");
+    hdart::HdArtJob movies(settings, hdart::JobKind::Movies);
+    hdart::HdArtJob art(settings);
+    hdart::MovieRun run;
+    run.movies = {{"P01", 3390}};
+    run.msPerFrame = 173;
+    run.bytesPerFrame = 29500;
+    std::string error;
+    require(!movies.available() && !movies.problem().empty(), "without tools the movies client is unavailable");
+    require(!movies.startMovies("", "", run, error) && !error.empty(), "the movies client starts nothing without tools");
+    require(!movies.start("", "", error) && error == "This client does not make HD art.",
+            "the movies client does not start the art");
+    require(!art.startMovies("", "", run, error) && error == "This client does not make HD movies.",
+            "the art client does not start movies");
+    require(!hdart::packageBusy(""), "an empty folder is not busy");
+}
+
+// The movie tools: the art's parts, the movie model, and the two tools a build makes. Their files are stand-ins here.
+#if defined(_WIN32)
+void hdartMovieTools() {
+    const auto root = std::filesystem::temp_directory_path() / "dq8-hdart-tests" / "filmes";
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    const auto game = root / "jogo";
+    makeTools(game);
+    writeText(game / "gerar_filmes.py", "");
+    writeText(game / "ffmpeg.exe", "");
+    writeText(game / "dq8-movie-cleaner.exe", "");
+    writeText(game / "modelos" / "realesr-animevideov3-x3.param", "");
+    writeText(game / "modelos" / "realesr-animevideov3-x3.bin", "");
+    const std::string fullTools =
+        "python=python.exe\nscript=hdart_gerar.py\nupscaler=upscaler.exe\nmodels=modelos\nversion=1.0\n"
+        "movies_script=gerar_filmes.py\nffmpeg=ffmpeg.exe\nmovie_cleaner=dq8-movie-cleaner.exe\n";
+    const std::string artOnly = "python=python.exe\nscript=hdart_gerar.py\nupscaler=upscaler.exe\nmodels=modelos\n";
+    writeText(game / "hdart-tools.txt", fullTools);
+    const std::string settings = hdart::pathToUtf8(game / "settings.ini");
+
+    const hdart::Tools full = hdart::locateTools(settings, "");
+    require(full.moviesScript == hdart::pathToUtf8(game / "gerar_filmes.py") &&
+                full.ffmpeg == hdart::pathToUtf8(game / "ffmpeg.exe") &&
+                full.cleaner == hdart::pathToUtf8(game / "dq8-movie-cleaner.exe"),
+            "the movie keys are read, relative to the tools file");
+    require(hdart::toolsProblem(full, hdart::JobKind::Movies).empty(),
+            "complete movie tools have no problem on Windows with AVX2");
+    std::filesystem::remove(game / "hdart_gerar.py", error);
+    require(hdart::toolsProblem(hdart::locateTools(settings, ""), hdart::JobKind::Movies).empty(),
+            "the movies do not need the art's script");
+    writeText(game / "hdart_gerar.py", "");
+
+    writeText(game / "hdart-tools.txt", artOnly);
+    require(hdart::toolsProblem(hdart::locateTools(settings, ""), hdart::JobKind::Movies).find("not built yet") !=
+                std::string::npos,
+            "a build without the movie keys has its movie tools not built yet");
+    writeText(game / "hdart-tools.txt", fullTools);
+    std::filesystem::remove(game / "ffmpeg.exe", error);
+    require(hdart::toolsProblem(hdart::locateTools(settings, ""), hdart::JobKind::Movies).find("not built yet") !=
+                std::string::npos,
+            "a missing ffmpeg is the movie tools not built yet");
+    writeText(game / "ffmpeg.exe", "");
+    std::filesystem::remove(game / "modelos" / "realesr-animevideov3-x3.bin", error);
+    require(hdart::toolsProblem(hdart::locateTools(settings, ""), hdart::JobKind::Movies).find(
+                "realesr-animevideov3-x3.bin") != std::string::npos,
+            "a missing model file is named");
+    writeText(game / "modelos" / "realesr-animevideov3-x3.bin", "");
+    require(hdart::toolsProblem(hdart::locateTools(settings, ""), hdart::JobKind::Movies).empty(),
+            "the tools are complete again");
+    require(!hdart::toolsProblem(hdart::locateTools(hdart::pathToUtf8(root / "vazio" / "settings.ini"), ""),
+                                 hdart::JobKind::Movies)
+                 .empty(),
+            "without a tools file the movies are unavailable");
+    std::filesystem::remove_all(root, error);
+}
+#endif
+
+// parseStatus reads the movie keys; a status without them has none, and the recipe check stays as it was.
+void hdartStatusMovies() {
+    const hdart::Status status = hdart::parseStatus(
+        "state=running\nmovie=P01\nmovie_frame=120\nmovie_frames=3390\nmovie_eta_ms=9000\nms_per_frame=171\n"
+        "movies=P01,E904/904_A1,\nmovies_made=P01\nmovies_failed=TOPO\ndisk_used=1024\ndisk_total=4096\n"
+        "stop=disk\ndisk_free=100\ndisk_needed=300\n");
+    require(status.movies.current == "P01" && status.movies.frame == 120 && status.movies.frames == 3390 &&
+                status.movies.etaMs == 9000 && status.movies.msPerFrame == 171,
+            "the movie in progress and its pace are read");
+    require(status.movies.selected == std::vector<std::string>({"P01", "E904/904_A1"}) &&
+                status.movies.made == std::vector<std::string>({"P01"}) &&
+                status.movies.failed == std::vector<std::string>({"TOPO"}),
+            "the movie lists are split by commas, and a blank name is left out");
+    require(status.movies.diskUsed == 1024 && status.movies.diskTotal == 4096 && status.movies.diskStop &&
+                status.movies.diskFree == 100 && status.movies.diskNeeded == 300,
+            "the disk figures and a stop for lack of space are read");
+    const hdart::Status plain = hdart::parseStatus("state=done\n");
+    require(plain.movies.selected.empty() && plain.movies.msPerFrame == 0 && !plain.movies.diskStop,
+            "a status with no movie keys has none");
+    require(hdart::makeSnapshot(plain, hdart::Heartbeat(), 0).outdated,
+            "a finished art job with no recipe is outdated");
+    require(!hdart::makeSnapshot(plain, hdart::Heartbeat(), 0, 0).outdated,
+            "a client that checks no recipe never sees a job as outdated");
+    require(hdart::makeSnapshot(status, hdart::Heartbeat(), 0, 0).movies.selected.size() == 2,
+            "the snapshot carries the movie part of the status");
+}
+
+// The index of a movie in the catalogue, by its rel.
+size_t movieIndex(const std::string &rel) {
+    const auto all = hdmovies::catalogue();
+    for (size_t i = 0; i < all.size(); ++i) {
+        if (rel == all[i].rel)
+            return i;
+    }
+    throw std::runtime_error("no movie called " + rel);
+}
+
+// The catalogue: 38 movies, the 4:3 ones first, and the frames the mockup's numbers come from.
+void hdmoviesCatalogue() {
+    const auto all = hdmovies::catalogue();
+    require(all.size() == 38 && hdmovies::kMovieCount == 38, "the catalogue holds 38 movies");
+    size_t standard = 0, wide = 0;
+    bool standardFirst = true;
+    for (const hdmovies::Movie &movie : all) {
+        if (movie.shape == hdmovies::Shape::Standard) {
+            ++standard;
+            standardFirst = standardFirst && wide == 0;
+        } else {
+            ++wide;
+        }
+    }
+    require(standard == 19 && wide == 19 && standardFirst, "19 movies in 4:3 come before 19 in 16:9");
+    require(std::string(all[0].rel) == "L5_CI_B" && std::string(all[19].rel) == "L5_CI_W" &&
+                std::string(all[37].rel) == "EV/URA_W",
+            "the work starts with the opening and ends with the last credits");
+    const hdmovies::Folder none;
+    const auto both = hdmovies::missing(none, hdmovies::ShapeChoice::Both, {true, true, true, true});
+    require(both.size() == 38 && both[18]->shape == hdmovies::Shape::Standard && both[19]->shape == hdmovies::Shape::Wide,
+            "with Both, every 4:3 movie comes before the 16:9 ones");
+    const auto pending = hdmovies::missing(none, hdmovies::ShapeChoice::Standard, {true, true, true, false});
+    const hdmovies::Estimate e = hdmovies::estimate(pending, 0);
+    require(e.movies == 17 && e.frames == 16221 && e.first, "4:3 without the credits is 17 movies and 16,221 frames");
+    require(e.ms == 16221 * 173 && e.bytes == 478519500, "at the reference pace it is 2,806,233 ms and 478,519,500 bytes");
+    const hdmovies::Estimate stored = hdmovies::estimate(pending, 171);
+    require(!stored.first && stored.ms == 16221 * 171, "a stored pace replaces the reference one");
+}
+
+// The mockup of the page (design 2.4): 4:3 without the credits, the four opening movies and 1905 made, and 602_2
+// at frame 482. Its figures: 51 percent, Story 1 of 5 at 19 percent, 23 minutes left, 3 minutes in the movie.
+void hdmoviesMockup() {
+    const hdmovies::Folder none;
+    const auto pending = hdmovies::missing(none, hdmovies::ShapeChoice::Standard, {true, true, true, false});
+    hdart::Snapshot job;
+    job.state = hdart::State::Running;
+    job.alive = true;
+    for (const hdmovies::Movie *movie : pending)
+        job.movies.selected.push_back(movie->rel);
+    job.movies.made = {"L5_CI_B", "TAKA_N", "P01", "TOPO", "1905"};
+    job.movies.current = "602_2";
+    job.movies.frame = 482;
+    job.movies.msPerFrame = 173;
+
+    const auto groups = hdmovies::queue(job);
+    require(groups.size() == 3, "the run selects three groups: Opening, Story and Travel");
+    require(groups[0].group == hdmovies::Group::Opening && groups[0].done == 4 && groups[0].total == 4 &&
+                groups[0].fraction == 1.0 && groups[0].startsInMs == 0,
+            "the opening is complete");
+    require(groups[1].group == hdmovies::Group::Story && groups[1].done == 1 && groups[1].total == 5 &&
+                static_cast<int>(groups[1].fraction * 100.0 + 0.5) == 19 && groups[1].startsInMs == 0,
+            "the story is 1 of 5 and 19 percent, and it has started");
+    require(groups[2].group == hdmovies::Group::Travel && groups[2].done == 0 && groups[2].total == 8 &&
+                groups[2].fraction == 0.0 && hdmovies::duration(groups[2].startsInMs) == "18 min",
+            "the travel has 0 of 8 and starts in 18 minutes");
+    job.movies.failed = {"605"};
+    require(hdmovies::duration(hdmovies::queue(job)[2].startsInMs) == "7 min",
+            "a movie that failed is not made again in this run, so it delays nothing");
+    job.movies.failed.clear();
+
+    const uint64_t remaining = (16221u - 8263u) * job.movies.msPerFrame;
+    require(hdmovies::timeLeft(remaining) == "23 min left", "the run has 23 minutes left");
+    require(hdmovies::timeLeft((1540u - 482u) * job.movies.msPerFrame) == "3 min left",
+            "the movie in progress has 3 minutes left");
+
+    // What each group costs before a start: 20 min and 200 MB, 23 min and 230 MB, 5 min and 50 MB, 1 h 25 min and 870 MB.
+    const auto costOf = [&none](const std::array<bool, 4> &only) {
+        return hdmovies::estimate(hdmovies::missing(none, hdmovies::ShapeChoice::Standard, only), 0);
+    };
+    const auto check = [&costOf](const std::array<bool, 4> &only, const char *time, const char *size) {
+        const hdmovies::Estimate cost = costOf(only);
+        return hdmovies::duration(cost.ms) == time && hdmovies::roundedSize(cost.bytes) == size;
+    };
+    require(check({true, false, false, false}, "20 min", "200 MB") &&
+                check({false, true, false, false}, "23 min", "230 MB") &&
+                check({false, false, true, false}, "5 min", "50 MB") &&
+                check({false, false, false, true}, "1 h 25 min", "870 MB"),
+            "the groups cost 20, 23, 5 and 85 minutes, in 200, 230, 50 and 870 MB");
+}
+
+// Which view the page shows, for each case of the rules, in their order.
+void hdmoviesView() {
+    using hdmovies::Presence;
+    using hdmovies::Shape;
+    using hdmovies::View;
+    using hdart::State;
+    const hdmovies::Folder none;
+    hdart::Snapshot job;
+    require(hdmovies::view(true, job, none, Shape::Standard) == View::Choose,
+            "nothing made and nothing running: choose");
+    require(hdmovies::view(false, job, none, Shape::Standard) == View::Unavailable, "no tools: unavailable");
+
+    job.state = State::Running;
+    job.alive = true;
+    require(hdmovies::view(false, job, none, Shape::Standard) == View::Running,
+            "a job in progress is shown whatever the tools");
+    job.interrupted = true;
+    require(hdmovies::view(true, job, none, Shape::Standard) == View::Hung,
+            "a job whose beat stopped with its generator alive is hung");
+    job.alive = false;
+    require(hdmovies::view(true, job, none, Shape::Standard) == View::Choose,
+            "a job that ended before it named its movies has nothing to continue: choose");
+    job.movies.selected = {"TOPO", "P01"};
+    require(hdmovies::view(true, job, none, Shape::Standard) == View::Stopped,
+            "a job whose beat stopped with no generator behind it is stopped");
+
+    hdart::Snapshot cancelled;
+    cancelled.state = State::Cancelled;
+    cancelled.movies.selected = {"TOPO", "P01"};
+    require(hdmovies::view(true, cancelled, none, Shape::Standard) == View::Stopped, "a cancelled run is stopped");
+    hdart::Snapshot failed;
+    failed.state = State::Error;
+    require(hdmovies::view(true, failed, none, Shape::Standard) == View::Choose,
+            "an error before the movies were named shows the choice, not an empty Continue");
+    failed.movies.failed = {"TOPO"};
+    require(hdmovies::view(true, failed, none, Shape::Standard) == View::Failed,
+            "an error with movies that failed is Failed");
+    failed.movies.selected = {"TOPO", "P01"};
+    require(hdmovies::view(true, failed, none, Shape::Standard) == View::Stopped,
+            "a run that stopped with movies still to make is stopped, even after a failure");
+    failed.movies.made = {"P01"};
+    require(hdmovies::view(true, failed, none, Shape::Standard) == View::Failed,
+            "a run that tried the whole selection and lost a movie is Failed");
+    failed.movies.diskStop = true;
+    require(hdmovies::view(true, failed, none, Shape::Standard) == View::Stopped, "a full disk is stopped");
+    failed.movies.diskStop = false;
+    failed.movies.failed.clear();
+    require(hdmovies::view(true, failed, none, Shape::Standard) == View::Stopped,
+            "an error with no movie failed is stopped");
+
+    hdart::Snapshot picked;
+    picked.state = State::Done;
+    picked.movies.selected = {"P01", "E904/904_A1"};
+    hdmovies::Folder all;
+    all.presence[movieIndex("P01")] = Presence::Made;
+    all.presence[movieIndex("E904/904_A1")] = Presence::Users;
+    require(hdmovies::view(true, picked, all, Shape::Standard) == View::Ready,
+            "a selection that is all there, made or the user's, is ready");
+    picked.state = State::Cancelled;
+    require(hdmovies::view(true, picked, all, Shape::Standard) == View::Ready,
+            "a stopped run whose selection is all there is ready");
+    picked.state = State::Done;
+    hdmovies::Folder one;
+    one.presence[movieIndex("TOPO")] = Presence::Made;
+    require(hdmovies::view(true, picked, one, Shape::Standard) == View::Ready,
+            "a movie of the main shape being there makes the page ready");
+    require(hdmovies::view(true, picked, one, Shape::Wide) == View::Choose,
+            "a movie of the other shape does not make it ready");
+}
+
+// readFolder: the manifest's own movies, the user's files, the work folders, and a folder with no manifest.
+void hdmoviesFolder() {
+    using Presence = hdmovies::Presence;
+    const auto root = std::filesystem::temp_directory_path() / "dq8-hdmovies-tests";
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    const auto movies = root / "mods" / "movies";
+    std::filesystem::create_directories(movies / "E904");
+    std::filesystem::create_directories(movies / "_trabalho" / "filmes");
+    writeText(movies / "E904" / "904_A1.mp4", std::string(100, 'a'));
+    writeText(movies / "E904" / "904_A2.mp4", std::string(100, 'a'));
+    writeText(movies / "E904" / "904_B1.avi", std::string(30, 'a'));
+    writeText(movies / "P01.MKV", std::string(50, 'a'));
+    writeText(movies / "904_B2.mp4", std::string(20, 'a'));
+    writeText(movies / "E904" / "904_B3.mkv", std::string(40, 'a'));
+    writeText(movies / "_trabalho" / "filmes" / "904_A3.mp4", std::string(10, 'a'));
+    writeText(movies / "hd-movies.txt",
+              "version=1\nms_per_frame=171\nmovie.E904/904_A1=1 100 5000\nmovie.E904/904_A2=1 999 1\n"
+              "movie.E904/904_B2=1 20 1\nmovie.E904/904_B3=1 40 1\n");
+
+    const hdmovies::Folder folder = hdmovies::readFolder(hdart::pathToUtf8(movies));
+    require(folder.presence[movieIndex("E904/904_A1")] == Presence::Made,
+            "a movie the manifest names at its size is made by the program");
+    require(folder.presence[movieIndex("E904/904_A2")] == Presence::Users,
+            "a file whose size differs from the manifest is the user's");
+    require(folder.presence[movieIndex("E904/904_B1")] == Presence::Users,
+            "a file in its folder under another format is the user's");
+    require(folder.presence[movieIndex("P01")] == Presence::Users,
+            "a file with its extension in upper case is the user's");
+    require(folder.presence[movieIndex("E904/904_B2")] == Presence::Users,
+            "a name alone at the top of the folder is the user's, even at the manifest's size");
+    require(folder.presence[movieIndex("E904/904_B3")] == Presence::Users,
+            "another format is the user's, even at the manifest's size");
+    require(folder.presence[movieIndex("E904/904_A3")] == Presence::Missing &&
+                folder.presence[movieIndex("P01_W")] == Presence::Missing,
+            "a work folder is not read, and a movie not there is missing");
+    require(folder.ms == 5000 && folder.msPerFrame == 171 && folder.bytes == 340,
+            "the made time, the pace and the size on disk are read");
+
+    // With no manifest, or one of another version, every file is the user's and nothing is counted as made.
+    const auto bare = root / "sem-manifesto";
+    std::filesystem::create_directories(bare / "E904");
+    writeText(bare / "E904" / "904_A1.mp4", "x");
+    const std::string bareText = hdart::pathToUtf8(bare);
+    require(hdmovies::readFolder(bareText).presence[movieIndex("E904/904_A1")] == Presence::Users &&
+                hdmovies::readFolder(bareText).ms == 0 && hdmovies::readFolder(bareText).msPerFrame == 0,
+            "without a manifest the user owns every file");
+    writeText(bare / "hd-movies.txt", "version=2\nms_per_frame=171\nmovie.E904/904_A1=1 1 5\n");
+    require(hdmovies::readFolder(bareText).presence[movieIndex("E904/904_A1")] == Presence::Users,
+            "a manifest of another version is not read");
+
+    const hdmovies::Folder gone = hdmovies::readFolder(hdart::pathToUtf8(root / "nao-existe"));
+    require(std::all_of(gone.presence.begin(), gone.presence.end(),
+                        [](Presence p) { return p == Presence::Missing; }) &&
+                gone.bytes == 0,
+            "a folder that is not there holds nothing");
+    std::filesystem::remove_all(root, error);
+}
+
+// defaultShape and shapeMismatch: the game's Screen Size decides the shape of a Follow setting.
+void hdmoviesShape() {
+    using hdmovies::ShapeChoice;
+    using hdmovies::ShapeSetting;
+    using hdmovies::Shape;
+    require(hdmovies::defaultShape(ShapeSetting::Follow, 1) == Shape::Wide &&
+                hdmovies::defaultShape(ShapeSetting::Follow, 0) == Shape::Standard &&
+                hdmovies::defaultShape(ShapeSetting::Follow, -1) == Shape::Standard,
+            "Follow takes the game's Screen Size, and an unknown one means 4:3");
+    require(hdmovies::defaultShape(ShapeSetting::Standard, 1) == Shape::Standard &&
+                hdmovies::defaultShape(ShapeSetting::Wide, 0) == Shape::Wide,
+            "a fixed setting is kept whatever the game's size");
+    require(hdmovies::shapeMismatch(ShapeChoice::Standard, 1) && hdmovies::shapeMismatch(ShapeChoice::Wide, 0),
+            "a choice the game cannot play is a mismatch");
+    require(!hdmovies::shapeMismatch(ShapeChoice::Standard, 0) && !hdmovies::shapeMismatch(ShapeChoice::Wide, 1),
+            "a choice the game plays is no mismatch");
+    require(!hdmovies::shapeMismatch(ShapeChoice::Standard, -1) && !hdmovies::shapeMismatch(ShapeChoice::Wide, -1) &&
+                !hdmovies::shapeMismatch(ShapeChoice::Both, 0) && !hdmovies::shapeMismatch(ShapeChoice::Both, 1),
+            "an unknown size and Both are never a mismatch");
+}
+
+// makeMore: the groups still missing of the main shape, then the other shape as one set, its credits last.
+void hdmoviesMakeMore() {
+    using hdmovies::Shape;
+    const auto all = hdmovies::catalogue();
+    hdmovies::Folder folder;
+    for (size_t i = 0; i < all.size(); ++i) {
+        if (all[i].shape == Shape::Standard && all[i].group != hdmovies::Group::Credits)
+            folder.presence[i] = hdmovies::Presence::Made;
+    }
+    auto offers = hdmovies::makeMore(folder, Shape::Standard);
+    require(offers.size() == 2u && offers[0].movies.size() == 2u && offers[1].title == "Widescreen set, 16:9" &&
+                offers[1].movies.size() == 17u,
+            "a finished 4:3 set offers its credits and the widescreen set without credits");
+    for (size_t i = 0; i < all.size(); ++i) {
+        if (all[i].shape == Shape::Standard || all[i].group != hdmovies::Group::Credits)
+            folder.presence[i] = hdmovies::Presence::Made;
+    }
+    offers = hdmovies::makeMore(folder, Shape::Standard);
+    require(offers.size() == 1u && offers[0].title == "Ending credits, 16:9" && offers[0].movies.size() == 2u,
+            "the other shape's credits are offered once the rest of it is there");
+    folder.presence.fill(hdmovies::Presence::Users);
+    require(hdmovies::makeMore(folder, Shape::Wide).empty(), "nothing is offered when every movie is there");
+}
+
+// The texts: minutes round to the nearest, sizes to 10 MB, and the clock wraps at midnight.
+void hdmoviesTexts() {
+    require(hdmovies::duration(1171383) == "20 min" && hdmovies::duration(1358050) == "23 min" &&
+                hdmovies::duration(5093120) == "1 h 25 min" && hdmovies::duration(10000) == "under 1 min",
+            "durations are in minutes, hours and minutes, and under a minute");
+    require(hdmovies::duration(3600000) == "1 h" && hdmovies::aboutTime(2806233) == "About 47 min",
+            "a whole hour has no minutes, and the estimate says About");
+    require(hdmovies::roundedSize(478519500) == "480 MB" && hdmovies::roundedSize(868480000) == "870 MB" &&
+                hdmovies::roundedSize(0) == "0 MB" && hdmovies::roundedSize(1500000000) == "1.5 GB",
+            "sizes round to 10 MB, and from 995 MB on they are in GB");
+    require(hdmovies::exactSize(478519500) == "478.5 MB" && hdmovies::exactSize(1500000000) == "1.50 GB",
+            "the exact size keeps one decimal in MB");
+    require(hdmovies::clockAt(14 * 3600 + 20 * 60) == "14:20" && hdmovies::clockAt(86400 + 5 * 60) == "00:05",
+            "the clock is 24 hours, and wraps at midnight");
+    require(std::string(hdmovies::groupTitle(hdmovies::Group::Travel)) == "Travel scenes",
+            "a group has its title");
 }
 
 #if defined(_WIN32) || defined(__linux__)
@@ -1862,6 +2525,104 @@ void liveMarkerNotInherited() {
             "the run reaches done");
 }
 #endif
+
+#if defined(_WIN32)
+// The movie tools, as files here: the stand-in generator is their python, and the movie keys name the rest. The
+// model's two files sit in the models folder, where the tools look for them.
+void giveMovieTools(const LiveCase &live) {
+    std::filesystem::create_directories(live.data / "modelos");
+    writeText(live.data / "gerar_filmes.py", "");
+    writeText(live.data / "ffmpeg.exe", "");
+    writeText(live.data / "dq8-movie-cleaner.exe", "");
+    writeText(live.data / "modelos" / "realesr-animevideov3-x3.param", "");
+    writeText(live.data / "modelos" / "realesr-animevideov3-x3.bin", "");
+    writeText(live.data / "hdart-tools.txt",
+              "python=" + hdart::pathToUtf8(g_fakeGenerator) + "\nscript=hdart_gerar.py\nupscaler=upscaler.exe\n" +
+                  "models=modelos\nversion=1.0\nmovies_script=gerar_filmes.py\nffmpeg=ffmpeg.exe\n" +
+                  "movie_cleaner=dq8-movie-cleaner.exe\n");
+}
+
+// One movie of 3390 frames, at the reference pace and size.
+hdart::MovieRun oneMovie() {
+    hdart::MovieRun run;
+    run.movies = {{"P01", 3390}};
+    run.msPerFrame = 173;
+    run.bytesPerFrame = 29500;
+    return run;
+}
+
+// The Windows twin of the Linux helper of the same name: true once nothing holds the lock file, waiting up to the
+// seconds given. Each probe takes the lock for an instant, and lets it go when it is destroyed.
+bool lockFreedWithin(const std::filesystem::path &file, int seconds) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    for (;;) {
+        {
+            LockFile probe(file);
+            if (probe.lock())
+                return true;
+        }
+        if (std::chrono::steady_clock::now() >= until)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
+// A movies run holds its folder's lock while it works, so the folder is busy until the run ends.
+void liveMoviesRun() {
+    LiveCase live("filmes-concluir", "gate units=2\n");
+    giveMovieTools(live);
+    hdart::HdArtJob job(live.settings, hdart::JobKind::Movies);
+    require(job.available(), "the movie tools of the case are complete: " + job.problem());
+    const std::string movies = hdart::pathToUtf8(live.package);
+    std::string error;
+    require(!hdart::packageBusy(movies), "no run works in the folder before one starts");
+    require(job.startMovies(hdart::pathToUtf8(live.data), movies, oneMovie(), error),
+            "a movies run starts: " + error);
+    // Starting counts as working before the generator has its lock, so the test waits for its running state.
+    require(waitUntil(job, [](const hdart::Snapshot &s) { return isState(s, hdart::State::Running); }, 10),
+            "the movies run is working");
+    require(hdart::packageBusy(movies), "a working run keeps the folder busy");
+    live.release(1);
+    live.release(2);
+    require(waitUntil(job, [](const hdart::Snapshot &s) { return isState(s, hdart::State::Done); }, 30),
+            "the movies run reaches done");
+    require(lockFreedWithin(live.work() / "trava.lock", 10), "a finished run lets go of the folder");
+    require(job.snapshot().id != 0 && job.snapshot().error.empty(), "a clean movies run has no error");
+}
+
+void liveMoviesCancel() {
+    LiveCase live("filmes-cancelar", "gate units=2\n");
+    giveMovieTools(live);
+    hdart::HdArtJob job(live.settings, hdart::JobKind::Movies);
+    std::string error;
+    require(job.startMovies(hdart::pathToUtf8(live.data), hdart::pathToUtf8(live.package), oneMovie(), error),
+            "a movies run starts: " + error);
+    require(waitUntil(job, isRunning, 10), "the movies run is working");
+    require(job.cancel(), "cancel asks a working movies run to stop");
+    require(waitUntil(job, [](const hdart::Snapshot &s) { return isState(s, hdart::State::Cancelled); }, 15),
+            "the movies run stops as cancelled");
+    require(lockFreedWithin(live.work() / "trava.lock", 10), "a cancelled run lets go of the folder");
+    require(job.snapshot().error.empty() && !job.snapshot().interrupted, "a cancelled movies run is not an error");
+}
+
+// Force stop ends a hung movies generator, as it ends an art one: the folder is busy until then.
+void liveMoviesForceStop() {
+    LiveCase live("filmes-parar-travado", "hang units=3\n");
+    giveMovieTools(live);
+    hdart::HdArtJob job(live.settings, hdart::JobKind::Movies);
+    std::string error;
+    const std::string movies = hdart::pathToUtf8(live.package);
+    require(job.startMovies(hdart::pathToUtf8(live.data), movies, oneMovie(), error),
+            "a movies run starts: " + error);
+    require(waitUntil(job, [](const hdart::Snapshot &s) { return s.interrupted && s.alive; }, 40),
+            "the movies generator is hung while its lock is held");
+    require(hdart::packageBusy(movies), "a hung run still holds the folder");
+    require(job.forceStop(error), "Force stop ends the hung movies generator: " + error);
+    require(waitUntil(job, [](const hdart::Snapshot &s) { return s.interrupted && !s.alive; }, 15),
+            "once it is ended the movies run is interrupted and not alive");
+    require(lockFreedWithin(live.work() / "trava.lock", 10), "the folder is free once the generator is ended");
+}
+#endif
 #endif
 } // namespace
 
@@ -1890,7 +2651,9 @@ int main(int argc, char **argv) try {
     saveOverExisting();
     defaultBindingsRoundTrip();
     keyboardReachesEveryControl();
+    hdMoviesControlsReachable();
     displayFits();
+    screenSizeRoundTrip();
     hdartStatusParse();
     hdartRecipe();
     hdartPackRefresh();
@@ -1902,6 +2665,19 @@ int main(int argc, char **argv) try {
     hdartCommand();
     hdartJobWithoutTools();
     hdartExecutableProblem();
+    hdartMovieArguments();
+    hdartMovieClient();
+    hdartStatusMovies();
+    hdmoviesCatalogue();
+    hdmoviesMockup();
+    hdmoviesView();
+    hdmoviesFolder();
+    hdmoviesShape();
+    hdmoviesMakeMore();
+    hdmoviesTexts();
+#if defined(_WIN32)
+    hdartMovieTools();
+#endif
 #if defined(_WIN32) || defined(__linux__)
     if (g_fakeGenerator.empty())
         throw std::runtime_error("the HD art live tests need the path of hdart_fake_generator as argument 1");
@@ -1927,6 +2703,9 @@ int main(int argc, char **argv) try {
 #endif
 #if defined(_WIN32)
     liveForceStopRefusals();
+    liveMoviesRun();
+    liveMoviesCancel();
+    liveMoviesForceStop();
 #endif
 #if defined(__linux__)
     liveForceStopRefusesOtherId();

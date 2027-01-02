@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import random
+import struct
 import sys
 import tempfile
 import threading
@@ -74,10 +75,11 @@ class JogoFalso:
     def __init__(self, registros: dict) -> None:
         self.registros = registros
 
-    def registro(self, arquivo: str, entrada: str, deslocamento: int, modo: str):
+    def registro(self, arquivo: str, entrada: str, deslocamento: int, modo: str, alfa: str | None = None):
         if (arquivo, entrada, deslocamento) not in self.registros:
             raise rb.ContextoErro(f"{arquivo}/{entrada} at {deslocamento}: no record")
-        return self.registros[(arquivo, entrada, deslocamento)]
+        w, h, gs = self.registros[(arquivo, entrada, deslocamento)]
+        return w, h, dq.apply_alfa(gs, alfa)
 
 
 def folha_sintetica(w: int, h: int, seed: int) -> bytes:
@@ -92,15 +94,20 @@ def recorte(gs: bytes, w: int, x: int, y: int, cw: int, ch: int) -> bytes:
     return b"".join(gs[((y + r) * w + x) * 4:((y + r) * w + x + cw) * 4] for r in range(ch))
 
 
-def item_celula(grupo: str, fonte: tuple, textura: tuple, retangulo: tuple, gs: bytes, modo: str = "auto") -> dict:
+def item_celula(grupo: str, fonte: tuple, textura: tuple, retangulo: tuple, gs: bytes, modo: str = "auto",
+                alfa: str | None = None) -> dict:
     x, y, cw, ch = retangulo
+    campos = {"arquivo": fonte[0], "entrada": fonte[1], "deslocamento": fonte[2], "paleta": "embutida"}
+    if alfa is not None:
+        campos["alfa"] = alfa
+    cel = recorte(dq.apply_alfa(gs, alfa), textura[0], x, y, cw, ch)
     return {
         "grupo": grupo,
-        "chave": dq.region_key(recorte(gs, textura[0], x, y, cw, ch), cw, ch),
+        "chave": dq.region_key(cel, cw, ch),
         "tamanho": [cw, ch],
         "etapa": 1,
         "receita": {"tipo": "celula", "modo": modo, "linha_regioes": 1, "celula": [0, 0]},
-        "fonte": {"arquivo": fonte[0], "entrada": fonte[1], "deslocamento": fonte[2], "paleta": "embutida"},
+        "fonte": campos,
         "textura": list(textura),
         "retangulo": list(retangulo),
     }
@@ -228,6 +235,13 @@ class CelulaTests(unittest.TestCase):
         item["chave"] = "0000000000000000"
         with self.assertRaises(ValueError):
             rb._celula(item, self.jogo)
+
+    def test_celula_with_alfa_metade_halves_the_cell_alpha(self):
+        item = item_celula("icones", self.fonte, (64, 64), (8, 8, 16, 16), self.gs, alfa=dq.ALFA_METADE)
+        imagem = rb._celula(item, self.jogo)
+        cel = recorte(self.gs, 64, 8, 8, 16, 16)
+        for k in range(0, 16 * 16 * 4, 4):
+            self.assertEqual(imagem.tobytes()[k + 3], rb.alfa_entrada(cel[k + 3] >> 1))
 
     def test_run_grava_pelo_contrato_com_o_upscaler_falso(self):
         with scratch_tmp("rb_celula_") as tmp:
@@ -449,6 +463,49 @@ class PesoEBlocosTests(unittest.TestCase):
             self.assertEqual(len(chamadas), 1)  # the second block never started
             self.assertFalse(env.path(self.itens[1]).exists())
             self.assertNotIn(self.itens[1]["chave"], [i["chave"] for i in emitidos])
+
+
+class JogoTim2Tests(unittest.TestCase):
+    """Jogo reads a raw TIM2 record (entrada tim2) at its offset, in a container with no IM3 directory."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        largura, altura = 16, 4
+        imagem = bytes((x + y) & 0xFF for y in range(altura) for x in range(largura))
+        clut = b"".join(bytes((i, 255 - i, i // 2, 0x80)) for i in range(256))
+        cabecalho = b"TIM2" + bytes((3, 0)) + struct.pack("<H", 1) + bytes(8)
+        figura = struct.pack("<IIIHH", 48 + len(imagem) + len(clut), len(clut), len(imagem), 48, 256)
+        figura += struct.pack("<BBBBHH", 0, 1, 3, 5, largura, altura) + struct.pack("<QQII", 0, 0, 0, 0)
+        self.registro = cabecalho + figura + imagem + clut
+        self.contenor = b"\x11" * 37 + self.registro + b"\x22" * 20
+        arquivo = mock.Mock()
+        arquivo.read_container.return_value = self.contenor
+        patcher = mock.patch.object(dq, "Archive", return_value=arquivo)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.jogo = rb.Jogo(Path(self.tmp.name))
+
+    def test_le_o_registro_no_deslocamento(self):
+        w, h, gs = self.jogo.registro("menu/mticon.pac", "tim2", 37, "linear")
+        self.assertEqual((w, h), (16, 4))
+        self.assertEqual((w, h, gs), dq.decode_record(self.registro, "linear"))
+
+    def test_magic_errado_no_deslocamento_falha(self):
+        with self.assertRaises(dq.Dq8TextureError):
+            self.jogo.registro("menu/mticon.pac", "tim2", 36, "linear")
+
+    def test_alfa_metade_is_cached_apart_from_the_raw_record(self):
+        w, h, gs = self.jogo.registro("menu/mticon.pac", "tim2", 37, "linear")
+        halved = self.jogo.registro("menu/mticon.pac", "tim2", 37, "linear", dq.ALFA_METADE)
+        self.assertEqual(halved, (w, h, dq.apply_alfa(gs, dq.ALFA_METADE)))
+        self.assertNotEqual(halved[2], gs)
+        # The record read without alfa is still the one as decoded, after the call with alfa.
+        self.assertEqual(self.jogo.registro("menu/mticon.pac", "tim2", 37, "linear"), (w, h, gs))
+
+    def test_unknown_alfa_fails_with_a_clear_message(self):
+        with self.assertRaisesRegex(dq.Dq8TextureError, "unknown alfa 'dobro'"):
+            self.jogo.registro("menu/mticon.pac", "tim2", 37, "linear", "dobro")
 
 
 if __name__ == "__main__":

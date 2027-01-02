@@ -4,8 +4,10 @@
 #pragma once
 
 #include "gfx/backends/sdlgpu/sdlgpu_backend.h"
+#include "ui/hd_movies.h"
 #include "ui/hdart_job.h"
 #include "ui/ui_glyphs.h"
+#include "ui/ui_movies.h"
 #include "ui/ui_settings.h"
 
 #include <array>
@@ -43,6 +45,15 @@ struct HdArtReading {
     uint64_t images = 0; // images in the pack folder that the game can read
 };
 
+// The HD movies section's reading of its generator, as HdArtReading is for the art: the job, the movies folder as
+// readFolder gives it, and whether the movie tools can run here.
+struct HdMoviesReading {
+    bool available = false;
+    std::string problem; // empty when it can run
+    hdart::Snapshot snapshot;
+    hdmovies::Folder folder;
+};
+
 // What the menu can ask of the game around it. A control whose function is
 // empty is not shown.
 struct HostServices {
@@ -67,6 +78,9 @@ struct HostServices {
     // The generator's reading in place of the menu's own job. Only the previews set it, to show
     // states they make up; empty for the game.
     std::function<HdArtReading()> hdArtReading;
+    // The movies generator's reading in place of the menu's own movies job, as hdArtReading is for the art. Only the
+    // previews set it, to show states they make up; empty for the game.
+    std::function<HdMoviesReading()> moviesReading;
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
     std::function<bool(std::string &)> saveState;
     std::function<bool(std::string &)> loadState;
@@ -79,10 +93,10 @@ struct HostServices {
 };
 
 // The settings window's pages, in the order they are listed.
-enum class SettingsPage : uint8_t { Display, Enhancements, HdArt, Sound, Controls, Interface, Count };
+enum class SettingsPage : uint8_t { Display, Enhancements, HdArt, HdMovies, Sound, Controls, Interface, Count };
 // Each page's name, in SettingsPage order: the Settings menu, the window's list and DQ8_UI_SCRIPT use it.
-inline constexpr const char *kSettingsPageNames[] = {"Display", "Enhancements", "HD art", "Sound", "Controls",
-                                                     "Interface"};
+inline constexpr const char *kSettingsPageNames[] = {"Display", "Enhancements", "HD art", "HD movies",
+                                                     "Sound",   "Controls",     "Interface"};
 static_assert(std::size(kSettingsPageNames) == static_cast<size_t>(SettingsPage::Count));
 
 class Overlay final : public gfx::SdlGpuOverlay {
@@ -118,6 +132,9 @@ public:
     void cancelHdArt();
     // Ends the generator of a job that has stopped reporting; the images already made are kept.
     void forceStopHdArt();
+    // The HD movies page. showHdMovies opens it; its run is started, stopped and force stopped from the page's own
+    // buttons, and from the script (ui_script.cpp) through the private methods below.
+    void showHdMovies();
     // Picks the Controls page's controller or keyboard tab.
     void showBindings(bool keyboard);
     void notify(std::string text, Icon icon = Icon::Info, double seconds = 3.0);
@@ -197,6 +214,18 @@ private:
     void drawHdArtMake(const HdArtReading &reading);
     void drawHdArtFiles();
     void updateHdArt();
+    // HD movies (ui_pages.cpp): the page, the reading it draws, and the run's start, stop and force stop. The folder
+    // is read when the page opens or the job changes, never each frame.
+    HdMoviesReading readHdMovies() const;
+    void updateHdMovies();
+    void drawHdMoviesPage();
+    void startHdMovies(const std::vector<const hdmovies::Movie *> &movies);
+    void cancelHdMovies();
+    void forceStopHdMovies();
+    std::vector<const hdmovies::Movie *> chosenMovies() const;
+    std::string moviesDir() const;
+    int gameWide() const;
+    std::string workingText() const;
 
     // Settings side.
     void markDirty();
@@ -306,6 +335,23 @@ private:
     uint64_t m_hdArtFeedbackJob = 0; // the job Cancel or Force stop was asked of; another job drops that feedback
     std::optional<uint64_t> m_hdArtImages; // the pack folder's image count; empty when it must be counted again
     bool m_hdArtPageShown = false;         // the HD art page was drawn in the last frame
+
+    // HD movies. m_movies is the movies client, made only when HostServices gives no reading of the movies.
+    std::unique_ptr<hdart::HdArtJob> m_movies;
+    hdmovies::Folder m_moviesFolder;       // the movies folder as readFolder last gave it
+    std::string m_moviesLog;               // the end of the generator's log, read with the folder
+    MoviesState m_moviesState;             // the page's choices: the shape, the groups, and the selection being changed
+    std::string m_moviesError;             // a start that failed, shown until the job it followed changes
+    std::string m_moviesStopError;         // a Force stop that was refused, shown while the job stays hung
+    bool m_moviesCancelSent = false;       // a stop was asked of a hung job and has not taken effect yet
+    uint64_t m_moviesJobId = 0;            // the job the reading last showed: a new one clears m_moviesError
+    uint64_t m_moviesFeedbackJob = 0;      // the job a stop or a force stop was asked of
+    bool m_moviesWasWorking = false;       // the job was working last frame: "HD movies are ready" when it ends
+    bool m_moviesPageShown = false;        // the HD movies page was drawn in the last frame
+    // The job and the folder's reading of it: the folder is read again when any of these changes.
+    uint64_t m_moviesReadId = 0;
+    hdart::State m_moviesReadState = hdart::State::None;
+    uint64_t m_moviesReadDone = 0;
 };
 
 } // namespace dq8::ui

@@ -231,6 +231,16 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
             cancelHdArt();
         else
             std::fprintf(stderr, "[ui] DQ8_UI_SCRIPT: cannot do 'hdart %s'\n", first.c_str());
+    } else if (command == "movies") {
+        // The HD movies section: show it, start the run of the selection its page has, or stop the run.
+        if (first == "show")
+            showHdMovies();
+        else if (first == "start")
+            startHdMovies(chosenMovies());
+        else if (first == "stop")
+            cancelHdMovies();
+        else
+            std::fprintf(stderr, "[ui] DQ8_UI_SCRIPT: cannot do 'movies %s'\n", first.c_str());
     } else if (command == "quit") {
         SDL_Event quit{};
         quit.type = SDL_EVENT_QUIT;

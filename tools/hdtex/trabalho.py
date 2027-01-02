@@ -19,7 +19,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from receitas_comum import RECEITA_MARCA
+from receitas_comum import RECEITA_PACOTE
 
 if os.name == "nt":
     import msvcrt
@@ -117,6 +117,11 @@ class Trabalho:
     when the volume runs short; disk_problem then says why. abort() stops the run the same way for
     a problem that no image can get round (problem says why); reason() gives the first of the two.
     """
+
+    # What a run of this work folder reports and keeps. A kind of run may set its own (tools/hdmovies).
+    recipe = RECEITA_PACOTE  # written to status.txt as recipe=<n>
+    kept = "the images already written are kept."  # the end of the disk message
+    min_free = MIN_FREE_RUN  # the run stops below this much free space on its volume
 
     def __init__(self, package: Path, job_id: int, *, free_space: Callable[[Path], int],
                  clock: Callable[[], float] = time.monotonic) -> None:
@@ -226,7 +231,7 @@ class Trabalho:
                 state = "cancelling"
             fields = [
                 ("version", VERSION),
-                ("recipe", str(RECEITA_MARCA)),
+                ("recipe", str(self.recipe)),
                 ("id", str(self.job_id)),
                 ("pid", str(os.getpid())),
                 ("state", state),
@@ -242,11 +247,17 @@ class Trabalho:
             eta = self._eta_locked(now)
             if eta is not None:
                 fields.append(("eta_ms", str(eta)))
+            fields.extend(self.extra_fields())
             fields.append(("beat", str(self.beat)))
             fields.append(("failed", str(self.failed)))
             if self.error:
                 fields.append(("error", self.error))
         return "".join(f"{key}={value}\n" for key, value in fields)
+
+    def extra_fields(self) -> list[tuple[str, str]]:
+        """Fields a kind of run adds to status.txt, after the ETA. Called by render with the lock held, so
+        it must not take the lock itself. The package generator adds none."""
+        return []
 
     def finish(self, state: str, error: str = "") -> None:
         """Ends the run with its final state, removes the cancel request and releases the lock."""
@@ -326,9 +337,9 @@ class Trabalho:
             free = self._free_space(self._disk_path)
         except OSError:
             return
-        if free < MIN_FREE_RUN:
+        if free < self.min_free:
             where = Path(os.path.abspath(self._disk_path)).anchor or str(self._disk_path)
             self.disk_problem = (f"Disk full: only {free // MB} MB free on {where}. The run stopped; "
-                                 "the images already written are kept.")
+                                 f"{self.kept}")
             self.cancel.set()
             self._safe_write()

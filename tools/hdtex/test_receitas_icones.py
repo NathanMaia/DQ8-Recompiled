@@ -1,5 +1,5 @@
 """Tests for receitas_icones. Synthetic records, fake upscalers and the checks of the package
-tables; no game data and no realesrgan-ncnn-vulkan are needed. The real run of the 363 cells
+tables; no game data and no realesrgan-ncnn-vulkan are needed. The real run of the 434 cells
 is the acceptance of T5, not a unit test."""
 
 from __future__ import annotations
@@ -75,10 +75,11 @@ class JogoFalso:
     def __init__(self, registros: dict) -> None:
         self.registros = registros
 
-    def registro(self, arquivo: str, entrada: str, deslocamento: int, modo: str):
+    def registro(self, arquivo: str, entrada: str, deslocamento: int, modo: str, alfa: str | None = None):
         if (arquivo, entrada, deslocamento) not in self.registros:
             raise rb.ContextoErro(f"{arquivo}/{entrada} at {deslocamento}: no record")
-        return self.registros[(arquivo, entrada, deslocamento)]
+        w, h, gs = self.registros[(arquivo, entrada, deslocamento)]
+        return w, h, dq.apply_alfa(gs, alfa)
 
 
 def env_de(tmp: str, emitidos: list, falhas: list, cancel: threading.Event | None = None,
@@ -129,17 +130,17 @@ class FabricaFalsa:
 
 
 class DonoTests(unittest.TestCase):
-    """The declaration of the 363 cells: one owner each, and the table counts."""
+    """The declaration of the 434 cells: one owner each, and the table counts."""
 
-    def test_pertence_so_os_363_itens(self):
+    def test_pertence_so_os_434_itens(self):
         itens = carregar_itens()
         feitos = [i for i in itens if ri.pertence(i)]
-        self.assertEqual(len(feitos), 363)
+        self.assertEqual(len(feitos), 434)
         self.assertEqual(sum(1 for i in feitos if i["grupo"] == "icones"), 359)
-        self.assertEqual(sum(1 for i in feitos if i["grupo"] == "retratos"), 4)
+        self.assertEqual(sum(1 for i in feitos if i["grupo"] == "retratos"), 75)
         self.assertEqual({i["receita"]["tipo"] for i in feitos}, {"celula"})
 
-    def test_cada_um_dos_363_tem_um_so_dono(self):
+    def test_cada_um_dos_434_tem_um_so_dono(self):
         donos = {"receitas_basicas": rb.pertence, "receitas_icones": ri.pertence,
                  "receitas_janelas": rj.serve, "receitas_mapas": rm.atende, "receitas_folhas": rf.serve}
         for item in carregar_itens():

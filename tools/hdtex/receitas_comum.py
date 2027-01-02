@@ -12,9 +12,14 @@ from typing import Callable
 import hdtex_upscale as hu
 from PIL.PngImagePlugin import PngInfo
 
-# Recipe 2: the recipe number of the package. Env.save writes it into every PNG as a tEXt mark
-# (keyword MARCA_CHAVE, value str(RECEITA_MARCA)); status.txt repeats it as recipe=<n>.
+# RECEITA_MARCA is the recipe mark. Env.save writes it into every marked PNG as a tEXt mark (keyword MARCA_CHAVE,
+# value str(RECEITA_MARCA)). The mark is the recipe of the package in which the marked art last changed, so the
+# next mark will be 4 or more, never 3.
 RECEITA_MARCA = 2
+# RECEITA_PACOTE is the recipe of the package. trabalho.py writes it to status.txt as recipe=<n>, and the game
+# offers Update HD art for a finished pack that names a lower number (kRecipe in src/ui/hdart_job.h). A zip or
+# folder with every image of pacote.json and the marks at RECEITA_MARCA counts as this recipe (pacote_zip.py).
+RECEITA_PACOTE = 3
 MARCA_CHAVE = "hdtex-receita"
 # Items whose finished image must carry the mark (see Env.done): every item of these groups,
 # and the items with these keys. The key is the syscmd2 sheet, group paineis.

@@ -359,9 +359,11 @@ class HdtexTests(unittest.TestCase):
         regions = hu.parse_regions(str(HERE / "regioes.txt"), warn=warnings.append)
         self.assertEqual(warnings, [])
         self.assertEqual(regions["retratos"], [
-            hu.Region("retratos", 256, 128, 0, 0, 96, 96, 48, 48, "nearest")])
+            hu.Region("retratos", 256, 128, 0, 0, 96, 96, 48, 48, "nearest"),
+            hu.Region("retratos", 512, 512, 0, 0, 288, 288, 48, 48, "nearest", partial=True)])
         self.assertEqual(regions["icones"], [
-            hu.Region("icones", 256, 256, 0, 0, 256, 256, 32, 32, "linear")])
+            hu.Region("icones", 256, 256, 0, 0, 256, 256, 32, 32, "linear"),
+            hu.Region("icones", 32, 32, 0, 0, 32, 32, 32, 32, "linear")])
         self.assertEqual(regions["moedas"], [
             hu.Region("moedas", 256, 256, 80, 68, 16, 40, 16, 20, "linear")])
         self.assertEqual(regions["glifos"], [
@@ -382,7 +384,8 @@ class HdtexTests(unittest.TestCase):
             hu.Region("marcador", 64, 64, 0, 0, 64, 64, 32, 32, "linear", True)])
         cells = sum((r.w // r.cell_w) * (r.h // r.cell_h)
                     for grids in regions.values() for r in grids)
-        self.assertEqual(cells, 282)  # the built-in regions of the C++ loader: 282 cells
+        # The built-in regions of the C++ loader: 282 cells, plus 36 portraits (6 x 6) and 1 icon (32 x 32).
+        self.assertEqual(cells, 319)
 
     def test_parcial_is_an_optional_eleventh_field(self) -> None:
         data = (b"version 1\n"

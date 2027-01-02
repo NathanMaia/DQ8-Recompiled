@@ -4698,6 +4698,74 @@ bool videoEnhanceCase(Harness &harness) {
     return true;
 }
 
+// A video frame sent over a page that a render target still owns. textureHeight is the
+// texture's height (the frame's is 256), and the sprite reads rows 0 to readRows.
+PresentationFrame renderVideoOverTarget(Harness &harness, bool enhance, uint32_t ownedPage,
+                                        uint32_t textureHeight, uint32_t readRows) {
+    dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+    options.videoQuality = enhance ? dq8::gfx::SdlGpuVideoQuality::Low : dq8::gfx::SdlGpuVideoQuality::Off;
+    harness.gpu->setDisplayOptions(options);
+    harness.gpu->setResolutionScale(kSmoothScale);
+    harness.begin();
+    GSDrawState owner = baseState();
+    owner.context.frame = {ownedPage, 1u, GS_PSM_CT32, 0u};
+    owner.context.scissor = {0u, 63u, 0u, 31u};
+    harness.gpu->Submit(spriteBatch(owner, 0.0f, 0.0f, 64.0f, 32.0f, rgba(90u, 90u, 90u, 255u)));
+    uploadVideo(harness, true);
+    GSDrawState state = videoState();
+    state.textureHeight = static_cast<uint16_t>(textureHeight);
+    harness.gpu->Submit(texelSprite(state, 0.0f, 0.0f, 256.0f, 256.0f, 256.0f, static_cast<float>(readRows)));
+    GSPresentationRequest request{};
+    request.pmode = 1u;
+    request.dispfb1 = uint64_t(kVideoTargetPage) | (uint64_t(kVideoPages) << 9u) |
+                      (uint64_t(GS_PSM_CT32) << 15u);
+    request.display1 = (uint64_t(kVideoSize - 1u) << 32u) | (uint64_t(kVideoSize - 1u) << 44u);
+    PresentationFrame frame = harness.gpu->Present(request);
+    harness.gpu->setResolutionScale(1u);
+    return frame;
+}
+
+// DQ8 plays its in-map movies over a page an earlier target still owns. The blocks replace
+// every texel of that page, so the frame is video. A target that owns only texels outside the
+// frame does not matter either, unless the sprite reads them.
+bool videoOverOwnedPageCase(Harness &harness) {
+    VideoOffOnExit restoreOff(harness);
+    constexpr uint32_t kFramePage = kVideoBlock >> 5u;
+    constexpr uint32_t kBelowFrame = kFramePage + kVideoPages * (kVideoSize / 32u);
+    struct Scene {
+        const char *name;
+        uint32_t ownedPage, textureHeight, readRows;
+        bool video;
+    };
+    const Scene scenes[] = {
+        {"owned page inside the frame", kFramePage + 1u, 256u, 256u, true},
+        {"owned page below the frame", kBelowFrame, 512u, 256u, true},
+        {"sprite reads the owned page below the frame", kBelowFrame, 512u, 288u, false},
+    };
+    for (const Scene &scene : scenes) {
+        const PresentationFrame off = renderVideoOverTarget(harness, false, scene.ownedPage,
+                                                            scene.textureHeight, scene.readRows);
+        if (!smoothBackendOk(harness, scene.name, off)) return false;
+        const PresentationFrame on = renderVideoOverTarget(harness, true, scene.ownedPage,
+                                                           scene.textureHeight, scene.readRows);
+        if (!smoothBackendOk(harness, scene.name, on)) return false;
+        uint32_t middle = 0u, white = 0u;
+        countLevels(off, middle, white);
+        const uint32_t differing = countDiffering(off, on);
+        std::printf("video over target: %s: white=%u differing=%u\n", scene.name, white, differing);
+        if (white == 0u) {
+            std::fprintf(stderr, "FAIL: video over target: %s: the frame drew nothing\n", scene.name);
+            return false;
+        }
+        if ((differing != 0u) != scene.video) {
+            std::fprintf(stderr, "FAIL: video over target: %s: %u pixels changed with the enhancer, expected %s\n",
+                         scene.name, differing, scene.video ? "some" : "none");
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 bool hdVideoReplacementCase(Harness &harness) {
@@ -6378,23 +6446,33 @@ bool writeHdTexPng(const std::filesystem::path &path, uint32_t width, uint32_t h
     return saved;
 }
 
-// A fresh pack folder: regioes.txt declares the test region, and the group folder exists.
-std::filesystem::path makeHdTexFolder(const char *name) {
+// A fresh pack folder: regioes.txt declares the test region of `group`, and the group's folder exists.
+std::filesystem::path makeHdTexFolder(const char *name, const char *group = "g") {
     const std::filesystem::path folder =
         std::filesystem::temp_directory_path() / "dq8_hd_texpack_raster" / name;
     std::error_code ec;
     std::filesystem::remove_all(folder, ec);
-    std::filesystem::create_directories(folder / "g", ec);
+    std::filesystem::create_directories(folder / group, ec);
     std::ofstream regions(folder / "regioes.txt", std::ios::binary);
-    regions << "version 1\n" << "g 16 16 0 0 16 16 16 16 linear\n";
+    regions << "version 1\n" << group << " 16 16 0 0 16 16 16 16 linear\n";
     return folder;
 }
 
-// The replacement of content `seed`, written where the pack looks for it.
-bool writeHdTexArt(const std::filesystem::path &folder, uint32_t seed) {
-    return writeHdTexPng(dq8::gfx::gsTexturePackPngPath(folder, "g", hdTexKey(hdTexContent(seed))),
+// The replacement of content `contentSeed`, with the art of `artSeed`, written where the pack looks
+// for it in `group`'s folder. A button variant replaces the same content as its base, so its PNG sits
+// under the base's key, whatever its own art is.
+bool writeHdTexArtFor(const std::filesystem::path &folder, uint32_t contentSeed, uint32_t artSeed,
+                      const char *group) {
+    std::error_code ec;
+    std::filesystem::create_directories(folder / group, ec);
+    return writeHdTexPng(dq8::gfx::gsTexturePackPngPath(folder, group, hdTexKey(hdTexContent(contentSeed))),
                          kHdTexPngSide, kHdTexPngSide,
-                         [seed](uint32_t x, uint32_t y) { return hdTexArt(seed, x, y); });
+                         [artSeed](uint32_t x, uint32_t y) { return hdTexArt(artSeed, x, y); });
+}
+
+// The replacement of content `seed`, written where the pack looks for it in `group`'s folder.
+bool writeHdTexArt(const std::filesystem::path &folder, uint32_t seed, const char *group = "g") {
+    return writeHdTexArtFor(folder, seed, seed, group);
 }
 
 // Points the backend at `folder` (empty for none), with the option `on`. The pack decodes at
@@ -8373,21 +8451,26 @@ bool hdTexPartialSpriteCase(Harness &harness) {
 
 // A fresh pack folder whose regioes.txt declares the 16 x 16 region of group g, with `filter`, and
 // with the parcial mark when `marked`.
-std::filesystem::path makePartFolder(const char *name, const char *filter, bool marked) {
+std::filesystem::path makePartFolder(const char *name, const char *filter, bool marked,
+                                     const char *group = "g") {
     const std::filesystem::path folder =
         std::filesystem::temp_directory_path() / "dq8_hd_texpack_raster" / name;
     std::error_code ec;
     std::filesystem::remove_all(folder, ec);
-    std::filesystem::create_directories(folder / "g", ec);
+    std::filesystem::create_directories(folder / group, ec);
     std::ofstream regions(folder / "regioes.txt", std::ios::binary);
-    regions << "version 1\n" << "g 16 16 0 0 16 16 16 16 " << filter << (marked ? " parcial" : "") << "\n";
+    regions << "version 1\n" << group << " 16 16 0 0 16 16 16 16 " << filter << (marked ? " parcial" : "")
+            << "\n";
     return folder;
 }
 
-// The replacement of content `seed` for the 16 x 16 region, written in `folder`, from pixelAt.
+// The replacement of content `seed` for the 16 x 16 region, written in `group`'s folder under
+// `folder`, from pixelAt.
 bool writePartArt(const std::filesystem::path &folder, uint32_t seed,
-                  const std::function<uint32_t(uint32_t, uint32_t)> &pixelAt) {
-    return writeHdTexPng(dq8::gfx::gsTexturePackPngPath(folder, "g", hdTexKey(hdTexContent(seed))),
+                  const std::function<uint32_t(uint32_t, uint32_t)> &pixelAt, const char *group = "g") {
+    std::error_code ec;
+    std::filesystem::create_directories(folder / group, ec);
+    return writeHdTexPng(dq8::gfx::gsTexturePackPngPath(folder, group, hdTexKey(hdTexContent(seed))),
                          kHdTexPngSide, kHdTexPngSide, pixelAt);
 }
 
@@ -9291,6 +9374,434 @@ bool hdTexMirroredSpriteCase(Harness &harness) {
         }
     if (mismatches != 0u) {
         std::fprintf(stderr, "FAIL: hd texture mirrored: %u host pixels are not the replacement run reversed\n", mismatches);
+        return false;
+    }
+    return true;
+}
+
+// ---- HD texture pack: button-style variants of the map regions (group mapas) ----
+//
+// A region of group mapas has a variant for each button style: mapas_xbox/<key>.png for Xbox and
+// mapas_nintendo/<key>.png for Nintendo, under the base's key. The cases use the 16 x 16 region of
+// mapas: the base draws the art of seed kHdTexBaseSeed, and each variant its own seed.
+constexpr const char *kHdTexMapGroup = "mapas";
+constexpr const char *kHdTexXboxGroup = "mapas_xbox";
+constexpr const char *kHdTexNintendoGroup = "mapas_nintendo";
+constexpr uint32_t kHdTexBaseSeed = 1u;
+constexpr uint32_t kHdTexXboxSeed = 5u;
+constexpr uint32_t kHdTexNintendoSeed = 6u;
+
+// Ends a variant case with the button style back at Original, however it ended. The request
+// takes effect at the next presentation, as IconCaseGuard's does.
+struct VariantStyleGuard {
+    Harness &harness;
+    ~VariantStyleGuard() { harness.gpu->requestButtonIcons(GsButtonIcons::Original); }
+};
+
+// Writes content `seed`'s PNG in `group`'s folder as a file that is not a picture.
+bool writeHdTexJunk(const std::filesystem::path &folder, uint32_t seed, const char *group) {
+    std::error_code ec;
+    std::filesystem::create_directories(folder / group, ec);
+    std::ofstream file(dq8::gfx::gsTexturePackPngPath(folder, group, hdTexKey(hdTexContent(seed))),
+                       std::ios::binary);
+    file << "not a png";
+    file.close();
+    return !file.fail();
+}
+
+// One sprite over the map region at kHdTexBlock, submitted and presented: the frame.
+PresentationFrame presentHdTexSprite(Harness &harness, bool linear) {
+    submitHdTexSprite(harness, linear);
+    return presentFrame(harness);
+}
+
+// Original, Xbox, Nintendo, Original: each style draws its own art, and the base comes back from the
+// GPU with no new upload. Three pictures are uploaded in all, one each.
+bool hdTexVariantStylesCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    VariantStyleGuard styleGuard{harness};
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    const std::filesystem::path folder = makeHdTexFolder("variant-styles", kHdTexMapGroup);
+    if (!writeHdTexArt(folder, kHdTexBaseSeed, kHdTexMapGroup) ||
+        !writeHdTexArtFor(folder, kHdTexBaseSeed, kHdTexXboxSeed, kHdTexXboxGroup) ||
+        !writeHdTexArtFor(folder, kHdTexBaseSeed, kHdTexNintendoSeed, kHdTexNintendoGroup)) {
+        std::fprintf(stderr, "FAIL: hd texture variant styles: the test PNGs could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    writeHdTexels(harness, hdTexContent(kHdTexBaseSeed));
+    struct Step {
+        GsButtonIcons style;
+        uint32_t seed;
+    };
+    const Step steps[] = {
+        {GsButtonIcons::Original, kHdTexBaseSeed},
+        {GsButtonIcons::Xbox, kHdTexXboxSeed},
+        {GsButtonIcons::Nintendo, kHdTexNintendoSeed},
+        {GsButtonIcons::Original, kHdTexBaseSeed},
+    };
+    for (const Step &step : steps) {
+        applyIconStyle(harness, step.style);
+        const PresentationFrame frame = presentHdTexSprite(harness, false);
+        if (reportBackendError(harness, "hd texture variant styles"))
+            return false;
+        if (hdTexArtMismatches(frame, step.seed, "hd texture variant styles") != 0u) {
+            std::fprintf(stderr, "FAIL: hd texture variant styles: %s did not draw art %u\n",
+                         dq8::gfx::gsButtonIconsName(step.style), step.seed);
+            return false;
+        }
+    }
+    if (harness.gpu->stats().hdTextureUploads != 3u) {
+        std::fprintf(stderr, "FAIL: hd texture variant styles: %llu uploads (want 3)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+    return true;
+}
+
+// A variant that is missing keeps the base: Xbox draws the base's art. A variant that is not a
+// picture is refused and keeps the base too: Nintendo draws it. The base is uploaded once.
+bool hdTexVariantFallbackCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    VariantStyleGuard styleGuard{harness};
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    const std::filesystem::path folder = makeHdTexFolder("variant-fallback", kHdTexMapGroup);
+    if (!writeHdTexArt(folder, kHdTexBaseSeed, kHdTexMapGroup) ||
+        !writeHdTexJunk(folder, kHdTexBaseSeed, kHdTexNintendoGroup)) {
+        std::fprintf(stderr, "FAIL: hd texture variant fallback: the test files could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    writeHdTexels(harness, hdTexContent(kHdTexBaseSeed));
+    const GsButtonIcons styles[] = {GsButtonIcons::Xbox, GsButtonIcons::Nintendo};
+    for (const GsButtonIcons style : styles) {
+        applyIconStyle(harness, style);
+        const PresentationFrame frame = presentHdTexSprite(harness, false);
+        if (reportBackendError(harness, "hd texture variant fallback"))
+            return false;
+        if (hdTexArtMismatches(frame, kHdTexBaseSeed, "hd texture variant fallback") != 0u) {
+            std::fprintf(stderr, "FAIL: hd texture variant fallback: %s did not draw the base art\n",
+                         dq8::gfx::gsButtonIconsName(style));
+            return false;
+        }
+    }
+    if (harness.gpu->stats().hdTextureUploads != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture variant fallback: %llu uploads (want 1)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+    return true;
+}
+
+// A variant that appears after its style was first drawn is not looked at again until a refresh,
+// as a missing base is not. The refresh takes it, and it is drawn from the frame after; the base
+// stays on the GPU.
+bool hdTexVariantLateCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    VariantStyleGuard styleGuard{harness};
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    const std::filesystem::path folder = makeHdTexFolder("variant-late", kHdTexMapGroup);
+    if (!writeHdTexArt(folder, kHdTexBaseSeed, kHdTexMapGroup)) {
+        std::fprintf(stderr, "FAIL: hd texture variant late: the test PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    writeHdTexels(harness, hdTexContent(kHdTexBaseSeed));
+    applyIconStyle(harness, GsButtonIcons::Xbox);
+    PresentationFrame frame = presentHdTexSprite(harness, false);
+    if (reportBackendError(harness, "hd texture variant late first"))
+        return false;
+    if (hdTexArtMismatches(frame, kHdTexBaseSeed, "hd texture variant late first") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture variant late: the base was not drawn with no variant\n");
+        return false;
+    }
+    if (!writeHdTexArtFor(folder, kHdTexBaseSeed, kHdTexXboxSeed, kHdTexXboxGroup)) {
+        std::fprintf(stderr, "FAIL: hd texture variant late: the Xbox PNG could not be written\n");
+        return false;
+    }
+    frame = presentHdTexSprite(harness, false);
+    if (reportBackendError(harness, "hd texture variant late waiting"))
+        return false;
+    if (hdTexArtMismatches(frame, kHdTexBaseSeed, "hd texture variant late waiting") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture variant late: a variant that appeared was drawn without a refresh\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureUploads != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture variant late: %llu uploads without a refresh (want 1)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+    // As in the refresh case: the sprites submitted before the frame that takes the refresh keep
+    // their choice, and the frame after it draws the variant.
+    harness.gpu->requestHdTexturePackRefresh();
+    (void)presentHdTexSprite(harness, false);
+    if (reportBackendError(harness, "hd texture variant late refresh taken"))
+        return false;
+    frame = presentHdTexSprite(harness, false);
+    if (reportBackendError(harness, "hd texture variant late"))
+        return false;
+    if (hdTexArtMismatches(frame, kHdTexXboxSeed, "hd texture variant late refreshed") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture variant late: the refresh did not draw the variant\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureUploads != 2u) {
+        std::fprintf(stderr, "FAIL: hd texture variant late: %llu uploads after the refresh (want 2)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+    return true;
+}
+
+// While the loader is paused, a queued variant is not drawn: the base stays on the screen, and
+// nothing is asked of it. The variant is uploaded once the pause is lifted.
+bool hdTexVariantPausedCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    VariantStyleGuard styleGuard{harness};
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    const std::filesystem::path folder = makeHdTexFolder("variant-paused", kHdTexMapGroup);
+    if (!writeHdTexArt(folder, kHdTexBaseSeed, kHdTexMapGroup) ||
+        !writeHdTexArtFor(folder, kHdTexBaseSeed, kHdTexXboxSeed, kHdTexXboxGroup)) {
+        std::fprintf(stderr, "FAIL: hd texture variant paused: the test PNGs could not be written\n");
+        return false;
+    }
+    useHdTexPackMode(harness, folder, true, false);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    writeHdTexels(harness, hdTexContent(kHdTexBaseSeed));
+    // The base is decoded on the loader thread, then uploaded on the next frame.
+    (void)presentHdTexSprite(harness, false);
+    harness.gpu->waitHdTextureLoaderForTests();
+    PresentationFrame frame = presentHdTexSprite(harness, false);
+    if (reportBackendError(harness, "hd texture variant paused base"))
+        return false;
+    if (hdTexArtMismatches(frame, kHdTexBaseSeed, "hd texture variant paused base") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture variant paused: the base was not drawn from its replacement\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureUploads != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture variant paused: %llu uploads before the variant (want 1)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+
+    harness.gpu->setHdTextureLoaderPausedForTests(true);
+    applyIconStyle(harness, GsButtonIcons::Xbox);
+    frame = presentHdTexSprite(harness, false);
+    if (reportBackendError(harness, "hd texture variant paused queued"))
+        return false;
+    if (hdTexArtMismatches(frame, kHdTexBaseSeed, "hd texture variant paused queued") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture variant paused: the base left the screen while the variant was queued\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureUploads != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture variant paused: %llu uploads while paused (want 1)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+
+    harness.gpu->setHdTextureLoaderPausedForTests(false);
+    harness.gpu->waitHdTextureLoaderForTests();
+    frame = presentHdTexSprite(harness, false);
+    if (reportBackendError(harness, "hd texture variant paused ready"))
+        return false;
+    if (hdTexArtMismatches(frame, kHdTexXboxSeed, "hd texture variant paused ready") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture variant paused: the variant was not drawn once ready\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureUploads != 2u) {
+        std::fprintf(stderr, "FAIL: hd texture variant paused: %llu uploads (want 2)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+    return true;
+}
+
+// The cache holds one replacement at a time. Each style takes the place of the last, and each is
+// uploaded again after its eviction: base, Xbox, Nintendo, Xbox, base is 5 uploads and 4 evictions.
+bool hdTexVariantCacheCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    VariantStyleGuard styleGuard{harness};
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    const std::filesystem::path folder = makeHdTexFolder("variant-cache", kHdTexMapGroup);
+    if (!writeHdTexArt(folder, kHdTexBaseSeed, kHdTexMapGroup) ||
+        !writeHdTexArtFor(folder, kHdTexBaseSeed, kHdTexXboxSeed, kHdTexXboxGroup) ||
+        !writeHdTexArtFor(folder, kHdTexBaseSeed, kHdTexNintendoSeed, kHdTexNintendoGroup)) {
+        std::fprintf(stderr, "FAIL: hd texture variant cache: the test PNGs could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setHdTextureLimitsForTests(dq8::gfx::kHdTexturePackDecodeBytes,
+                                            dq8::gfx::kHdTexturePackUploadBytesPerFrame,
+                                            kHdTexOneTextureBytes);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    writeHdTexels(harness, hdTexContent(kHdTexBaseSeed));
+    struct Step {
+        GsButtonIcons style;
+        uint32_t seed;
+    };
+    const Step steps[] = {
+        {GsButtonIcons::Original, kHdTexBaseSeed},
+        {GsButtonIcons::Xbox, kHdTexXboxSeed},
+        {GsButtonIcons::Nintendo, kHdTexNintendoSeed},
+        {GsButtonIcons::Xbox, kHdTexXboxSeed},
+        {GsButtonIcons::Original, kHdTexBaseSeed},
+    };
+    for (const Step &step : steps) {
+        applyIconStyle(harness, step.style);
+        const PresentationFrame frame = presentHdTexSprite(harness, false);
+        if (reportBackendError(harness, "hd texture variant cache"))
+            return false;
+        if (hdTexArtMismatches(frame, step.seed, "hd texture variant cache") != 0u) {
+            std::fprintf(stderr, "FAIL: hd texture variant cache: %s did not draw art %u\n",
+                         dq8::gfx::gsButtonIconsName(step.style), step.seed);
+            return false;
+        }
+    }
+    const dq8::gfx::SdlGpuStats stats = harness.gpu->stats();
+    if (stats.hdTextureUploads != 5u || stats.hdTextureEvictions != 4u) {
+        std::fprintf(stderr, "FAIL: hd texture variant cache: %llu uploads, %llu evictions (want 5, 4)\n",
+                     static_cast<unsigned long long>(stats.hdTextureUploads),
+                     static_cast<unsigned long long>(stats.hdTextureEvictions));
+        return false;
+    }
+    return true;
+}
+
+// A folder named for another group's variant, g_xbox, is not a variant of group g: the region of g
+// keeps its base under the Xbox style.
+bool hdTexVariantOtherGroupCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    VariantStyleGuard styleGuard{harness};
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    const std::filesystem::path folder = makeHdTexFolder("variant-other-group");
+    if (!writeHdTexArt(folder, kHdTexBaseSeed) ||
+        !writeHdTexArtFor(folder, kHdTexBaseSeed, kHdTexXboxSeed, "g_xbox")) {
+        std::fprintf(stderr, "FAIL: hd texture variant other group: the test PNGs could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    writeHdTexels(harness, hdTexContent(kHdTexBaseSeed));
+    applyIconStyle(harness, GsButtonIcons::Xbox);
+    const PresentationFrame frame = presentHdTexSprite(harness, false);
+    if (reportBackendError(harness, "hd texture variant other group"))
+        return false;
+    if (hdTexArtMismatches(frame, kHdTexBaseSeed, "hd texture variant other group") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture variant other group: g_xbox was drawn for group g\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureUploads != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture variant other group: %llu uploads (want 1)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+    return true;
+}
+
+// A variant queued while the loader is paused, with no base on the GPU, shows nothing in the base's
+// place: the PS2 texels are drawn, and the base is not asked for. Once the loader runs, the variant
+// is uploaded, once. The base was never decoded, so it is not uploaded either.
+bool hdTexVariantQueuedCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    VariantStyleGuard styleGuard{harness};
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    const std::filesystem::path folder = makeHdTexFolder("variant-queued", kHdTexMapGroup);
+    if (!writeHdTexArt(folder, kHdTexBaseSeed, kHdTexMapGroup) ||
+        !writeHdTexArtFor(folder, kHdTexBaseSeed, kHdTexXboxSeed, kHdTexXboxGroup)) {
+        std::fprintf(stderr, "FAIL: hd texture variant queued: the test PNGs could not be written\n");
+        return false;
+    }
+    useHdTexPackMode(harness, folder, true, false);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    harness.gpu->setHdTextureLoaderPausedForTests(true);
+    const PresentationFrame reference = presentHdTexOriginal(harness, hdTexContent(kHdTexBaseSeed), false);
+    applyIconStyle(harness, GsButtonIcons::Xbox);
+    const PresentationFrame queued = presentHdTexSprite(harness, false);
+    if (reportBackendError(harness, "hd texture variant queued"))
+        return false;
+    if (hdTexRgbDiffers(reference, queued) != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture variant queued: the PS2 texels were not drawn while the variant was queued\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureUploads != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture variant queued: %llu uploads while paused (want 0)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+
+    harness.gpu->setHdTextureLoaderPausedForTests(false);
+    harness.gpu->waitHdTextureLoaderForTests();
+    const PresentationFrame ready = presentHdTexSprite(harness, false);
+    if (reportBackendError(harness, "hd texture variant queued ready"))
+        return false;
+    if (hdTexArtMismatches(ready, kHdTexXboxSeed, "hd texture variant queued ready") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture variant queued: the variant was not drawn once ready\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureUploads != 1u) {
+        std::fprintf(stderr, "FAIL: hd texture variant queued: %llu uploads (want 1: the variant alone)\n",
+                     static_cast<unsigned long long>(harness.gpu->stats().hdTextureUploads));
+        return false;
+    }
+    return true;
+}
+
+// A region with a variant and no base. Original has no art for its key, so the provisional key of the
+// sheet has no replacement: the read is skipped and the PS2 texels are drawn. Xbox has the variant under
+// the same key, so hasReplacement answers for the style: the region is read for real and the variant is
+// drawn. The Original frame comes first, so the Xbox frame cannot be skipped by its answer.
+bool hdTexVariantOnlyCase(Harness &harness) {
+    HdTexRestore restore(harness);
+    VariantStyleGuard styleGuard{harness};
+    harness.begin();
+    applyIconStyle(harness, GsButtonIcons::Original);
+    const std::filesystem::path folder = makePartFolder("variant-only", "nearest", true, kHdTexMapGroup);
+    if (!writePartArt(folder, 1u, [](uint32_t x, uint32_t y) { return hdTexArt(kHdTexXboxSeed, x, y); },
+                      kHdTexXboxGroup)) {
+        std::fprintf(stderr, "FAIL: hd texture variant only: the Xbox PNG could not be written\n");
+        return false;
+    }
+    useHdTexPack(harness, folder, false);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    const PresentationFrame reference = presentLeftoverSheet(harness);
+    if (reportBackendError(harness, "hd texture variant only reference"))
+        return false;
+
+    useHdTexPack(harness, folder, true);
+    harness.gpu->setResolutionScale(kHdTexScale);
+    dq8::gfx::SdlGpuStats before = harness.gpu->stats();
+    const PresentationFrame original = presentLeftoverSheet(harness);
+    if (reportBackendError(harness, "hd texture variant only original"))
+        return false;
+    if (hdTexRgbDiffers(reference, original) != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture variant only: Original did not draw the PS2 texels\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureKeyShortcuts == before.hdTextureKeyShortcuts) {
+        std::fprintf(stderr, "FAIL: hd texture variant only: Original did not skip the read of its key\n");
+        return false;
+    }
+
+    applyIconStyle(harness, GsButtonIcons::Xbox);
+    before = harness.gpu->stats();
+    const PresentationFrame xbox = presentLeftoverSheet(harness);
+    if (reportBackendError(harness, "hd texture variant only xbox"))
+        return false;
+    if (hdTexRectArtMismatches(xbox, kHdTexXboxSeed, 32u, 32u, 0u, 0u, "hd texture variant only xbox") != 0u) {
+        std::fprintf(stderr, "FAIL: hd texture variant only: Xbox did not draw the variant of the part read\n");
+        return false;
+    }
+    if (harness.gpu->stats().hdTextureDraws == before.hdTextureDraws) {
+        std::fprintf(stderr, "FAIL: hd texture variant only: Xbox drew no replacement\n");
         return false;
     }
     return true;
@@ -11347,7 +11858,7 @@ int main() {
         !smoothPointGridCase(harness) ||
         !smoothUnchangedCase(harness) ||
         !smoothSpanCase(harness) || !smoothSameWithFilterCases(harness) ||
-        !videoEnhanceCase(harness) || !hdVideoReplacementCase(harness) ||
+        !videoEnhanceCase(harness) || !videoOverOwnedPageCase(harness) || !hdVideoReplacementCase(harness) ||
         !preparedPresentationSlotsCase(harness) ||
         !preparedPresentationCancellationCase() ||
         !drawThenTransferPresentCase(harness) || !aliasedColorTargetsCase(harness) ||
@@ -11412,6 +11923,10 @@ int main() {
         !hdTexUnalignedCellCase(harness) ||
         !hdTexLinearGradientCase(harness) ||
         !hdTexMirroredSpriteCase(harness) ||
+        !hdTexVariantStylesCase(harness) || !hdTexVariantFallbackCase(harness) ||
+        !hdTexVariantLateCase(harness) || !hdTexVariantPausedCase(harness) ||
+        !hdTexVariantCacheCase(harness) || !hdTexVariantOtherGroupCase(harness) ||
+        !hdTexVariantQueuedCase(harness) || !hdTexVariantOnlyCase(harness) ||
         !hdTexCaptureCase(harness) || !hdTexCaptureHighAlphaCase(harness) ||
         !hdTexBuiltinRegionsCase(harness) || !hdTexReloadCase(harness) ||
         !hdTexRefreshCase(harness) || !hdTexRegionsChangedCase(harness) ||

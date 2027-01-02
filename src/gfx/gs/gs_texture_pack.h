@@ -43,6 +43,8 @@
 // region proper starts at (S, S).
 #pragma once
 
+#include "gfx/gs/gs_button_icons.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -108,7 +110,9 @@ inline constexpr std::string_view kTexturePackBuiltinRegions =
     "paineis 512 256 0 128 256 128 256 128 nearest parcial\n"
     "mapaicones 128 128 0 0 128 128 128 128 nearest parcial\n"
     "mapaicones 128 64 0 0 128 64 128 64 nearest parcial\n"
-    "mapaicones 512 256 0 0 512 256 512 256 linear parcial\n";
+    "mapaicones 512 256 0 0 512 256 512 256 linear parcial\n"
+    "icones 32 32 0 0 32 32 32 32 linear\n"
+    "retratos 512 512 0 0 288 288 48 48 nearest parcial\n";
 
 // A texel rectangle, half open like GsRegion: [x0, x1) x [y0, y1).
 struct GsTexturePackRect {
@@ -173,6 +177,12 @@ std::string gsTexturePackKeyName(uint64_t key);
 // <root>/<group>/<key>.png
 std::filesystem::path gsTexturePackPngPath(const std::filesystem::path &root,
                                            std::string_view group, uint64_t key);
+
+// The group of the button-style variant of a region of `group`, for `style`: "mapas_xbox" or
+// "mapas_nintendo" for the group "mapas" in the Xbox or Nintendo style. Empty for Original, and
+// for every other group, which have no variant. A variant has the base's key, so
+// <root>/mapas_xbox/<key>.png replaces the region that <root>/mapas/<key>.png replaces.
+std::string gsTexturePackVariantGroup(std::string_view group, GsButtonIcons style);
 
 // Scale S of a PNG that holds a region of regionWidth x regionHeight texels with
 // its border, i.e. pngWidth x pngHeight == (w+2)*S x (h+2)*S. Returns 2, 4 or 8,

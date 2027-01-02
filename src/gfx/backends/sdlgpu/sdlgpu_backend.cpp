@@ -810,6 +810,11 @@ struct SdlGpuBackend::Impl {
     // Video: the detector finds the frame in the block uploads, and the
     // enhancer filters it. The enhancer is created on first use, after the device.
     GsVideoDetector videoDetector;
+    // Whether local memory holds every texel of the video frame of this generation, for a
+    // frame over pages a render target owns. DQ8 draws a frame as 224 sprites, so the answer
+    // is kept: a later write to the frame's pages ends the video or starts a new generation.
+    uint64_t videoCurrentGeneration = 0u;
+    bool videoCurrent = false;
     std::unique_ptr<SdlGpuVideoEnhancer> videoEnhancer;
     // The source and generation the enhancer last ran on. A change means its
     // output is about to be rewritten, so queued draws must be recorded first.
@@ -1432,7 +1437,7 @@ struct SdlGpuBackend::Impl {
                 if (local.size() == static_cast<size_t>(rect.width()) * rect.height() * 4u) {
                     const uint64_t provisional =
                         gsTexturePackRegionKey(local.data(), rect.width(), rect.height());
-                    if (!hdTexPack->hasReplacement(cell, provisional)) {
+                    if (!hdTexPack->hasReplacement(cell, provisional, textures->buttonIcons())) {
                         ++stats.hdTextureKeyShortcuts;
                         if (hdKeyCheckEnabled()) {
                             // The real key, read for real, must have no replacement either.
@@ -1445,7 +1450,7 @@ struct SdlGpuBackend::Impl {
                             } else if (real.size() == static_cast<size_t>(rect.width()) * rect.height() * 4u) {
                                 const uint64_t realKey =
                                     gsTexturePackRegionKey(real.data(), rect.width(), rect.height());
-                                if (hdTexPack->hasReplacement(cell, realKey)) {
+                                if (hdTexPack->hasReplacement(cell, realKey, textures->buttonIcons())) {
                                     ++stats.hdTextureKeyCheckMismatches;
                                     std::fprintf(stderr,
                                                  "[hdkey-check] group=%s rect=%u,%u,%u,%u provisional=%016llx "
@@ -1637,7 +1642,7 @@ struct SdlGpuBackend::Impl {
             SDL_GPUTexture *texture = nullptr;
             uint32_t scale = 0u;
             std::string error;
-            if (!pack->find(*cell, key, texture, scale, error))
+            if (!pack->find(*cell, key, textures->buttonIcons(), texture, scale, error))
                 return setError(std::move(error));
             if (!texture)
                 continue;
@@ -3941,16 +3946,41 @@ struct SdlGpuBackend::Impl {
 
                 // Video: a frame the game uploaded as 16x16 CT32 blocks and draws
                 // with point-sampled sprites. It is enhanced when the option is on,
-                // and never gets the 2D filter. Not when the texture owes anything
-                // to a render target: that is not a frame from local memory.
+                // and never gets the 2D filter. Not when the sprite reads a texel whose
+                // current value only a render target holds: that is not a frame from
+                // local memory. A target the blocks were written over keeps owning its
+                // pages with the same texels patched in (patchHostWrite), and DQ8 plays
+                // its in-map movies over such a page, so ownership alone does not rule
+                // a frame out.
                 isVideo = false;
                 if (sampled == nullptr && state.prim.type == GS_PRIM_SPRITE && state.prim.fst) {
                     const uint32_t texW = std::max<uint32_t>(state.textureWidth, 1u);
                     const uint32_t texH = std::max<uint32_t>(state.textureHeight, 1u);
                     isVideo = videoDetector.match(context.tex0.tbp0, context.tex0.tbw, context.tex0.psm,
                                                   frameWidth, frameHeight, frameGeneration) &&
-                              frameWidth <= texW && frameHeight <= texH &&
-                              !targets->ownsAny(sourcePages);
+                              frameWidth <= texW && frameHeight <= texH;
+                    if (isVideo && targets->ownsAny(sourcePages)) {
+                        const GSVertex &a = batch.vertices[0];
+                        const GSVertex &b = batch.vertices[1];
+                        const bool readsFrameOnly =
+                            batch.vertexCount == 2u &&
+                            std::max<uint32_t>(a.u, b.u) <= frameWidth * 16u &&
+                            std::max<uint32_t>(a.v, b.v) <= frameHeight * 16u;
+                        if (readsFrameOnly && videoCurrentGeneration == frameGeneration) {
+                            isVideo = videoCurrent;
+                        } else {
+                            GsPageSet stalePages;
+                            targets->markReadPagesCt32(
+                                stalePages, context.tex0.tbp0, context.tex0.tbw,
+                                {0u, 0u, readsFrameOnly ? frameWidth : texW,
+                                 readsFrameOnly ? frameHeight : texH});
+                            isVideo = !targets->ownsAny(stalePages);
+                            if (readsFrameOnly) {
+                                videoCurrentGeneration = frameGeneration;
+                                videoCurrent = isVideo;
+                            }
+                        }
+                    }
                 }
 
                 std::string textureError;

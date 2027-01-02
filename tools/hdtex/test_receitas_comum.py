@@ -149,6 +149,7 @@ class EnvSaveTests(unittest.TestCase):
 class RecipeConstantTests(unittest.TestCase):
     def test_recipe_number_and_the_items_that_need_the_mark(self) -> None:
         self.assertEqual(rc.RECEITA_MARCA, 2)
+        self.assertEqual(rc.RECEITA_PACOTE, 3)
         self.assertTrue(rc.needs_mark(ICONE))
         self.assertTrue(rc.needs_mark(RETRATO))
         self.assertTrue(rc.needs_mark(SYSCMD2))
@@ -157,7 +158,7 @@ class RecipeConstantTests(unittest.TestCase):
     def test_status_repeats_the_recipe(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             trab = tb.Trabalho(Path(tmp) / "pacote", 7, free_space=lambda path: GB, clock=lambda: 0.0)
-            self.assertIn("recipe=2", trab.render(0.0).splitlines())
+            self.assertIn("recipe=3", trab.render(0.0).splitlines())
 
 
 class EnvUpscalerTests(unittest.TestCase):

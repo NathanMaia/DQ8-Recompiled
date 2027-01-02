@@ -77,13 +77,13 @@ class FakeEnv(rc.Env):
 
 
 class SelecaoTests(unittest.TestCase):
-    def test_janelas_e_folhas_cobrem_os_125_itens(self):
+    def test_janelas_e_folhas_cobrem_os_132_itens(self):
         itens = pacote()
         janelas = [i for i in itens if rj.serve(i)]
         folhas = [i for i in itens if rf.serve(i)]
         self.assertEqual(len(janelas), 64)
-        self.assertEqual(len(folhas), 61)
-        self.assertEqual(sum(i["receita"]["tipo"] == "recorte" for i in folhas), 21)
+        self.assertEqual(len(folhas), 68)
+        self.assertEqual(sum(i["receita"]["tipo"] == "recorte" for i in folhas), 28)
         self.assertEqual(sum(i["receita"]["tipo"] == "celula" for i in folhas), 40)
         self.assertEqual({(i["grupo"], i["chave"]) for i in janelas}
                          & {(i["grupo"], i["chave"]) for i in folhas}, set())
@@ -97,9 +97,9 @@ class SelecaoTests(unittest.TestCase):
             self.assertEqual(por_chave[chave]["tamanho"], [rec["reg"][2] - rec["reg"][0],
                                                            rec["reg"][3] - rec["reg"][1]])
 
-    def test_folhas_json_tem_20_folhas_fundo_e_pecas(self):
+    def test_folhas_json_tem_27_folhas_fundo_e_pecas(self):
         dados = json.loads((HERE / "folhas.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(dados["folhas"]), 20)
+        self.assertEqual(len(dados["folhas"]), 27)
         self.assertEqual(len(dados["pecas"]), 11)
         self.assertTrue(all(len(p) == 6 for lista in dados["pecas"].values() for p in lista))
         self.assertEqual(dados["fundo"]["folha"], "nmlcmd2")
@@ -107,6 +107,25 @@ class SelecaoTests(unittest.TestCase):
     def test_regioes_antes_tem_32_regioes(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(len(rf.regioes_antes(Path(tmp))), 32)
+
+    def test_antigas_sao_as_de_antes_da_fase_5(self):
+        # The 728 old items: not recortes, not celulas, with a line of regioes_antes_fase5. The
+        # portraits added later (linha_regioes 44) are not old, so they do not enter the sheets.
+        linhas = len(json.loads((HERE / "pacote.json").read_text(encoding="utf-8"))["regioes_antes_fase5"])
+        esperado = {(i["grupo"], i["chave"]) for i in pacote()
+                    if i["receita"]["tipo"] != "recorte" and (i["grupo"], i["chave"]) not in rf.CELULAS
+                    and i["receita"]["linha_regioes"] <= linhas}
+        self.assertEqual(rf.ANTIGAS, esperado)
+        self.assertEqual(len(rf.ANTIGAS), 728)
+        novos = {(i["grupo"], i["chave"]) for i in pacote() if i["receita"].get("linha_regioes") == 44}
+        self.assertEqual(len(novos), 71)
+        self.assertFalse(rf.ANTIGAS & novos)
+
+    def test_folhas_novas_tem_periodico_e_modelo_so_onde_se_pede(self):
+        periodicos = {f["chave"] for f in rf.REC.values() if f.get("periodico")}
+        self.assertEqual(periodicos, {"bf27144546857406", "fa17f510e6d41ba4"})
+        modelos = {f["chave"]: f["modelo"] for f in rf.REC.values() if "modelo" in f}
+        self.assertEqual(modelos, {"1aba83f5929eb5af": "realesrgan-x4plus"})
 
 
 class JanelasMontagemTests(unittest.TestCase):
@@ -336,13 +355,75 @@ class FolhasRunTests(unittest.TestCase):
             self.assertEqual(im.size, (130 * 4, 66 * 4))
 
     def test_fundo_da_loja_gera_a_folha_em_3_por_3(self):
-        fundo = self._rec("paineis", "nmlcmd2")
+        fundo = dict(self._rec("paineis", "nmlcmd2"), periodico=True)
         with mock.patch.object(rf, "FUNDO", fundo), \
                 mock.patch.dict(rf.REC, {("paineis", self.chave): fundo}):
             rf.run([self._item("paineis", [256, 128])], self.env)
         self.assertEqual(self.env.falhas, [])
         with Image.open(Path(self.env.out) / "paineis" / (self.chave + ".png")) as im:
             self.assertEqual(im.size, (258 * 4, 130 * 4))
+
+    def test_fundo_periodico_tem_a_margem_da_borda_oposta(self):
+        # The piece is red on its left part and blue on its right part. Its periodic margin is the
+        # other edge: blue on the left of the cut, red on the right.
+        folha = Image.new("RGBA", (512, 256), (0, 0, 0, 255))
+        for y in range(128, 256):
+            for x in range(256, 512):
+                folha.putpixel((x, y), (200, 0, 0, 255) if x < 384 else (0, 0, 200, 255))
+        chave = hf.cell_key(folha.crop((256, 128, 512, 256)))
+        rec = dict(self._rec("paineis", "menu_bg_s_fundo"), estado=[512, 256], img=[512, 256],
+                   reg=[256, 128, 512, 256], chave=chave, periodico=True)
+        item = dict(self._item("paineis", [256, 128]), chave=chave, textura=[512, 256],
+                    retangulo=[256, 128, 256, 128])
+        with mock.patch.object(rj, "carregar_folha", return_value=folha), \
+                mock.patch.dict(rf.REC, {("paineis", chave): rec}):
+            rf.run([item], self.env)
+        self.assertEqual(self.env.falhas, [])
+        with Image.open(Path(self.env.out) / "paineis" / (chave + ".png")) as im:
+            im = im.convert("RGBA")
+            meio = im.height // 2
+            esquerda = [im.getpixel((x, meio)) for x in range(4)]
+            direita = [im.getpixel((x, meio)) for x in range(im.width - 4, im.width)]
+        self.assertTrue(all(p[2] > p[0] for p in esquerda), esquerda)
+        self.assertTrue(all(p[0] > p[2] for p in direita), direita)
+
+    def test_mapaicones_cada_registro_usa_o_seu_modelo(self):
+        chave_a = hf.cell_key(self.canvas.crop((0, 0, 128, 64)))
+        rec_a = dict(self._rec("mapaicones", "dng_sys"), reg=[0, 0, 128, 64], chave=chave_a)
+        item_a = dict(self._item("mapaicones", [128, 64]), chave=chave_a)
+        rec_b = dict(self._rec("mapaicones", "menu_bg_s_mapa"), chave=self.chave,
+                     modelo="realesrgan-x4plus")
+        item_b = dict(self._item("mapaicones", [256, 128]), chave=self.chave)
+        tamanhos_por_modelo: dict[str, set[tuple[int, int]]] = {}
+
+        def fabrica(model, profile=hu.MAIN_PROFILE):
+            def upscaler(src, dst):
+                # hu.run renames the captures of a batch, so they are told apart by size: the 128x64
+                # cell of item_a reaches the upscaler with its edge as 144x80, the 256x128 of item_b as 272x144.
+                for raiz, _pastas, arquivos in os.walk(src):
+                    for nome in arquivos:
+                        with Image.open(os.path.join(raiz, nome)) as im:
+                            tamanhos_por_modelo.setdefault(model, set()).add(im.size)
+                bicubica(src, dst)
+            return upscaler
+        self.env.upscaler = fabrica
+        with mock.patch.dict(rf.REC, {("mapaicones", chave_a): rec_a, ("mapaicones", self.chave): rec_b}):
+            rf.run([item_a, item_b], self.env)
+        self.assertEqual(self.env.falhas, [])
+        self.assertEqual(tamanhos_por_modelo, {rf.MODELO_MAPAS: {(144, 80)}, "realesrgan-x4plus": {(272, 144)}})
+        self.assertEqual(len(self.env.emitidos), 2)
+        with Image.open(Path(self.env.out) / "mapaicones" / (chave_a + ".png")) as im:
+            self.assertEqual(im.size, (130 * 4, 66 * 4))
+        with Image.open(Path(self.env.out) / "mapaicones" / (self.chave + ".png")) as im:
+            self.assertEqual(im.size, (258 * 4, 130 * 4))
+
+    def test_mapaicones_do_pacote_novo_tem_o_modelo_de_cada_chave(self):
+        # 1aba83f5929eb5af names its own model in folhas.json; 926ca40f0058d2b7 takes the default.
+        pares = {(i["grupo"], i["chave"]) for i in pacote()}
+        self.assertIn(("mapaicones", "1aba83f5929eb5af"), pares)
+        self.assertIn(("mapaicones", "926ca40f0058d2b7"), pares)
+        self.assertEqual(rf._modelo({"grupo": "mapaicones", "chave": "1aba83f5929eb5af"}), "realesrgan-x4plus")
+        self.assertEqual(rf._modelo({"grupo": "mapaicones", "chave": "926ca40f0058d2b7"}), rf.MODELO_MAPAS)
 
 
 class CelulasTests(unittest.TestCase):
@@ -426,6 +507,8 @@ class PesoEProgressoFolhasTests(unittest.TestCase):
         self.assertEqual(rf.peso(self.por_chave[(grupo, chave)]), 60)
         fundo = self.por_chave[(rf.FUNDO["grupo"], rf.FUNDO["chave"])]
         self.assertEqual(rf.peso(fundo), 2890)
+        periodico = next(r for r in rf.REC.values() if r.get("periodico") and r is not rf.FUNDO)
+        self.assertEqual(rf.peso(self.por_chave[(periodico["grupo"], periodico["chave"])]), 2890)
         folha = next(r for r in rf.REC.values() if r["grupo"] == "paineis" and r is not rf.FUNDO)
         self.assertEqual(rf.peso(self.por_chave[(folha["grupo"], folha["chave"])]), 1190)
         mapa = next(r for r in rf.REC.values() if r["grupo"] == "mapaicones")

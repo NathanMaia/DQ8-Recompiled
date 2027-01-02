@@ -15,7 +15,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <optional>
 #include <string>
@@ -25,7 +27,8 @@ namespace {
 using gfx::PadInput;
 
 constexpr const char *kTimes = "\xC3\x97"; // U+00D7, spelled out for compilers without /utf-8
-constexpr Icon kPageIcons[] = {Icon::Display, Icon::Gear, Icon::Folder, Icon::Sound, Icon::Controls, Icon::Interface};
+constexpr Icon kPageIcons[] = {Icon::Display, Icon::Gear, Icon::Folder, Icon::Film,
+                               Icon::Sound, Icon::Controls, Icon::Interface};
 static_assert(std::size(kPageIcons) == static_cast<size_t>(SettingsPage::Count));
 constexpr const char *kProjectUrl = "https://github.com/NathanMaia/DQ8-Recompiled";
 constexpr const char *kIssuesUrl = "https://github.com/NathanMaia/DQ8-Recompiled/issues";
@@ -110,7 +113,7 @@ std::string conflictWith(const gfx::PadConfig &config, PadInput input, bool keyb
     return {};
 }
 
-// The HD art section's helpers: its numbers, and the signs it draws while a job works.
+// The HD art and HD movies sections' helpers: their numbers and their text.
 unsigned long long wide(uint64_t value) { return static_cast<unsigned long long>(value); }
 
 // "m:ss", or "h:mm:ss" from an hour on.
@@ -125,15 +128,80 @@ std::string clockText(uint64_t ms) {
     return text;
 }
 
-// The job's estimate, rounded up: "about 40 s left", then "about 3 min left".
-std::string etaText(uint64_t ms) {
-    const uint64_t seconds = std::max<uint64_t>((ms + 999u) / 1000u, 1u);
-    char text[48];
-    if (seconds < 60u)
-        std::snprintf(text, sizeof(text), "about %llu s left", wide(seconds));
-    else
-        std::snprintf(text, sizeof(text), "about %llu min left", wide((seconds + 59u) / 60u));
+// The local time of day in seconds from midnight: the clock the HD movies page works its "ready around" times from.
+double localSecondsOfDay() {
+    const std::time_t time = std::time(nullptr);
+    const std::tm *local = std::localtime(&time);
+    return local ? local->tm_hour * 3600.0 + local->tm_min * 60.0 + local->tm_sec : 0.0;
+}
+
+// The time of day `ms` from `now`, to the nearest minute: "14:26".
+std::string readyAround(double now, uint64_t ms) {
+    const double minutes = (now + static_cast<double>(ms) / 1000.0) / 60.0;
+    return hdmovies::clockAt(static_cast<uint64_t>(std::llround(minutes)) * 60u);
+}
+
+// The screen shape a setting asks for. 4:3 and 16:9 are fixed; the others follow the game's own Screen Size.
+hdmovies::ShapeSetting shapeSettingOf(gfx::SdlGpuAspect aspect) {
+    switch (aspect) {
+    case gfx::SdlGpuAspect::Standard: return hdmovies::ShapeSetting::Standard;
+    case gfx::SdlGpuAspect::Wide: return hdmovies::ShapeSetting::Wide;
+    case gfx::SdlGpuAspect::Auto:
+    case gfx::SdlGpuAspect::Native:
+    case gfx::SdlGpuAspect::Stretch: break;
+    }
+    return hdmovies::ShapeSetting::Follow;
+}
+
+// The frames a movies run still has to make: the movies it selected that are not made yet, the movie in progress
+// counted from the frame it has reached.
+uint64_t runFramesLeft(const hdart::Snapshot &job) {
+    uint64_t left = 0;
+    for (const std::string &rel : job.movies.selected) {
+        if (std::find(job.movies.made.begin(), job.movies.made.end(), rel) != job.movies.made.end())
+            continue;
+        for (const hdmovies::Movie &movie : hdmovies::catalogue()) {
+            if (rel != movie.rel)
+                continue;
+            const uint64_t done = job.movies.current == rel ? std::min<uint64_t>(job.movies.frame, movie.frames) : 0;
+            left += movie.frames - done;
+        }
+    }
+    return left;
+}
+
+// The time a movies run has left, counted as its page counts it: the generator's estimate when it gives one, else the
+// frames still to make at the run's pace. False while no movie of the run is left.
+bool runTimeLeft(const hdart::Snapshot &job, uint64_t &ms) {
+    const uint64_t frames = runFramesLeft(job);
+    if (frames == 0)
+        return false;
+    const uint64_t pace = job.movies.msPerFrame ? job.movies.msPerFrame : hdmovies::kReferenceMsPerFrame;
+    ms = job.hasEta ? job.etaMs : frames * pace;
+    return true;
+}
+
+// The end of a movies job's log, which the page's Show details shows. The generator writes gerador.log in its work
+// folder; the client keeps that name private, so it is repeated here. The file can be read while the generator runs.
+std::string readLogTail(const std::string &moviesDir) {
+    constexpr std::streamoff kTail = 16384;
+    if (moviesDir.empty())
+        return std::string();
+    std::ifstream file(hdart::pathFromUtf8(moviesDir) / "_trabalho" / "gerador.log", std::ios::binary);
+    if (!file)
+        return std::string();
+    file.seekg(0, std::ios::end);
+    const std::streamoff size = file.tellg();
+    file.seekg(size > kTail ? size - kTail : 0, std::ios::beg);
+    std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
     return text;
+}
+
+// An entry of the settings menu shows a job's percentage while the job works, and nothing otherwise.
+std::string workPercent(const hdart::Snapshot &job) {
+    const bool working = hdart::isWorking(job.state) && !job.interrupted;
+    return working && job.percent >= 0 ? std::to_string(job.percent) + "%" : std::string();
 }
 
 // The job's "done/total" detail, when it has one.
@@ -146,7 +214,7 @@ bool splitCounts(const std::string &text, uint64_t &done, uint64_t &total) {
     return true;
 }
 
-// "1 image", "853 images".
+// "1 image", "956 images".
 std::string imageCount(uint64_t count) { return std::to_string(count) + (count == 1 ? " image" : " images"); }
 
 #if !defined(_WIN32)
@@ -221,37 +289,6 @@ void paragraph(const std::string &text, ImU32 colour = 0) {
     ImGui::PopTextWrapPos();
 }
 
-// Dots round a ring, one lit at a time and turning: the sign that the job is alive.
-void spinner(ImVec2 center, float radius) {
-    ImDrawList *list = ImGui::GetWindowDrawList();
-    constexpr int kDots = 8;
-    const float head = std::fmod(static_cast<float>(ImGui::GetTime()) * 10.0f, static_cast<float>(kDots));
-    for (int dot = 0; dot < kDots; ++dot) {
-        const float angle = static_cast<float>(dot) * (6.2831853f / kDots);
-        // How far this dot trails the lit one, going round the ring.
-        const float lag = std::fmod(head - static_cast<float>(dot) + kDots, static_cast<float>(kDots));
-        const float alpha = 0.18f + 0.82f * (1.0f - lag / kDots);
-        list->AddCircleFilled(ImVec2(center.x + std::cos(angle) * radius, center.y + std::sin(angle) * radius),
-                              radius * 0.24f, withAlpha(palette::kGold, alpha));
-    }
-}
-
-// A bar with a band sliding along it, for a job whose size is not known yet.
-void sweepingBar(float width) {
-    const float height = em(0.9f);
-    const ImVec2 min = ImGui::GetCursorScreenPos();
-    const ImVec2 max(min.x + width, min.y + height);
-    ImGui::Dummy(ImVec2(width, height));
-    ImDrawList *list = ImGui::GetWindowDrawList();
-    list->AddRectFilled(min, max, palette::kFill, height * 0.5f);
-    list->PushClipRect(min, max, true);
-    const float band = width * 0.28f;
-    const float travel = std::fmod(static_cast<float>(ImGui::GetTime()) * 0.6f, 1.0f);
-    const float left = min.x - band + travel * (width + band);
-    list->AddRectFilled(ImVec2(left, min.y), ImVec2(left + band, max.y), withAlpha(palette::kGold, 0.85f),
-                        height * 0.5f);
-    list->PopClipRect();
-}
 } // namespace
 
 void Overlay::drawSettingsWindow() {
@@ -274,9 +311,29 @@ void Overlay::drawSettingsWindow() {
 
         const float navWidth = em(12.5f);
         ImGui::BeginChild("##nav", ImVec2(navWidth, 0.0f), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
-        for (int page = 0; page < static_cast<int>(SettingsPage::Count); ++page)
-            if (navItem(kSettingsPageNames[page], kPageIcons[page], m_page == static_cast<SettingsPage>(page)))
-                m_page = static_cast<SettingsPage>(page);
+        // The HD art and HD movies entries show a job's percentage while it works, and a check once their part is done.
+        const hdart::Snapshot artJob = readHdArt().snapshot;
+        const HdMoviesReading moviesJob = readHdMovies();
+        const bool artDone = artJob.state == hdart::State::Done && artJob.failed == 0;
+        const bool moviesDone =
+            hdmovies::view(moviesJob.problem.empty(), moviesJob.snapshot, moviesJob.folder,
+                           hdmovies::defaultShape(shapeSettingOf(m_settings.display.aspect), gameWide())) ==
+            hdmovies::View::Ready;
+        for (int page = 0; page < static_cast<int>(SettingsPage::Count); ++page) {
+            const SettingsPage which = static_cast<SettingsPage>(page);
+            std::string status;
+            bool done = false;
+            if (which == SettingsPage::HdArt) {
+                status = workPercent(artJob);
+                done = artDone;
+            } else if (which == SettingsPage::HdMovies) {
+                status = workPercent(moviesJob.snapshot);
+                done = moviesDone;
+            }
+            if (navItem(kSettingsPageNames[page], kPageIcons[page], m_page == which,
+                        status.empty() ? nullptr : status.c_str(), done))
+                m_page = which;
+        }
         const float footer = ImGui::GetTextLineHeightWithSpacing() * 2.0f;
         if (ImGui::GetContentRegionAvail().y > footer) {
             ImGui::SetCursorPosY(ImGui::GetWindowHeight() - footer);
@@ -307,6 +364,7 @@ void Overlay::drawSettingsWindow() {
         case SettingsPage::Display: drawDisplayPage(); break;
         case SettingsPage::Enhancements: drawEnhancementsPage(); break;
         case SettingsPage::HdArt: drawHdArtPage(); break;
+        case SettingsPage::HdMovies: drawHdMoviesPage(); break;
         case SettingsPage::Sound: drawSoundPage(); break;
         case SettingsPage::Controls: drawControlsPage(); break;
         case SettingsPage::Interface: drawInterfacePage(); break;
@@ -468,55 +526,28 @@ void Overlay::drawEnhancementsPage() {
         }
         endSettings();
     }
-
-    sectionHeader("Movies");
-    if (beginSettings("movies")) {
-        static constexpr const char *kVideoQualityLabels[] = {
-            "0 - Off",
-            "1 - Low (FSR1 2x)",
-            "2 - Medium (Restore + FSR1)",
-            "3 - High (Neural 2x)",
-            "4 - Ultra (Neural 4x)",
-        };
-        static constexpr const char *kVideoQualityHelp[] = {
-            "Raw decoded video frames (with improved YUV chroma decoding).",
-            "Smooth deblock and FSR1 2x upscaling with denoised sharpening.",
-            "Anime4K Restore CNN (deblock/deringing) + FSR1 2x upscaling.",
-            "Anime4K Restore CNN + Anime4K Upscale CNN 2x (recommended).",
-            "Anime4K Restore CNN + chained 4x Neural CNN (highest real-time quality).",
-        };
-        int vq = std::clamp(static_cast<int>(m_settings.display.videoQuality), 0, 4);
-        settingRow("Video quality", kVideoQualityHelp[vq]);
-        if (ImGui::SliderInt("##videoquality", &vq, 0, 4, kVideoQualityLabels[vq])) {
-            m_settings.display.videoQuality = static_cast<gfx::SdlGpuVideoQuality>(vq);
-            m_backend.setDisplayOptions(m_settings.display);
-            markDirty();
-        }
-
-        settingRow("HD replacement videos",
-                   "Plays 1080p/4K videos placed in mods/movies/ when present; falls back to the real-time filter otherwise.");
-        if (toggle("hdmovies", &m_settings.display.hdMovies)) {
-            m_backend.setDisplayOptions(m_settings.display);
-            if (m_host.setHdMoviesEnabled)
-                m_host.setHdMoviesEnabled(m_settings.display.hdMovies);
-            markDirty();
-        }
-        endSettings();
-    }
 }
 
 // The HD art page, in four sections: what the pack holds, the two settings that show it, making it on this
 // computer, and its files. The reading of the generator is taken once for the page.
 void Overlay::drawHdArtPage() {
     const HdArtReading reading = readHdArt();
-    sectionHeader("Status");
-    drawHdArtStatus(reading.snapshot, reading.images);
+    if (hdart::jobWorking(reading.snapshot)) {
+        // The job comes first while it works: its card says what the Status section would, and its Stop stays in view.
+        drawHdArtMake(reading);
 
-    sectionHeader("In the game");
-    drawHdArtInGame();
+        sectionHeader("In the game");
+        drawHdArtInGame();
+    } else {
+        sectionHeader("Status");
+        drawHdArtStatus(reading.snapshot, reading.images);
 
-    sectionHeader("Make it on this computer");
-    drawHdArtMake(reading);
+        sectionHeader("In the game");
+        drawHdArtInGame();
+
+        sectionHeader("Make it on this computer");
+        drawHdArtMake(reading);
+    }
 
     sectionHeader("Files");
     drawHdArtFiles();
@@ -525,9 +556,7 @@ void Overlay::drawHdArtPage() {
 // Status: what the pack holds, as the last job left it. Nothing here reads the disk.
 void Overlay::drawHdArtStatus(const hdart::Snapshot &job, uint64_t images) {
     uint64_t done = 0, total = 0;
-    if (hdart::jobWorking(job)) {
-        paragraph(job.interrupted ? "Being made now, but it has stopped responding." : "Being made now.");
-    } else if (job.state == hdart::State::Done) {
+    if (job.state == hdart::State::Done) {
         if (job.failed > 0)
             paragraph(imageCount(job.failed) + (job.failed == 1 ? " is missing." : " are missing."));
         else if (job.outdated)
@@ -542,7 +571,7 @@ void Overlay::drawHdArtStatus(const hdart::Snapshot &job, uint64_t images) {
         paragraph(images > 0 ? "Not finished. Installed: " + imageCount(images) + "." : std::string("Not finished."));
     }
     // A pack that is there but not shown: the setting that shows it is in the next section.
-    if (images > 0 && !m_settings.display.hdTextures && !hdart::jobWorking(job))
+    if (images > 0 && !m_settings.display.hdTextures)
         paragraph("Turn on HD interface art below to see it.", palette::kWarn);
 }
 
@@ -592,6 +621,11 @@ void Overlay::startHdArt() {
     if (!m_hdArt) {
         // Only a host with its own reading has no job, and that host cannot start one.
         m_hdArtError = "The HD art generator could not start.";
+        return;
+    }
+    // The HD movies generator may be making movies in this game's folder: the art waits for it to end, checked now.
+    if (hdart::packageBusy(moviesDir())) {
+        m_hdArtError = "HD movies are being made. HD art can start when they end.";
         return;
     }
     std::string error;
@@ -682,43 +716,49 @@ void Overlay::drawHdArtMake(const HdArtReading &reading) {
         paragraph("You can still use a pack made on another computer: see Files below.");
         return;
     }
-    paragraph("Uses your own copy of the game and your graphics card. Takes a few minutes and about 800 MB.");
+    // HD art and HD movies take turns on this computer: a start waits while the other one makes its files.
+    const bool moviesWorking = hdart::jobWorking(readHdMovies().snapshot);
+    const auto startButton = [moviesWorking](const char *label, Icon kind, bool primary) {
+        ImGui::BeginDisabled(moviesWorking);
+        const bool pressed = iconButton(label, kind, primary);
+        ImGui::EndDisabled();
+        return pressed;
+    };
+    if (!running && !hung)
+        paragraph("Uses your own copy of the game and your graphics card. Takes a few minutes and about 800 MB.");
+    if (moviesWorking)
+        paragraph("HD movies are being made. HD art can start when they end.", palette::kWarn);
 
     if (running) {
-        const float line = ImGui::GetTextLineHeight();
-        const ImVec2 at = ImGui::GetCursorScreenPos();
-        ImGui::Dummy(ImVec2(line, line));
-        spinner(ImVec2(at.x + line * 0.5f, at.y + line * 0.5f), line * 0.36f);
-        ImGui::SameLine(0.0f, em(0.6f));
-        ImGui::TextUnformatted(job.state == hdart::State::Cancelling ? "Stopping..." : "Working...");
-
-        const float width = ImGui::GetContentRegionAvail().x;
-        if (job.percent >= 0) {
-            char label[16];
-            std::snprintf(label, sizeof(label), "%d%%", job.percent);
-            ImGui::ProgressBar(static_cast<float>(job.percent) / 100.0f, ImVec2(width, em(0.9f)), label);
-        } else {
-            sweepingBar(width);
-        }
+        ProgressCard info;
+        if (job.state == hdart::State::Cancelling)
+            info.title = "Stopping...";
+        else if (job.hasEta)
+            info.title = hdmovies::timeLeft(job.etaMs);
+        else
+            info.title = "Working...";
+        if (job.hasEta && job.state != hdart::State::Cancelling)
+            info.note = "Ready around " + readyAround(localSecondsOfDay(), job.etaMs) + ".";
+        info.percent = job.percent;
+        info.bar = true;
         uint64_t done = 0, total = 0;
         if (splitCounts(job.detail, done, total))
-            paragraph(std::to_string(done) + " of " + std::to_string(total) + " images");
-        if (job.stageCount > 0) {
-            std::string step = "Step " + std::to_string(job.stageIndex) + " of " + std::to_string(job.stageCount);
-            if (!job.stage.empty())
-                step += ": " + job.stage;
-            paragraph(step);
-        }
-        std::string timing = "Elapsed " + clockText(job.elapsedMs);
-        if (job.hasEta)
-            timing += ", " + etaText(job.etaMs);
-        paragraph(timing);
-        paragraph("The game may stutter while this runs. You can keep playing, or cancel and finish later from the launcher.",
-                  palette::kWarn);
+            info.stats.push_back({"Images done", std::to_string(done) + " of " + std::to_string(total)});
+        info.stats.push_back({"Elapsed", clockText(job.elapsedMs)});
+        if (job.stageCount > 0)
+            info.stats.push_back({"Step", std::to_string(job.stageIndex) + " of " + std::to_string(job.stageCount)});
+        // The stage the generator is in, under the card.
+        const std::string stage = job.stage;
+        progressCard("run", info, [stage] {
+            if (!stage.empty())
+                mutedText("Now: %s", stage.c_str());
+        });
         ImGui::BeginDisabled(job.state == hdart::State::Cancelling);
-        if (iconButton("Cancel", Icon::Close))
+        if (iconButton("Stop for now", Icon::Pause))
             cancelHdArt();
         ImGui::EndDisabled();
+        ImGui::SameLine(0.0f, em(0.6f));
+        paragraph("Finished images are kept. HD movies can start when this ends.");
     } else if (hung) {
         paragraph("The generator is not responding. It has not reported for " +
                       std::to_string(hdart::Heartbeat::kStallMs / 1000) + " seconds.",
@@ -750,7 +790,7 @@ void Overlay::drawHdArtMake(const HdArtReading &reading) {
         paragraph("The game is running. Generating now can make it stutter, because both use the graphics card. "
                   "For a smooth game, close it and generate from the launcher instead.",
                   palette::kWarn);
-        if (iconButton("Generate now", Icon::Play, true))
+        if (startButton("Generate now", Icon::Play, true))
             startHdArt();
         ImGui::SameLine();
         if (iconButton("Cancel", Icon::Close))
@@ -763,7 +803,7 @@ void Overlay::drawHdArtMake(const HdArtReading &reading) {
         uint64_t done = 0, total = 0;
         if (splitCounts(job.detail, done, total))
             paragraph(std::to_string(done) + " of " + std::to_string(total) + " images done so far");
-        if (iconButton("Continue", Icon::Play, true))
+        if (startButton("Continue", Icon::Play, true))
             m_hdArtConfirming = true;
     } else if (job.state == hdart::State::Error) {
         paragraph("Generation failed.", palette::kBad);
@@ -771,7 +811,7 @@ void Overlay::drawHdArtMake(const HdArtReading &reading) {
             paragraph(job.error);
         if (job.failed > 0)
             paragraph(std::to_string(job.failed) + " images could not be made.");
-        if (iconButton("Try again", Icon::Reset, true))
+        if (startButton("Try again", Icon::Reset, true))
             m_hdArtConfirming = true;
     } else if (job.state == hdart::State::Done) {
         if (job.failed > 0) {
@@ -780,7 +820,7 @@ void Overlay::drawHdArtMake(const HdArtReading &reading) {
                           " missing.",
                       palette::kWarn);
             paragraph("Make the missing images here, or import a more complete pack with the launcher.");
-            if (iconButton("Make missing images", Icon::Reset, true))
+            if (startButton("Make missing images", Icon::Reset, true))
                 m_hdArtConfirming = true;
         } else {
             paragraph("HD interface art is ready.", palette::kGood);
@@ -789,15 +829,15 @@ void Overlay::drawHdArtMake(const HdArtReading &reading) {
                 paragraph("It was made by an older version of the generator. It still works; update it to get the "
                           "current art.",
                           palette::kWarn);
-                if (iconButton("Update HD art", Icon::Reset, true))
+                if (startButton("Update HD art", Icon::Reset, true))
                     m_hdArtConfirming = true;
-            } else if (iconButton("Generate again", Icon::Reset)) {
+            } else if (startButton("Generate again", Icon::Reset, false)) {
                 m_hdArtConfirming = true;
             }
         }
     } else {
         paragraph("Starting it also turns on HD interface art.");
-        if (iconButton("Generate HD art", Icon::Play, true))
+        if (startButton("Generate HD art", Icon::Play, true))
             m_hdArtConfirming = true;
     }
     // A failed start is shown under whichever state is drawn, until the job it followed changes.
@@ -826,6 +866,224 @@ void Overlay::drawHdArtFiles() {
     }
     paragraph("To use a pack, import it with the launcher, or unzip it into this folder and press Reload HD art.");
     paragraph("To export a pack, use the launcher.");
+}
+
+// HD movies: the page, the reading it draws, and the run's start, stop and force stop. The body of the page is
+// ui_movies.cpp's; this part reads the job and the folder, and does what the body asks for. The disk is read for the
+// folder only, when the page opens or the job changes.
+void Overlay::showHdMovies() { openSettings(SettingsPage::HdMovies); }
+
+// The movies folder: mods/movies in the game's data folder, where the game plays them from. Empty when the data
+// folder is not known.
+std::string Overlay::moviesDir() const {
+    if (m_host.hdArtDataDir.empty())
+        return std::string();
+    return hdart::pathToUtf8(hdart::pathFromUtf8(m_host.hdArtDataDir) / "mods" / "movies");
+}
+
+// The game's Screen Size: the one the game reports now, or else the one the settings kept. -1 when it was never seen.
+int Overlay::gameWide() const {
+    const int live = m_backend.gameWidescreen();
+    if (live == 0 || live == 1)
+        return live;
+    const int kept = m_settings.gameScreenSize;
+    return kept == 0 || kept == 1 ? kept : -1;
+}
+
+HdMoviesReading Overlay::readHdMovies() const {
+    if (m_host.moviesReading)
+        return m_host.moviesReading();
+    HdMoviesReading reading;
+    reading.available = m_movies->available();
+    reading.problem = m_movies->problem();
+    reading.snapshot = m_movies->snapshot();
+    reading.folder = m_moviesFolder;
+    return reading;
+}
+
+// Follows the movies job once a frame, from its reading. The folder and the end of the log are read when the page
+// opens and when the job changes (its id, state or done count). When a run ends with its movies there, it says so.
+void Overlay::updateHdMovies() {
+    const hdart::Snapshot job = readHdMovies().snapshot;
+    if (job.id != m_moviesJobId) {
+        // Another job is shown now, so an error from an earlier start is no longer about it.
+        if (hdart::startErrorOutdated(m_moviesJobId, job.id))
+            m_moviesError.clear();
+        m_moviesJobId = job.id;
+    }
+    uint64_t videosDone = 0, videosTotal = 0;
+    splitCounts(job.detail, videosDone, videosTotal);
+    const bool pageShown = m_settingsOpen && m_page == SettingsPage::HdMovies;
+    const bool changed = job.id != m_moviesReadId || job.state != m_moviesReadState || videosDone != m_moviesReadDone;
+    // A host that gives its own reading (the previews) has the folder in that reading, so the disk is not read.
+    if (!m_host.moviesReading && ((pageShown && !m_moviesPageShown) || changed)) {
+        const std::string dir = moviesDir();
+        m_moviesFolder = hdmovies::readFolder(dir);
+        m_moviesLog = readLogTail(dir);
+    }
+    if (changed) {
+        m_moviesReadId = job.id;
+        m_moviesReadState = job.state;
+        m_moviesReadDone = videosDone;
+    }
+    const bool working = hdart::isWorking(job.state) && !job.interrupted;
+    if (m_moviesWasWorking && !working) {
+        const HdMoviesReading after = readHdMovies();
+        const hdmovies::Shape shape = hdmovies::defaultShape(shapeSettingOf(m_settings.display.aspect), gameWide());
+        if (hdmovies::view(after.problem.empty(), after.snapshot, after.folder, shape) == hdmovies::View::Ready)
+            notify("HD movies are ready", Icon::Check);
+    }
+    m_moviesWasWorking = working;
+    m_moviesPageShown = pageShown;
+}
+
+// The HD movies page. What the body asks for is done here: the run starts, stops or is force stopped, the folder
+// opens, and the switch and the filter are saved.
+void Overlay::drawHdMoviesPage() {
+    const HdMoviesReading reading = readHdMovies();
+    const hdart::Snapshot &job = reading.snapshot;
+    // A stop's feedback belongs to a hung job only, and to the job it was asked of.
+    const bool hung = job.interrupted && job.alive;
+    if (!hung || job.id != m_moviesFeedbackJob) {
+        m_moviesCancelSent = false;
+        m_moviesStopError.clear();
+    }
+    // The movie filter is the video quality setting, as the page's int.
+    int filter = std::clamp(static_cast<int>(m_settings.display.videoQuality), 0, 4);
+    MoviesPage page;
+    page.inGame = true;
+    page.problem = reading.problem;
+    page.job = job;
+    page.folder = reading.folder;
+    page.shapeSetting = shapeSettingOf(m_settings.display.aspect);
+    page.gameWide = gameWide();
+    page.otherJob = hdart::jobWorking(readHdArt().snapshot);
+    page.startError = m_moviesError;
+    page.stopError = m_moviesStopError;
+    page.moviesDir = moviesDir();
+    page.log = m_moviesLog;
+    page.cancelSent = m_moviesCancelSent;
+    page.hdMovies = &m_settings.display.hdMovies;
+    page.filter = &filter;
+    const MoviesActions actions = drawMoviesPage(page, m_moviesState, localSecondsOfDay());
+    if (actions.settingsChanged) {
+        m_settings.display.videoQuality = static_cast<gfx::SdlGpuVideoQuality>(filter);
+        m_backend.setDisplayOptions(m_settings.display);
+        if (m_host.setHdMoviesEnabled)
+            m_host.setHdMoviesEnabled(m_settings.display.hdMovies);
+        markDirty();
+    }
+    if (!actions.start.empty())
+        startHdMovies(actions.start);
+    if (actions.stop)
+        cancelHdMovies();
+    if (actions.forceStop)
+        forceStopHdMovies();
+    if (actions.openFolder && (page.moviesDir.empty() || !openFolder(page.moviesDir)))
+        notify("The folder could not be opened", Icon::Warning);
+}
+
+// Starts the run of these movies, in order, into mods/movies. It waits while HD art is being made: the two generators
+// take turns on this computer.
+void Overlay::startHdMovies(const std::vector<const hdmovies::Movie *> &movies) {
+    if (movies.empty())
+        return;
+    if (hdart::packageBusy(m_host.hdArtPackageDir)) {
+        m_moviesError = "HD art is being made. HD movies can start when it ends.";
+        return;
+    }
+    if (!m_movies) {
+        // Only a host with its own reading has no job, and that host cannot start one.
+        m_moviesError = "The HD movies generator could not start.";
+        return;
+    }
+    hdart::MovieRun run;
+    for (const hdmovies::Movie *movie : movies)
+        run.movies.emplace_back(movie->rel, movie->frames);
+    // The pace the folder's manifest kept; the reference pace while it keeps none.
+    run.msPerFrame = m_moviesFolder.msPerFrame ? m_moviesFolder.msPerFrame : hdmovies::kReferenceMsPerFrame;
+    run.bytesPerFrame = hdmovies::kBytesPerFrame;
+    std::string error;
+    if (!m_movies->startMovies(m_host.hdArtDataDir, moviesDir(), run, error)) {
+        m_moviesError = error.empty() ? "The HD movies generator could not start." : error;
+        return;
+    }
+    m_moviesError.clear();
+    // Starting them turns HD movies on, as starting HD art turns HD interface art on.
+    m_settings.display.hdMovies = true;
+    m_backend.setDisplayOptions(m_settings.display);
+    if (m_host.setHdMoviesEnabled)
+        m_host.setHdMoviesEnabled(true);
+    markDirty();
+}
+
+void Overlay::cancelHdMovies() {
+    if (!m_movies)
+        return;
+    m_moviesFeedbackJob = m_movies->snapshot().id;
+    if (m_movies->cancel())
+        m_moviesCancelSent = true;
+    else
+        m_moviesStopError = "The cancel request could not be written.";
+}
+
+void Overlay::forceStopHdMovies() {
+    if (!m_movies)
+        return;
+    m_moviesFeedbackJob = m_movies->snapshot().id;
+    std::string error;
+    if (m_movies->forceStop(error)) {
+        // The run is interrupted now: Continue resumes it from what is already made.
+        m_moviesStopError.clear();
+        m_moviesCancelSent = false;
+    } else {
+        m_moviesStopError = error;
+    }
+}
+
+// The movies the page's choice makes, in order of work: the shape and the groups it has, as its button sends them.
+std::vector<const hdmovies::Movie *> Overlay::chosenMovies() const {
+    hdmovies::ShapeChoice choice = m_moviesState.shape;
+    if (!m_moviesState.shapePicked) {
+        // The page may not have been drawn yet, so its default shape is worked out here too.
+        const hdmovies::Shape shape = hdmovies::defaultShape(shapeSettingOf(m_settings.display.aspect), gameWide());
+        choice = shape == hdmovies::Shape::Wide ? hdmovies::ShapeChoice::Wide : hdmovies::ShapeChoice::Standard;
+    }
+    std::vector<const hdmovies::Movie *> out;
+    for (const hdmovies::Movie &movie : hdmovies::catalogue()) {
+        const bool shapeWanted =
+            choice == hdmovies::ShapeChoice::Both ||
+            (choice == hdmovies::ShapeChoice::Standard && movie.shape == hdmovies::Shape::Standard) ||
+            (choice == hdmovies::ShapeChoice::Wide && movie.shape == hdmovies::Shape::Wide);
+        if (shapeWanted && m_moviesState.groups[static_cast<size_t>(movie.group)])
+            out.push_back(&movie);
+    }
+    return out;
+}
+
+// What the bar shows of a job that works: its name, its percentage and its time left, such as "HD movies 51%, 23 min
+// left". Empty when no job works.
+std::string Overlay::workingText() const {
+    const hdart::Snapshot art = readHdArt().snapshot;
+    if (hdart::isWorking(art.state) && !art.interrupted) {
+        std::string text = "HD art";
+        if (art.percent >= 0)
+            text += " " + std::to_string(art.percent) + "%";
+        if (art.hasEta)
+            text += ", " + hdmovies::timeLeft(art.etaMs);
+        return text;
+    }
+    const hdart::Snapshot movies = readHdMovies().snapshot;
+    if (hdart::isWorking(movies.state) && !movies.interrupted) {
+        std::string text = "HD movies";
+        if (movies.percent >= 0)
+            text += " " + std::to_string(movies.percent) + "%";
+        uint64_t left = 0;
+        if (runTimeLeft(movies, left))
+            text += ", " + hdmovies::timeLeft(left);
+        return text;
+    }
+    return std::string();
 }
 
 void Overlay::drawSoundPage() {

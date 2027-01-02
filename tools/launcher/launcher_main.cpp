@@ -17,6 +17,7 @@
 #include "launcher_app.h"
 #include "launcher_cli.h"
 #include "launcher_iso.h"
+#include "launcher_layout.h"
 #include "launcher_payload.h"
 #include "launcher_pipeline.h"
 #include "launcher_process.h"
@@ -141,6 +142,20 @@ void writeHdArtLocator(const std::optional<std::filesystem::path> &checkout, con
         std::fprintf(out, "[launcher] HD art locator: %s\n", hdError.c_str());
 }
 
+// An older launcher's folders in the workspace are moved into their places. Only with a payload, which the caller
+// checks, and before any log is opened: the lines go to stderr, as stdout carries only progress.
+void tidyFolders(const std::filesystem::path &workspace, const std::filesystem::path &repo) {
+    const std::string summary = tidyWorkspace(workspace, repo);
+    if (!summary.empty())
+        std::fprintf(stderr, "%s", summary.c_str());
+}
+
+// The lines of clearing a finished build's files, to stderr.
+void printClearing(const std::vector<std::string> &lines) {
+    for (const std::string &line : lines)
+        std::fprintf(stderr, "[launcher] %s\n", line.c_str());
+}
+
 // The window's build, without the window: progress goes to stdout. Ctrl+C or
 // SIGTERM cancel it like the window's button, so ninja does not outlive it.
 int headlessBuild(const std::optional<std::filesystem::path> &checkout, const std::optional<Payload> &payload,
@@ -160,6 +175,8 @@ int headlessBuild(const std::optional<std::filesystem::path> &checkout, const st
     options.disc = utf8Path(config.disc);
     options.jobs = config.jobs > 0 ? config.jobs : defaultJobs();
     options.hdArtSettings = utf8Path(ui::defaultSettingsPath());
+    if (payload)
+        tidyFolders(options.workspace, options.repo);
     writeHdArtLocator(checkout, payload, options.repo, stdout);
     std::printf("[launcher] building into %s with %d jobs%s\n", pathUtf8(options.workspace).c_str(), options.jobs,
                 payload ? (", from release " + payload->version).c_str() : "");
@@ -214,15 +231,17 @@ std::filesystem::path workspaceOf(const LauncherConfig &config, const std::optio
                                  payload ? defaultGamesFolder() : pathUtf8(checkout->parent_path())));
 }
 
-// The mod and movie folders the game reads; false, with the reason, when they cannot be made.
-bool makeModFolders(const std::filesystem::path &workspace) {
-    const std::filesystem::path folder = workspace / "mods" / "movies";
-    std::error_code ec;
-    std::filesystem::create_directories(folder, ec);
-    if (!ec)
-        return true;
-    std::fprintf(stderr, "could not create %s: %s\n", pathUtf8(folder).c_str(), ec.message().c_str());
-    return false;
+// The mod folders the game reads, in its data folder beside its executable: the movies, and the HD art pack's
+// textures, which the game and the HD art page both take as no pack while they are empty. They are optional, so one
+// that cannot be made is only said: the game plays without it.
+void makeModFolders(const std::filesystem::path &workspace) {
+    const std::filesystem::path mods = extractedDisc(workspace) / "mods";
+    for (const std::filesystem::path &folder : {mods / "movies", mods / "textures"}) {
+        std::error_code ec;
+        std::filesystem::create_directories(folder, ec);
+        if (ec)
+            std::fprintf(stderr, "could not create %s: %s\n", pathUtf8(folder).c_str(), ec.message().c_str());
+    }
 }
 
 // --prepare: the build with no window, for a front end. Its stdout is the
@@ -236,6 +255,8 @@ int prepareGame(const std::optional<std::filesystem::path> &checkout, const std:
     }
     const std::filesystem::path workspace = workspaceOf(config, payload, checkout);
     const std::filesystem::path repo = payload ? unpackedSource(workspace) : *checkout;
+    if (payload)
+        tidyFolders(workspace, repo);
     writeHdArtLocator(checkout, payload, repo, stderr);
     const BuiltFrom from{workspace, payload ? payload->version : std::string(), utf8Path(config.disc)};
     if (launcherBuilt(repo, from)) {
@@ -262,6 +283,10 @@ int prepareGame(const std::optional<std::filesystem::path> &checkout, const std:
             else
                 std::fprintf(stderr, "HD art tools not copied: %s\n", error.c_str());
         }
+        // A build that is already made is cleared as a build that ends is: a clearing cut short carries on here.
+        // With nothing left to clear this is quick. The interrupt stops it, but the build is ready either way.
+        if (payload)
+            printClearing(clearBuildFiles(repo, workspace, [] { return g_interrupted.load(); }));
         printLine(progressLine(1.0, "Already built"));
         return 0;
     }
@@ -339,8 +364,7 @@ int prepareGame(const std::optional<std::filesystem::path> &checkout, const std:
         }
         return 1;
     }
-    if (!makeModFolders(workspace))
-        return 1;
+    makeModFolders(workspace);
     printLine(progressLine(1.0, "Ready"));
     return 0;
 }
@@ -355,18 +379,23 @@ int playGame(const std::optional<std::filesystem::path> &checkout, const std::op
     }
     const std::filesystem::path workspace = workspaceOf(config, payload, checkout);
     const std::filesystem::path repo = payload ? unpackedSource(workspace) : *checkout;
+    if (payload)
+        tidyFolders(workspace, repo);
     writeHdArtLocator(checkout, payload, repo, stderr);
     const BuiltFrom from{workspace, payload ? payload->version : std::string(), utf8Path(config.disc)};
     if (!launcherBuilt(repo, from)) {
         printLine("The game is not built for this disc yet. Run Set Up again.");
         return kExitNotBuilt;
     }
-    if (!makeModFolders(workspace))
-        return 1;
+    makeModFolders(workspace);
     const std::vector<std::string> args = gameCommand(gamePath(repo), workspace, config.disc, gameArgs);
+    // The game's log goes with the launcher's other logs: the logs folder, which a checkout's workspace is.
+    const std::filesystem::path logs = logsFolder(workspace, payload.has_value());
+    std::error_code ec;
+    std::filesystem::create_directories(logs, ec);
     std::string error;
-    keepPreviousLog(workspace / "dq8.log");
-    const int code = runProcessLogged(args, ChildEnvironment{}, workspace / "dq8.log", g_interrupted, error);
+    keepPreviousLog(logs / "dq8.log");
+    const int code = runProcessLogged(args, ChildEnvironment{}, logs / "dq8.log", g_interrupted, error);
     if (!error.empty()) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 1;

@@ -47,9 +47,12 @@ MANIFEST = HERE / "pacote.json"
 REGIONS = HERE / "regioes.txt"
 REPO = HERE.parents[1]  # the repository root: the folder that holds tools/ and thirdparty/
 # The order recipes run in when they do not say otherwise. The sheets (folhas) are cut after the
-# old panels (janelas) and after the icons and portraits (icones), which they paste.
+# old panels (janelas) and after the icons and portraits (icones), which they paste. The control
+# variants (receitas_controles) are composed over the finished maps, so they run right after
+# receitas_mapas, in the same stage.
 RECIPE_MODULES = (
-    "receitas_basicas", "receitas_janelas", "receitas_mapas", "receitas_icones", "receitas_folhas",
+    "receitas_basicas", "receitas_janelas", "receitas_mapas", "receitas_controles", "receitas_icones",
+    "receitas_folhas",
 )
 # pacote.json's "etapa" values, in run order.
 STAGE_NAMES = {1: "Icons", 2: "Text and panels", 3: "Maps"}

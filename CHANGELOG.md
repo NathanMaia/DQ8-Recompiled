@@ -4,6 +4,17 @@ Changes to this fork, in plain language. [Português abaixo](#português).
 
 This project is a modified fork of [Sinan-Karakaya/DQ8-Recompiled](https://github.com/Sinan-Karakaya/DQ8-Recompiled), which did the original work of running the game natively on a computer. It is free and non-commercial, contains nothing from the game, and is not affiliated with Square Enix or Level-5.
 
+## 2027-01-02
+
+After updating, press **Build again** in the launcher. It takes about as long as the first build. Your saves, settings, HD art and movies stay where they are.
+
+### Smaller and tidier game folder
+- After building, the launcher deletes the files only needed to compile the game, about 2 GB on Windows. On a Mac they are kept.
+- Logs are now together in a `logs` folder.
+- HD art and movies share one mods folder, `Extracted_Usa/mods`. Movies in the older `mods/movies` folder still play.
+- Moving your disc image to another folder no longer needs a new build. On a Mac it still does.
+- **Build again** on the same version now compiles everything, because those files are gone.
+
 ## 2026-12-31
 
 After updating, press **Build again** in the launcher. It takes about as long as the first build.
@@ -52,6 +63,17 @@ After updating, press **Build again** in the launcher. It takes about as long as
 ## Português
 
 Este projeto é um fork modificado de [Sinan-Karakaya/DQ8-Recompiled](https://github.com/Sinan-Karakaya/DQ8-Recompiled), autor do trabalho original de rodar o jogo nativamente no computador. É gratuito, sem fins lucrativos, não contém nada do jogo e não tem vínculo com a Square Enix ou a Level-5.
+
+### 2027-01-02
+
+Depois de atualizar, aperte **Build again** no launcher. Leva mais ou menos o mesmo tempo da primeira compilação. Seus saves, opções, arte HD e vídeos ficam onde estão.
+
+**Pasta do jogo menor e mais organizada**
+- Depois de compilar, o launcher apaga os arquivos que só servem para compilar o jogo, cerca de 2 GB no Windows. No Mac eles são mantidos.
+- Os logs agora ficam juntos na pasta `logs`.
+- A arte HD e os vídeos usam uma só pasta de mods, `Extracted_Usa/mods`. Vídeos na pasta antiga, `mods/movies`, continuam funcionando.
+- Mudar a imagem do disco de pasta não exige mais uma nova compilação. No Mac ainda exige.
+- **Build again** na mesma versão agora compila tudo, porque esses arquivos não existem mais.
 
 ### 2026-12-31
 

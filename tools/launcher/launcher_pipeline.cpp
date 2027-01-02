@@ -2,13 +2,18 @@
 
 #include "launcher_iso.h"
 #include "launcher_json.h"
+#include "launcher_layout.h"
 #include "launcher_sha256.h"
 #include "launcher_tools.h"
+// The HD art jobs' header. The library's target does not name src as an include folder (only the window's does),
+// and the header needs nothing but the standard library.
+#include "../../src/ui/hdart_job.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -409,6 +414,82 @@ void clearBuilt(const std::filesystem::path &repo) {
     std::filesystem::remove(builtMarkerPath(repo), ec);
 }
 
+namespace {
+// Whether a generator is making HD art or HD movies in the workspace's game data: it holds its folder's lock, which
+// packageBusy reads. These are the default folders; a texture folder that the settings name is not looked at.
+bool hdGenerationBusy(const std::filesystem::path &workspace) {
+    const std::filesystem::path mods = extractedDisc(workspace) / "mods";
+    return hdart::packageBusy(pathUtf8(mods / "textures")) || hdart::packageBusy(pathUtf8(mods / "movies"));
+}
+
+// Megabytes, with thousands separators: "1,234 MB".
+std::string megabytes(uint64_t bytes) { return thousands(bytes / 1000000u) + " MB"; }
+} // namespace
+
+bool reusableBuild(const std::filesystem::path &repo, const BuiltFrom &from, bool hasPayload, bool processorHasAvx2) {
+#if defined(__APPLE__)
+    (void)repo;
+    (void)from;
+    (void)hasPayload;
+    (void)processorHasAvx2;
+    return false;
+#else
+    if (!hasPayload)
+        return false;
+#if defined(_WIN32)
+    if (!processorHasAvx2)
+        return false;
+#else
+    (void)processorHasAvx2;
+#endif
+    // The workspace and the release are the marker's first two lines. The disc's line, the third, is the only one that
+    // may differ; a marker that is the same as this build's is a build asked again, which is made again.
+    const auto headOf = [](const std::string &text) {
+        const size_t first = text.find('\n');
+        const size_t second = first == std::string::npos ? std::string::npos : text.find('\n', first + 1u);
+        return second == std::string::npos ? std::string() : text.substr(0u, second + 1u);
+    };
+    std::string marker = readText(builtMarkerPath(repo));
+    // A marker written in text mode on Windows has \r\n line ends.
+    std::erase(marker, '\r');
+    const std::string now = builtText(repo, from);
+    const std::string head = headOf(now);
+    if (head.empty() || marker == now || !marker.starts_with(head) ||
+        marker.find('\n', head.size()) != marker.size() - 1u)
+        return false;
+    std::error_code ec;
+    return std::filesystem::is_regular_file(gamePath(repo), ec) &&
+           std::filesystem::is_regular_file(extractedDisc(from.workspace) / kVersion, ec);
+#endif
+}
+
+std::vector<std::string> clearBuildFiles(const std::filesystem::path &repo, const std::filesystem::path &workspace,
+                                         const std::function<bool()> &cancelled) {
+    std::vector<std::string> lines;
+    try {
+        if (hdGenerationBusy(workspace)) {
+            lines.push_back("HD art or HD movies are being made, so the build's files are kept for now. The next check "
+                            "of the build clears them.");
+            return lines;
+        }
+        // The marker goes when another launcher starts a build in this folder: what is left is that build's.
+        const CleanResult result = cleanBuild(repo, [&] {
+            std::error_code ec;
+            return (cancelled && cancelled()) || !std::filesystem::exists(builtMarkerPath(repo), ec);
+        });
+        if (result.files > 0u)
+            lines.push_back("Cleared " + megabytes(result.bytes) + " of the build's files, " + thousands(result.files) +
+                            " files that the next build makes again.");
+        for (const std::string &failure : result.failures)
+            lines.push_back("Not cleared: " + failure);
+        if (result.cancelled)
+            lines.push_back("Clearing stopped. It carries on the next time the build is checked.");
+    } catch (const std::exception &error) {
+        lines.push_back(std::string("Clearing the build's files failed: ") + error.what());
+    }
+    return lines;
+}
+
 std::vector<std::string> gameCommand(const std::filesystem::path &game, const std::filesystem::path &workspace,
                                      const std::string &disc, const std::vector<std::string> &extra) {
     std::vector<std::string> args = {pathUtf8(game), pathUtf8(extractedDisc(workspace) / kVersion), "--iso=" + disc,
@@ -540,7 +621,6 @@ std::vector<std::string> checkoutLibraryArguments(const std::filesystem::path &r
     return {"-DCMAKE_PREFIX_PATH=" + slashed};
 }
 
-namespace {
 // Whether this processor runs AVX2 and the operating system lets it run. An
 // Arm processor has no AVX2, and other systems read the same from the compiler.
 bool hostHasAvx2() {
@@ -557,7 +637,6 @@ bool hostHasAvx2() {
     return false;
 #endif
 }
-} // namespace
 
 std::vector<std::string> gameConfigureCommand(const std::string &cmake, const std::filesystem::path &repo,
                                               const std::filesystem::path &build, bool processorHasAvx2) {
@@ -943,12 +1022,24 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
         m_environment.set.emplace_back("PYTHONDONTWRITEBYTECODE", "1");
     std::error_code ec;
     std::filesystem::create_directories(options.workspace, ec);
-    m_logFile = options.workspace / "launcher.log";
+    // The log, and the batch files the compiler runs from, go to the logs folder: workspace/logs with a payload.
+    const std::filesystem::path logs = logsFolder(options.workspace, options.payload.has_value());
+    std::filesystem::create_directories(logs, ec);
+    m_logFile = logs / "launcher.log";
     std::filesystem::remove(m_logFile, ec);
     const std::filesystem::path repo = options.repo;
     const std::filesystem::path extracted = extractedDisc(options.workspace);
     const std::string jobs = std::to_string(std::max(1, options.jobs));
     const std::optional<Payload> &payload = options.payload;
+    // A finished build whose disc has moved can stand for this one (see reusableBuild). Decided before ExtractDisc
+    // forgets the marker.
+    const BuiltFrom from{options.workspace, payload ? payload->version : std::string(), options.disc};
+    const bool reuse = reusableBuild(repo, from, payload.has_value(), hostHasAvx2());
+    // The steps after the copy of the disc, for a reused build: done before, and the marker names this disc already.
+    const auto builtBefore = [&](Stage stage) {
+        skip(stage, "Built before");
+        return true;
+    };
     const std::filesystem::path recompiler =
         payload && !payload->recompiler.empty() ? payload->recompiler : recompilerPath(repo);
     // Both CMake configures use the payload's libraries and fetched sources.
@@ -1027,8 +1118,8 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
         }) &&
         runStage(Stage::ExtractDisc, [&] {
             // The disc passed: from here the build changes what Play starts, so until it finishes there is
-            // nothing to play.
-            clearBuilt(repo);
+            // nothing to play. A reused build keeps its marker: Play needs this disc's path, which the marker does not
+            // name until the unpacking step writes it.
             // Already there from an earlier run when every listed file has its size.
             bool present = true;
             for (const auto &[name, entry] : hashes["files"].object) {
@@ -1037,6 +1128,9 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
                     static_cast<uint64_t>(entry["size"].number))
                     present = false;
             }
+            // Files about to be copied are not there to play until the copy ends, even for a reused build.
+            if (!reuse || !present)
+                clearBuilt(repo);
             // Before a byte is copied: a file whose path is past the limit would stop the copy halfway.
             if (!present && kPathLimit != 0u) {
                 const std::filesystem::path base = absolutePath(extracted);
@@ -1085,6 +1179,11 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
             return true;
         }) &&
         runStage(Stage::UnpackSource, [&] {
+            if (reuse) {
+                // The build stands for this disc: its marker names the disc now, and the steps up to the game are done.
+                markBuilt(repo, from);
+                return builtBefore(Stage::UnpackSource);
+            }
             if (!payload) {
                 skip(Stage::UnpackSource, "Using this checkout");
                 return settleTimes();
@@ -1111,6 +1210,8 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
             return false;
         }) &&
         runStage(Stage::BuildRecompiler, [&] {
+            if (reuse)
+                return builtBefore(Stage::BuildRecompiler);
             // Built from this same source when the release was made.
             if (recompiler != recompilerPath(repo)) {
                 skip(Stage::BuildRecompiler, "Comes with this release");
@@ -1136,6 +1237,8 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
             return command(Stage::BuildRecompiler, {m_ninja, "-C", dir, "-j", jobs, "ps2_recomp"});
         }) &&
         runStage(Stage::TranslateGame, [&] {
+            if (reuse)
+                return builtBefore(Stage::TranslateGame);
             // Kept under build/, so deleting build/ also forgets it.
             const std::filesystem::path generated = repo / "build" / "generated";
             const std::filesystem::path stampPath = generated / "launcher-translated.txt";
@@ -1176,6 +1279,8 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
             return true;
         }) &&
         runStage(Stage::ConfigureGame, [&] {
+            if (reuse)
+                return builtBefore(Stage::ConfigureGame);
             const std::filesystem::path build = repo / "build" / "game";
             std::vector<std::string> args =
                 withConfigureArgs(build, gameConfigureCommand(m_cmake, repo, build, hostHasAvx2()));
@@ -1222,6 +1327,8 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
         // ninja rather than cmake --build: a cancel has to reach ninja, which
         // then stops its compilers.
         runStage(Stage::CompileGame, [&] {
+            if (reuse)
+                return builtBefore(Stage::CompileGame);
             const std::string dir = pathUtf8(repo / "build" / "game");
             CompilePlan plan;
             plan.scan(repo / "build" / "generated", repo / "build" / "game");
@@ -1239,6 +1346,11 @@ void Pipeline::run(PipelineOptions options, ChildEnvironment environment) {
             HdArtTools::Failed)
             line("HD art locator: " + hdError);
     }
+    // A release's finished build drops what a later build would only make again. Its result is a line in the log,
+    // and never a failure of the build.
+    if (ok && payload)
+        for (const std::string &text : clearBuildFiles(repo, options.workspace, [this] { return m_cancel.load(); }))
+            line(text);
     m_succeeded = ok;
     m_running = false;
 }

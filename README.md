@@ -69,13 +69,24 @@ computer, from your disc.
 
 Your game files and saves are kept in a `DQ8Recomp` folder in your home folder;
 the launcher's **Game folder** page can choose another before you build. To update,
-download the latest release again and open it: your saves stay, and the build
-only redoes what changed. In the game, **F1** opens the menu for controls,
+download the latest release again and open it, then build again: your saves,
+settings and HD art stay. In the game, **F1** opens the menu for controls,
 display and sound. [Running and controls](https://github.com/Sinan-Karakaya/DQ8-Recompiled/wiki/Running)
 lists the keyboard and gamepad buttons.
 
 When you run the game through [RecompLauncher](https://recomplauncher.com), the
 game, its saves and its settings are kept in the game's `recompdata` folder.
+Quiver uses the same folder.
+
+| In the game folder | What it is |
+| --- | --- |
+| `Extracted_Usa` | The game's data from your disc. Your saves are in `mc0` and `mc1`. |
+| `Extracted_Usa/mods` | HD art (`textures`) and HD movies (`movies`), made for you or added by you. |
+| `DQ8Recomp-source` | The built game. The files only needed to compile it are deleted after each build. |
+| `logs` | `dq8.log` and `launcher.log`, for bug reports. |
+| `settings.ini` | The game's settings. |
+
+Movies you put in the older `mods/movies` folder, beside `Extracted_Usa`, still play.
 
 ## HD art (optional)
 

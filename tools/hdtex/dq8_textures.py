@@ -77,6 +77,9 @@ IMAGE_TYPE_8BIT = 5
 CLUT_TYPE_RGBA32 = 3
 CLUT_COLOURS = 256
 CLUT_COLOURS_4BIT = 16
+# Entry name of a raw TIM2 record: a container with no IM3 directory (menu/mticon.pac) names
+# its records by this entry and their offset (see tim2_record_at).
+ENTRADA_TIM2 = "tim2"
 
 IM3_MAGIC = b"IM3\x00"
 IM3_HEADER = 0x10
@@ -165,6 +168,23 @@ def png_to_gs_alpha(rgba: bytes) -> bytes:
     """Inverse of gs_to_png_alpha for captured PNGs: (a + 1) // 2."""
     out = bytearray(rgba)
     out[3::4] = bytes((a + 1) // 2 for a in rgba[3::4])
+    return bytes(out)
+
+
+# Alpha change named "alfa" in a source of pacote.json. "metade" halves the alpha: after it loads
+# menu/mticon.pac the game shifts the alpha of every CLUT colour right by one bit (function
+# 0x0036b360, loop 0x36b408-0x36b424: CLUT[i].a >>= 1), so the portraits are drawn at half alpha.
+ALFA_METADE = "metade"
+
+
+def apply_alfa(rgba: bytes, alfa: str | None) -> bytes:
+    """GS RGBA bytes with the alpha changed as the source says: None keeps it, ALFA_METADE halves it."""
+    if alfa is None:
+        return rgba
+    if alfa != ALFA_METADE:
+        raise Dq8TextureError("unknown alfa %r (expected %r or no alfa field)" % (alfa, ALFA_METADE))
+    out = bytearray(rgba)
+    out[3::4] = bytes(a >> 1 for a in rgba[3::4])
     return bytes(out)
 
 
@@ -548,6 +568,26 @@ def refs_in_container(container: str, container_offset: int, data: bytes):
                                    e.name, e.offset, e.size, pic.width,
                                    pic.height, pic.image_type, pic.clut_type))
     return refs
+
+
+def tim2_record_at(data: bytes, offset: int) -> bytes:
+    """The raw TIM2 record at offset in a container with no IM3 directory (menu/mticon.pac).
+
+    The magic must be at offset. The record is cut by the header of its first picture: the
+    picture's total size (its header, image and CLUT) follows the 16-byte file header. A record
+    that runs past the end of the container is refused.
+    """
+    if offset < 0 or data[offset:offset + len(TIM2_MAGIC)] != TIM2_MAGIC:
+        raise Dq8TextureError("no TIM2 record at %d" % offset)
+    if offset + TIM2_PICTURE + 4 > len(data):
+        raise Dq8TextureError("TIM2 header at %d runs past the container" % offset)
+    total = _u32(data, offset + TIM2_PICTURE)
+    if total < TIM2_PICTURE_HEADER:
+        raise Dq8TextureError("TIM2 picture at %d has size %d" % (offset, total))
+    end = offset + TIM2_PICTURE + total
+    if end > len(data):
+        raise Dq8TextureError("TIM2 record at %d runs past the container" % offset)
+    return data[offset:end]
 
 
 class Archive:

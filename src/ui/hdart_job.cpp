@@ -20,6 +20,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#if !defined(PF_AVX2_INSTRUCTIONS_AVAILABLE)
+#define PF_AVX2_INSTRUCTIONS_AVAILABLE 40 // winnt.h's value; an older SDK may leave the name out
+#endif
 #endif
 
 #if defined(__linux__)
@@ -78,38 +81,20 @@ std::string trim(const std::string &text) {
     return text.substr(first, last - first + 1);
 }
 
-// The key=value lines of a text. The first '=' splits a line, lines starting with '#' or ';' are
-// comments, and a UTF-8 byte order mark at the start is skipped.
-std::vector<std::pair<std::string, std::string>> keyValues(const std::string &text) {
-    std::vector<std::pair<std::string, std::string>> pairs;
-    size_t start = (text.compare(0, 3, "\xEF\xBB\xBF") == 0) ? 3 : 0;
-    while (start < text.size()) {
-        size_t end = text.find('\n', start);
+// A list of names separated by commas, as status.txt writes the movies: blanks and empty names are left out.
+std::vector<std::string> splitList(const std::string &text) {
+    std::vector<std::string> names;
+    size_t start = 0;
+    while (start <= text.size()) {
+        size_t end = text.find(',', start);
         if (end == std::string::npos)
             end = text.size();
-        const std::string line = trim(text.substr(start, end - start));
+        const std::string name = trim(text.substr(start, end - start));
+        if (!name.empty())
+            names.push_back(name);
         start = end + 1;
-        if (line.empty() || line[0] == '#' || line[0] == ';')
-            continue;
-        const size_t equals = line.find('=');
-        if (equals == std::string::npos)
-            continue;
-        pairs.emplace_back(trim(line.substr(0, equals)), trim(line.substr(equals + 1)));
     }
-    return pairs;
-}
-
-// Leaves `out` as it was when the text is not a whole number.
-bool parseNumber(const std::string &text, uint64_t &out) {
-    if (text.empty())
-        return false;
-    uint64_t value = 0;
-    const char *last = text.data() + text.size();
-    const auto [ptr, ec] = std::from_chars(text.data(), last, value);
-    if (ec != std::errc() || ptr != last)
-        return false;
-    out = value;
-    return true;
+    return names;
 }
 
 bool parseState(const std::string &text, State &state) {
@@ -698,6 +683,40 @@ bool startedNoLaterThan(HANDLE process, const FILETIME &written) {
 #endif
 } // namespace
 
+// The key=value lines of a text. The first '=' splits a line, lines starting with '#' or ';' are
+// comments, and a UTF-8 byte order mark at the start is skipped.
+std::vector<std::pair<std::string, std::string>> keyValues(const std::string &text) {
+    std::vector<std::pair<std::string, std::string>> pairs;
+    size_t start = (text.compare(0, 3, "\xEF\xBB\xBF") == 0) ? 3 : 0;
+    while (start < text.size()) {
+        size_t end = text.find('\n', start);
+        if (end == std::string::npos)
+            end = text.size();
+        const std::string line = trim(text.substr(start, end - start));
+        start = end + 1;
+        if (line.empty() || line[0] == '#' || line[0] == ';')
+            continue;
+        const size_t equals = line.find('=');
+        if (equals == std::string::npos)
+            continue;
+        pairs.emplace_back(trim(line.substr(0, equals)), trim(line.substr(equals + 1)));
+    }
+    return pairs;
+}
+
+// Leaves `out` as it was when the text is not a whole number.
+bool parseNumber(const std::string &text, uint64_t &out) {
+    if (text.empty())
+        return false;
+    uint64_t value = 0;
+    const char *last = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), last, value);
+    if (ec != std::errc() || ptr != last)
+        return false;
+    out = value;
+    return true;
+}
+
 std::filesystem::path pathFromUtf8(const std::string &text) {
 #if defined(_WIN32)
     return std::filesystem::path(utf8ToWide(text));
@@ -738,6 +757,12 @@ uint64_t countPackImages(const std::string &packageDir) {
     return count;
 }
 
+bool packageBusy(const std::string &packageDir) {
+    if (packageDir.empty())
+        return false;
+    return lockHeld(absoluteOf(packageDir) / kWorkFolder / kLockFile);
+}
+
 Tools locateTools(const std::string &settingsPath, const std::string &envPath) {
     Tools tools;
     std::filesystem::path file;
@@ -766,35 +791,90 @@ Tools locateTools(const std::string &settingsPath, const std::string &envPath) {
             tools.models = resolvePath(base, value);
         else if (key == "version")
             tools.version = value;
+        else if (key == "movies_script")
+            tools.moviesScript = resolvePath(base, value);
+        else if (key == "ffmpeg")
+            tools.ffmpeg = resolvePath(base, value);
+        else if (key == "movie_cleaner")
+            tools.cleaner = resolvePath(base, value);
     }
     return tools;
 }
 
-std::string toolsProblem(const Tools &tools) {
+namespace {
+// The parts of one job that a file must hold, as the message names them. The first missing one is the problem.
+struct Part {
+    const char *name;
+    const std::string *path;
+    bool folder;
+};
+
+// The same check for every part: a path that is empty or is not there is a problem.
+[[maybe_unused]] std::string partsProblem(const Part *parts, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        std::error_code ec;
+        const std::filesystem::path path = pathFromUtf8(*parts[i].path);
+        const bool usable = !parts[i].path->empty() && (parts[i].folder ? std::filesystem::is_directory(path, ec)
+                                                                        : std::filesystem::is_regular_file(path, ec));
+        if (!usable)
+            return std::string("hdart-tools.txt does not give a usable ") + parts[i].name + ": " + *parts[i].path;
+    }
+    return std::string();
+}
+
+#if defined(_WIN32)
+// The movies run on Windows with an AVX2 processor, and need their own tools besides the art's parts.
+std::string moviesProblem(const Tools &tools) {
+    if (!IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE))
+        return "Making HD movies needs a processor with AVX2.";
+    if (!tools.found)
+        return "hdart-tools.txt was not found beside settings.ini, and DQ8_HDART_TOOLS names none.";
+    // The movie tools are written only by a build that made them, so a missing key or file means no build yet.
+    for (const std::string *tool : {&tools.ffmpeg, &tools.cleaner}) {
+        std::error_code ec;
+        if (tool->empty() || !std::filesystem::is_regular_file(pathFromUtf8(*tool), ec))
+            return "The movie tools are not built yet. Build the game again in the launcher.";
+    }
+    const Part parts[] = {{"python", &tools.python, false},
+                          {"movies_script", &tools.moviesScript, false},
+                          {"upscaler", &tools.upscaler, false},
+                          {"models", &tools.models, true}};
+    const std::string problem = partsProblem(parts, std::size(parts));
+    if (!problem.empty())
+        return problem;
+    // The movie model is not named by the tools file: its two files sit in the models folder.
+    for (const char *file : {"realesr-animevideov3-x3.param", "realesr-animevideov3-x3.bin"}) {
+        const std::string path = pathToUtf8(pathFromUtf8(tools.models) / file);
+        const Part model{"models", &path, false};
+        const std::string modelProblem = partsProblem(&model, 1);
+        if (!modelProblem.empty())
+            return modelProblem;
+    }
+    return std::string();
+}
+#endif
+} // namespace
+
+std::string toolsProblem(const Tools &tools, JobKind kind) {
+    if (kind == JobKind::Movies) {
+#if defined(_WIN32)
+        return moviesProblem(tools);
+#else
+        (void)tools;
+        return "Making HD movies is not available on this system yet.";
+#endif
+    }
 #if !defined(_WIN32) && !defined(__linux__)
     (void)tools;
     return "The HD art generator runs on Windows and Linux only.";
 #else
     if (!tools.found)
         return "hdart-tools.txt was not found beside settings.ini, and DQ8_HDART_TOOLS names none.";
-    struct Part {
-        const char *name;
-        const std::string *path;
-        bool folder;
-    };
     const Part parts[] = {{"python", &tools.python, false},
                           {"script", &tools.script, false},
                           {"upscaler", &tools.upscaler, false},
                           {"models", &tools.models, true}};
-    for (const Part &part : parts) {
-        std::error_code ec;
-        const std::filesystem::path path = pathFromUtf8(*part.path);
-        const bool usable = !part.path->empty() && (part.folder ? std::filesystem::is_directory(path, ec)
-                                                                : std::filesystem::is_regular_file(path, ec));
-        if (!usable)
-            return std::string("hdart-tools.txt does not give a usable ") + part.name + ": " + *part.path;
-    }
-    return std::string();
+    return partsProblem(parts, std::size(parts));
 #endif
 }
 
@@ -831,6 +911,41 @@ std::vector<std::string> generatorArguments(const Tools &tools, const std::strin
             tools.models, "--id",    std::to_string(id)};
 }
 
+std::vector<std::string> movieArguments(const Tools &tools, const std::string &dataDir, const std::string &moviesDir,
+                                        const MovieRun &run, uint64_t id) {
+    std::string films;
+    for (const auto &[rel, frames] : run.movies) {
+        if (!films.empty())
+            films += ',';
+        films += rel + "=" + std::to_string(frames);
+    }
+    return {tools.python,
+            "-I",
+            "-X",
+            "utf8",
+            tools.moviesScript,
+            "--dados",
+            dataDir,
+            "--saida",
+            moviesDir,
+            "--filmes",
+            films,
+            "--ms-quadro",
+            std::to_string(run.msPerFrame),
+            "--bytes-quadro",
+            std::to_string(run.bytesPerFrame),
+            "--upscaler",
+            tools.upscaler,
+            "--modelos",
+            tools.models,
+            "--ffmpeg",
+            tools.ffmpeg,
+            "--limpador",
+            tools.cleaner,
+            "--id",
+            std::to_string(id)};
+}
+
 std::string commandLine(const std::vector<std::string> &args) {
     std::string line;
     for (size_t i = 0; i < args.size(); ++i) {
@@ -841,12 +956,14 @@ std::string commandLine(const std::vector<std::string> &args) {
     return line;
 }
 
-std::string manualStopHint() {
+std::string manualStopHint(JobKind kind) {
+    const char *kept = kind == JobKind::Movies ? "the movies already made are kept."
+                                               : "the images already made are kept.";
 #if defined(_WIN32)
-    return " To stop it by hand, end python.exe in Task Manager; the images already made are kept.";
+    return std::string(" To stop it by hand, end python.exe in Task Manager; ") + kept;
 #else
-    return " To stop it by hand, end both its python and its realesrgan-ncnn-vulkan processes "
-           "(for example in your system monitor); the images already made are kept.";
+    return std::string(" To stop it by hand, end both its python and its realesrgan-ncnn-vulkan processes ") +
+           "(for example in your system monitor); " + kept;
 #endif
 }
 
@@ -896,6 +1013,32 @@ Status parseStatus(const std::string &text) {
             parseNumber(value, status.failed);
         } else if (key == "error") {
             status.error = value;
+        } else if (key == "movie") {
+            status.movies.current = value;
+        } else if (key == "movie_frame") {
+            parseNumber(value, status.movies.frame);
+        } else if (key == "movie_frames") {
+            parseNumber(value, status.movies.frames);
+        } else if (key == "movie_eta_ms") {
+            parseNumber(value, status.movies.etaMs);
+        } else if (key == "ms_per_frame") {
+            parseNumber(value, status.movies.msPerFrame);
+        } else if (key == "movies") {
+            status.movies.selected = splitList(value);
+        } else if (key == "movies_made") {
+            status.movies.made = splitList(value);
+        } else if (key == "movies_failed") {
+            status.movies.failed = splitList(value);
+        } else if (key == "disk_used") {
+            parseNumber(value, status.movies.diskUsed);
+        } else if (key == "disk_total") {
+            parseNumber(value, status.movies.diskTotal);
+        } else if (key == "stop") {
+            status.movies.diskStop = value == "disk";
+        } else if (key == "disk_free") {
+            parseNumber(value, status.movies.diskFree);
+        } else if (key == "disk_needed") {
+            parseNumber(value, status.movies.diskNeeded);
         }
     }
     return status;
@@ -913,11 +1056,12 @@ bool Heartbeat::stalled(uint64_t nowMs) const {
     return seen_ && nowMs >= changedAt_ && nowMs - changedAt_ >= kStallMs;
 }
 
-Snapshot makeSnapshot(const Status &status, const Heartbeat &heartbeat, uint64_t nowMs) {
+Snapshot makeSnapshot(const Status &status, const Heartbeat &heartbeat, uint64_t nowMs, uint64_t recipe) {
     Snapshot shown;
     shown.state = status.state;
     shown.interrupted = isWorking(status.state) && heartbeat.stalled(nowMs);
-    shown.outdated = status.state == State::Done && status.recipe < kRecipe;
+    shown.outdated = status.state == State::Done && status.recipe < recipe;
+    shown.movies = status.movies;
     shown.id = status.id;
     shown.stage = status.stage;
     shown.stageIndex = status.stageIndex;
@@ -936,8 +1080,8 @@ Snapshot makeSnapshot(const Status &status, const Heartbeat &heartbeat, uint64_t
     return shown;
 }
 
-HdArtJob::HdArtJob(const std::string &settingsPath)
-    : tools_(locateTools(settingsPath, environmentTools())), problem_(toolsProblem(tools_)) {
+HdArtJob::HdArtJob(const std::string &settingsPath, JobKind kind)
+    : tools_(locateTools(settingsPath, environmentTools())), kind_(kind), problem_(toolsProblem(tools_, kind)) {
     reader_ = std::thread([this] { watch(); });
 }
 
@@ -954,6 +1098,10 @@ HdArtJob::~HdArtJob() {
 }
 
 bool HdArtJob::start(const std::string &dataDir, const std::string &packageDir, std::string &error) {
+    if (kind_ != JobKind::Art) {
+        error = "This client does not make HD art.";
+        return false;
+    }
     if (!available()) {
         error = problem_;
         return false;
@@ -971,7 +1119,47 @@ bool HdArtJob::start(const std::string &dataDir, const std::string &packageDir, 
         error = "The game data folder is missing: " + pathToUtf8(data);
         return false;
     }
+    const uint64_t id = newId();
+    return launch(package, generatorArguments(tools_, pathToUtf8(data), pathToUtf8(package), id), id, error);
+}
+
+bool HdArtJob::startMovies(const std::string &dataDir, const std::string &moviesDir, const MovieRun &run,
+                           std::string &error) {
+    if (kind_ != JobKind::Movies) {
+        error = "This client does not make HD movies.";
+        return false;
+    }
+    if (!available()) {
+        error = problem_;
+        return false;
+    }
+    if (dataDir.empty() || moviesDir.empty()) {
+        error = "The game data folder and the movies folder are both needed.";
+        return false;
+    }
+    if (run.movies.empty()) {
+        error = "No movie is selected.";
+        return false;
+    }
+    if (run.msPerFrame == 0 || run.bytesPerFrame == 0) {
+        error = "The pace and the size of a frame are needed.";
+        return false;
+    }
+    const std::filesystem::path data = absoluteOf(dataDir);
+    const std::filesystem::path movies = absoluteOf(moviesDir);
+    std::error_code ec;
+    if (!std::filesystem::is_directory(data, ec)) {
+        error = "The game data folder is missing: " + pathToUtf8(data);
+        return false;
+    }
+    const uint64_t id = newId();
+    return launch(movies, movieArguments(tools_, pathToUtf8(data), pathToUtf8(movies), run, id), id, error);
+}
+
+bool HdArtJob::launch(const std::filesystem::path &package, const std::vector<std::string> &args, uint64_t id,
+                      std::string &error) {
     const std::filesystem::path work = package / kWorkFolder;
+    std::error_code ec;
     std::filesystem::create_directories(work, ec);
     if (ec) {
         error = "Could not create " + pathToUtf8(work) + ": " + ec.message();
@@ -1015,8 +1203,6 @@ bool HdArtJob::start(const std::string &dataDir, const std::string &packageDir, 
     // Nothing is working: clear what the last job left, then start a new one.
     std::filesystem::remove(work / kStatusFile, ec);
     std::filesystem::remove(work / kCancelFile, ec);
-    const uint64_t id = newId();
-    const std::vector<std::string> args = generatorArguments(tools_, pathToUtf8(data), pathToUtf8(package), id);
     void *process = launchGenerator(args, workUtf8, files, error);
     if (!process)
         return false;
@@ -1035,7 +1221,7 @@ bool HdArtJob::start(const std::string &dataDir, const std::string &packageDir, 
     last_.id = id;
     heartbeat_ = Heartbeat();
     heartbeat_.observe(0, now);
-    snapshot_ = makeSnapshot(last_, heartbeat_, now);
+    snapshot_ = makeSnapshot(last_, heartbeat_, now, recipe());
     return true;
 }
 
@@ -1067,7 +1253,7 @@ void HdArtJob::follow(const std::string &folder, const Status &first, uint64_t n
     last_ = first;
     heartbeat_ = Heartbeat();
     heartbeat_.observe(first.beat, now);
-    snapshot_ = makeSnapshot(last_, heartbeat_, now);
+    snapshot_ = makeSnapshot(last_, heartbeat_, now, recipe());
 }
 
 bool HdArtJob::cancel() {
@@ -1109,7 +1295,7 @@ bool HdArtJob::forceStop(std::string &error) {
             silentOwn = last_.pid == 0 && ownId_ != 0 && last_.id == ownId_;
         }
     }
-    const std::string byHand = manualStopHint();
+    const std::string byHand = manualStopHint(kind_);
     if (folder.empty() || !isWorking(last.state)) {
         error = "No job is working, so there is nothing to stop.";
         return false;
@@ -1131,7 +1317,8 @@ bool HdArtJob::forceStop(std::string &error) {
         }
         pid = static_cast<pid_t>(last.pid);
         // Ended only when it is confirmed: this client's own generator, or one whose command line is this job's.
-        if (pid != ownPid && !isGeneratorCommand(pid, tools_.script, last.id)) {
+        const std::string &script = kind_ == JobKind::Movies ? tools_.moviesScript : tools_.script;
+        if (pid != ownPid && !isGeneratorCommand(pid, script, last.id)) {
             error = "Process " + std::to_string(pid) + " is not the generator's python, so it is left running.";
             return false;
         }
@@ -1202,7 +1389,7 @@ bool HdArtJob::forceStop(std::string &error) {
             }
         }
     }
-    const std::string byHand = manualStopHint();
+    const std::string byHand = manualStopHint(kind_);
     if (folder.empty() || !isWorking(last.state)) {
         error = "No job is working, so there is nothing to stop.";
         return false;
@@ -1367,7 +1554,7 @@ void HdArtJob::watch() {
                 if (!exitError_.empty() && ((statusRead && status.id != ownId_) || held))
                     exitError_.clear();
 
-                Snapshot next = makeSnapshot(last_, heartbeat_, now);
+                Snapshot next = makeSnapshot(last_, heartbeat_, now, recipe());
                 next.alive = alive;
                 // A job shown as working, with no generator behind it, is gone: it need not wait out the stall.
                 if (isWorking(next.state) && !alive && statusRead)

@@ -110,6 +110,26 @@ if(DQ8_LINK_GENERATED)
     # On Windows the runtime's FFmpeg is DLLs; the launcher starts dq8.exe from
     # this build folder, so they go beside it. Elsewhere this does nothing.
     ps2x_stage_ffmpeg_runtime_dlls(dq8)
+    # The FFmpeg download also has ffmpeg.exe. It arrives during the build, after configure, so
+    # the copy runs after each link and finds out then whether the program is there. An FFmpeg
+    # without it (a vcpkg install, say) copies nothing, and the build does not fail.
+    if(WIN32 AND PS2X_ENABLE_FFMPEG AND DEFINED PS2X_FFMPEG_BIN_DIR AND PS2X_FFMPEG_BIN_DIR)
+        set(DQ8_FFMPEG_EXE "${PS2X_FFMPEG_BIN_DIR}/ffmpeg.exe")
+        set(DQ8_FFMPEG_COPY_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/copy_ffmpeg_exe.cmake")
+        file(GENERATE OUTPUT "${DQ8_FFMPEG_COPY_SCRIPT}" CONTENT
+"if(EXISTS \"${DQ8_FFMPEG_EXE}\")
+    execute_process(COMMAND \"${CMAKE_COMMAND}\" -E copy_if_different
+        \"${DQ8_FFMPEG_EXE}\" \"$<TARGET_FILE_DIR:dq8>/ffmpeg.exe\"
+        RESULT_VARIABLE copied)
+    if(NOT copied EQUAL 0)
+        message(WARNING \"ffmpeg.exe was not copied beside the game: HD movies cannot be made.\")
+    endif()
+endif()
+")
+        add_custom_command(TARGET dq8 POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -P "${DQ8_FFMPEG_COPY_SCRIPT}"
+            VERBATIM)
+    endif()
     # A release's FFmpeg is in build/deps. Found from the executable too, a game
     # folder moved after the build still starts.
     if(APPLE)

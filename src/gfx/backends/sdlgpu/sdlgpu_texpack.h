@@ -119,16 +119,19 @@ public:
     void beginFrame() { m_uploadedThisFrame = 0u; }
 
     // The replacement texture for the region `cell` whose content has `key`, or null
-    // while there is none (no PNG, not decoded yet, or refused). `scale` is set with the
-    // texture's texel density. False with `error` set only on a failure that stops the
-    // frame, such as a flush that fails.
-    bool find(const GsTexturePackCell &cell, uint64_t key, SDL_GPUTexture *&texture,
-              uint32_t &scale, std::string &error);
+    // while there is none (no PNG, not decoded yet, or refused). `style` picks the button
+    // variant of the region (gsTexturePackVariantGroup), which replaces the base once it is on
+    // the GPU. Until then the base stands only while it is on the GPU too, and nothing is asked
+    // of it. `scale` is set with the texture's texel density. False with `error` set only on a
+    // failure that stops the frame, such as a flush that fails.
+    bool find(const GsTexturePackCell &cell, uint64_t key, GsButtonIcons style,
+              SDL_GPUTexture *&texture, uint32_t &scale, std::string &error);
 
-    // True unless find() would certainly return null for `cell` with `key` for want of a PNG:
-    // a PNG is there, or is not looked at yet, or was refused. It makes the record find() makes,
-    // and decodes and uploads nothing. False also with no index or no folder.
-    bool hasReplacement(const GsTexturePackCell &cell, uint64_t key);
+    // True unless find() would certainly return null for `cell` with `key` and `style` for want
+    // of a PNG: the base's PNG or the style's variant is there, or is not looked at yet, or was
+    // refused. It makes the records find() makes, and decodes and uploads nothing. False also
+    // with no index or no folder.
+    bool hasReplacement(const GsTexturePackCell &cell, uint64_t key, GsButtonIcons style);
 
     // Writes the RGBA8 texels of a declared region (cell.rect, alpha on the GS scale) as
     // <captureFolder>/<group>/<key>_<w>x<h>.png, once per key and never over an existing
@@ -205,8 +208,13 @@ private:
     // False, with the record Failed and counted, when the PNG is not a size the region
     // takes, or its texels would not fit the cache or the decode budget.
     // Looks for the PNG of a record that has not been looked at: Wanted when it is there, else Missing.
-    void classify(Record &record, const GsTexturePackCell &cell, uint64_t key);
+    // `group` is the record's own group: the cell's, or a button variant's.
+    void classify(Record &record, const std::string &group, const GsTexturePackCell &cell, uint64_t key);
     bool admit(Record &record, uint64_t &reserved);
+    // Asks for the decode of a Wanted record: admits it (Failed when refused), then decodes it at
+    // once when synchronous, or queues it for the loader. False with `error` set when the frame
+    // cannot go on.
+    bool request(const std::string &name, Record &record, std::string &error);
     void loaderMain();
     void startLoader();
     void stopLoader();

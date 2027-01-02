@@ -174,6 +174,19 @@ void markBuilt(const std::filesystem::path &repo, const BuiltFrom &from);
 bool launcherBuilt(const std::filesystem::path &repo, const BuiltFrom &from);
 // Forgets the last build, so Play waits for the next one.
 void clearBuilt(const std::filesystem::path &repo);
+// Whether the launcher's last finished build can stand for this one when only the disc's path has moved: the same
+// release and workspace, a marker that differs only in its disc line, and the game and its ELF still there. Only with a
+// release's payload, never on macOS, and on Windows only where the processor runs AVX2 (processorHasAvx2): a build made
+// with AVX2 must not run on a processor without it. cleanBuild removes the cache that names the setting the build used,
+// so a processor that has AVX2 is the check that can be made.
+bool reusableBuild(const std::filesystem::path &repo, const BuiltFrom &from, bool hasPayload, bool processorHasAvx2);
+// Whether this processor runs AVX2 and the operating system lets it run.
+bool hostHasAvx2();
+// Clears what a finished build need not keep (cleanBuild), as the launcher does when a release's build ends. Nothing is
+// cleared while HD art or HD movies are being made in workspace, since a generator holds its folder's lock. Returns the
+// lines for the log: what was freed, or why it was not. Never throws.
+std::vector<std::string> clearBuildFiles(const std::filesystem::path &repo, const std::filesystem::path &workspace,
+                                         const std::function<bool()> &cancelled = {});
 
 // What Play runs: the game, the disc's boot file, the disc image and the
 // renderer, then `extra`.

@@ -1,20 +1,23 @@
 """Whole folhas of the interface, the shop wallpaper, the mapaicones folhas and the window cells
 of the folhas (phase 5).
 
-Items served (serve), 61 of the approved package:
-* paineis: the 13 folhas of folhas.json (whole sheet, recorte) and the shop wallpaper (nmlcmd2);
-* mapaicones: the 7 folhas of folhas.json;
+Items served (serve), 68 of the approved package:
+* paineis: the 18 folhas of folhas.json (whole sheet, recorte) and the wallpapers (nmlcmd2 and the
+  periodic pieces, "periodico" in folhas.json);
+* mapaicones: the 9 folhas of folhas.json;
 * paineis celula: the 40 cells of the grids of the paineis folhas (celulas of folhas.json). Each
   one is the azulejo of its key from receitas_janelas.azulejos, the cell that composes the folha.
 
 Recipe (gerar_folhas.py, compor.py, gerar_fundo.py and isola.py of phase 5):
-* mapaicones: the whole folha upscaled with realesrgan-x4plus-anime, no composition.
+* mapaicones: the whole folha upscaled with the model of its record ("modelo", default
+  realesrgan-x4plus-anime), no composition.
 * paineis: the folha upscaled with realesrgan-x4plus, then composed: the old approved cells sit
   at their region places, the window cells of receitas_janelas go on the grids, and the coin,
   balloon and dotted frame get their fixes. Then isola fixes the edges cut by the pieces listed
-  in folhas.json (pecas), except menu_bg_s and renkin, which keep the composed result.
-* nmlcmd2 (shop wallpaper): the 256x128 folha tiled 3 x 3 and cut back with a periodic margin
-  (hdtex_frames).
+  in folhas.json (pecas), except menu_bg_s and renkin, which keep the composed result. A folha
+  whose rotulo is not in pecas is not isolated.
+* wallpapers (the shop wallpaper nmlcmd2 and the periodic pieces, "periodico"): the piece of the
+  folha tiled 3 x 3 and cut back with a periodic margin (hdtex_frames).
 
 Dependencies:
 * env.game: DATA.HD6 and DATA.DAT.
@@ -25,7 +28,7 @@ Dependencies:
   retratos). They are the output of receitas_basicas.py, of receitas_icones.py (icones and
   retratos, which run before this module) and of the older recipes. An item fails with the missing
   file named when one is absent. Which keys are old: every item of pacote.json that is not a
-  recorte nor a celula (ANTIGAS).
+  recorte nor a celula, and whose linha_regioes is a line of regioes_antes_fase5 (ANTIGAS).
 * The composition uses the regions of regioes_antes_fase5 (frozen state from before phase 5),
   as compor.py and isola.py did.
 """
@@ -65,10 +68,13 @@ REC = {(f["grupo"], f["chave"]): f for f in _FOLHAS_JSON["folhas"]}
 REC[(FUNDO["grupo"], FUNDO["chave"])] = FUNDO
 # (grupo, chave) -> celula record of folhas.json: the 40 window cells of the grids of the folhas.
 CELULAS = {(c["grupo"], c["chave"]): c for c in _FOLHAS_JSON["celulas"]}
-# Keys of the approved items that are not recortes nor celulas: the package as it was before
-# phase 5. The celulas are made here, so the composition does not read them from env.out.
+# Keys of the approved items that are not recortes nor celulas, and whose linha_regioes is a line of
+# regioes_antes_fase5: the package as it was before phase 5. The celulas are made here, so the
+# composition does not read them from env.out. The items added after phase 5 (linha_regioes past
+# that list, the portraits of menu/mticon.pac) are left out, so they do not enter the sheets.
 ANTIGAS = frozenset((i["grupo"], i["chave"]) for i in _PACOTE["imagens"]
-                    if i["receita"]["tipo"] != "recorte" and (i["grupo"], i["chave"]) not in CELULAS)
+                    if i["receita"]["tipo"] != "recorte" and (i["grupo"], i["chave"]) not in CELULAS
+                    and i["receita"]["linha_regioes"] <= len(_PACOTE["regioes_antes_fase5"]))
 
 GRADES: dict[str, tuple] = {}
 for _tid, _arq, _nome, _tw, _th, _grades in janelas.FOLHAS:
@@ -91,7 +97,7 @@ class Faltam(Exception):
 
 
 def serve(item: dict) -> bool:
-    """True for the 61 items this recipe makes: the folhas, the wallpaper, the mapaicones, the celulas."""
+    """True for the 68 items this recipe makes: the folhas, the wallpapers, the mapaicones, the celulas."""
     return (item["grupo"], item["chave"]) in REC or (item["grupo"], item["chave"]) in CELULAS
 
 
@@ -101,7 +107,7 @@ def peso(item: dict) -> int:
         return 60
     if not serve(item):
         return 100
-    if _rec(item) is FUNDO:
+    if _rec(item).get("periodico"):
         return 2890
     return 1190 if item["grupo"] == "paineis" else 420
 
@@ -308,9 +314,25 @@ def _ampliar(env: Env, entrada: Path, saida: Path, modelo: str, lote: Path,
     return {janelas.nome_captura(caminho): msg for caminho, msg in summary["errors"]}
 
 
+def _modelo(item: dict) -> str:
+    """The upscaler model of a mapaicones folha: the "modelo" of its record, else MODELO_MAPAS."""
+    return _rec(item).get("modelo", MODELO_MAPAS)
+
+
 def _mapaicones(itens: list[dict], env: Env, work: Path) -> None:
-    entrada = work / "entrada_mapaicones"
-    saida = work / "ups_mapaicones"
+    """The whole folhas of mapaicones: one upscaler batch for each model (see _modelo)."""
+    por_modelo: dict[str, list[dict]] = {}
+    for item in itens:
+        por_modelo.setdefault(_modelo(item), []).append(item)
+    for modelo, lote in por_modelo.items():
+        _mapaicones_modelo(lote, modelo, env, work)
+
+
+def _mapaicones_modelo(itens: list[dict], modelo: str, env: Env, work: Path) -> None:
+    # The default model keeps the folders of the earlier runs, so their cache is used again.
+    pasta = work if modelo == MODELO_MAPAS else work / modelo
+    entrada = pasta / "entrada_mapaicones"
+    saida = pasta / "ups_mapaicones"
     orig_de: dict[str, Image.Image] = {}
     for item in itens:
         try:
@@ -322,7 +344,7 @@ def _mapaicones(itens: list[dict], env: Env, work: Path) -> None:
             env.fail(item, str(error))
     if not orig_de:
         return
-    falhas = _ampliar(env, entrada, saida, MODELO_MAPAS, work / "lote_mapaicones", env.progress(itens))
+    falhas = _ampliar(env, entrada, saida, modelo, pasta / "lote_mapaicones", env.progress(itens))
     for item in itens:
         if item["chave"] not in orig_de:
             continue
@@ -392,22 +414,26 @@ def _paineis(itens: list[dict], env: Env, work: Path) -> None:
 
 
 def _fundo(item: dict, env: Env, work: Path) -> None:
-    """Shop wallpaper: the folha tiled 3 x 3 and cut with a periodic margin (gerar_fundo.py)."""
-    pasta = work / "fundo"
+    """Wallpaper (periodic record): the piece reg of its folha tiled 3 x 3 and cut with a periodic
+    margin (gerar_fundo.py). The piece is the whole folha for nmlcmd2."""
+    rec = _rec(item)
+    pasta = work / "fundo" / item["chave"]
     cap = pasta / "cap"
     shutil.rmtree(pasta, ignore_errors=True)
     (cap / "tex").mkdir(parents=True)
-    canvas = janelas.carregar_folha(Path(env.game), FUNDO["arq"], FUNDO["folha"], 256, 128)
-    canvas.save(cap / "tex" / "f.png")
+    folha = janelas.carregar_folha(Path(env.game), rec["arq"], rec["folha"], rec["estado"][0], rec["estado"][1])
+    x0, y0, x1, y1 = rec["reg"]
+    w, h = x1 - x0, y1 - y0
+    folha.crop((x0, y0, x1, y1)).save(cap / "tex" / "f.png")
     (cap / "textures.tsv").write_text("id\ttpsm\tpng\nf\tT8\tf.png\n", encoding="utf-8", newline="\n")
     linhas = ["prim\ttex_id\tu0\tv0\tu1\tv1\tsx0\tsy0\tsx1\tsy1"]
     for y in range(3):
         for x in range(3):
-            linhas.append("sprite\tf\t0\t0\t256\t128\t%d\t%d\t%d\t%d"
-                          % (256 * x, 128 * y, 256 * x + 256, 128 * y + 128))
+            linhas.append("sprite\tf\t0\t0\t%d\t%d\t%d\t%d\t%d\t%d"
+                          % (w, h, w * x, h * y, w * x + w, h * y + h))
     (cap / "draws.tsv").write_text("\n".join(linhas) + "\n", encoding="utf-8", newline="\n")
     regioes = cap / "regioes.txt"
-    regioes.write_text("version 1\npaineis 256 128 0 0 256 128 256 128 nearest\n",
+    regioes.write_text("version 1\npaineis %d %d 0 0 %d %d %d %d nearest\n" % (w, h, w, h, w, h),
                        encoding="utf-8", newline="\n")
     saida = pasta / "saida"
     resumo = hf.run([str(cap)], str(regioes), str(saida), str(pasta / "lote"),
@@ -467,9 +493,9 @@ def run(items: list[dict], env: Env) -> None:
     if not pendentes:
         return
     work = Path(env.work) / "folhas"
-    fundos = [i for i in pendentes if _rec(i) is FUNDO]
+    fundos = [i for i in pendentes if _rec(i).get("periodico")]
     mapas = [i for i in pendentes if i["grupo"] == "mapaicones"]
-    paineis = [i for i in pendentes if i["grupo"] == "paineis" and _rec(i) is not FUNDO]
+    paineis = [i for i in pendentes if i["grupo"] == "paineis" and not _rec(i).get("periodico")]
     for item in fundos:
         if env.cancel.is_set():
             raise hu.Cancelled()
